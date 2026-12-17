@@ -56,8 +56,10 @@ struct CoreClientPolicyTests {
         }
 
         try await runAssertions(trace: trace)
+        try await runContextAndRBACSyncAssertions(directory: directory)
         try runConfigHomeGateAssertions(scratch: directory)
         try await runDisposableEnvironmentAssertions(envAudit: envAudit, scratch: directory)
+        try runModelAndBoundaryContractAssertions()
     }
 
     /// Pure gate checks against an owned fake account home; nothing here
@@ -93,6 +95,117 @@ struct CoreClientPolicyTests {
             !AppRuntimeConfiguration.isDisposableConfigHomePermitted(isolated.appendingPathComponent(".config").path, accountHome: nil),
             "unknown account home must fail closed"
         )
+    }
+
+    @MainActor
+    private static func runContextAndRBACSyncAssertions(directory: URL) async throws {
+        let rbacTrace = directory.appendingPathComponent("rbac-sync-trace.log")
+        let previousLog = ProcessInfo.processInfo.environment["K9K_POLICY_TEST_LOG"]
+        setenv("K9K_POLICY_TEST_LOG", rbacTrace.path, 1)
+        CoreClient.resetApplicationSessionStateForTesting(readOnly: true, disposableOnly: false)
+        defer {
+            if let previousLog {
+                setenv("K9K_POLICY_TEST_LOG", previousLog, 1)
+            } else {
+                unsetenv("K9K_POLICY_TEST_LOG")
+            }
+            CoreClient.resetApplicationSessionStateForTesting(readOnly: false, disposableOnly: false)
+        }
+
+        let primary = CoreClient()
+        let secondary = CoreClient()
+        defer {
+            primary.stop()
+            secondary.stop()
+        }
+
+        _ = try await primary.request("kubeconfig.reload", parameters: .object(["path": .string("/tmp/synthetic-personas.yaml")]))
+        _ = try await primary.request("context.select", parameters: .object(["name": .string("k9k-ns-scoped")]))
+        _ = try await primary.request("rbac.check", parameters: .object(["verb": .string("list"), "gvr": .string("v1/pods"), "namespace": .string("k9k-fixtures")]))
+        assertTrace(
+            rbacTrace,
+            equals: ["policy:true", "kubeconfig.reload", "context.select", "rbac.check"],
+            message: "primary helper must sync read-only policy before kubeconfig.reload, context.select, and rbac.check"
+        )
+
+        // context.inspect is context-independent: secondary helper syncs policy + kubeconfig but must not call context.select.
+        _ = try await secondary.request("context.inspect", parameters: .object(["name": .string("k9k-broken-ref")]))
+        assertTrace(
+            rbacTrace,
+            equals: ["policy:true", "kubeconfig.reload", "context.select", "rbac.check", "policy:true", "kubeconfig.reload", "context.inspect"],
+            message: "secondary helper context.inspect must inherit policy and kubeconfig without calling context.select"
+        )
+
+        // Context-dependent RBAC operations must synchronize the selected context onto the secondary helper first.
+        _ = try await secondary.request("rbac.effective", parameters: .object(["subjectKind": .string("ServiceAccount"), "subjectName": .string("k9k-ns-scoped"), "subjectNamespace": .string("k9k-fixtures")]))
+        assertTrace(
+            rbacTrace,
+            equals: ["policy:true", "kubeconfig.reload", "context.select", "rbac.check", "policy:true", "kubeconfig.reload", "context.inspect", "context.select", "rbac.effective"],
+            message: "secondary helper rbac.effective must replay selected context before querying RBAC"
+        )
+
+        // Policy + context changes must replay in order before the next rbac.check.
+        CoreClient.setApplicationReadOnlyPolicy(false)
+        CoreClient.setApplicationSelectedContext("kind-k9k-test")
+        _ = try await secondary.request("rbac.check", parameters: .object(["verb": .string("get"), "gvr": .string("v1/pods"), "subresource": .string("log"), "namespace": .string("k9k-fixtures")]))
+        assertTrace(
+            rbacTrace,
+            equals: ["policy:true", "kubeconfig.reload", "context.select", "rbac.check", "policy:true", "kubeconfig.reload", "context.inspect", "context.select", "rbac.effective", "policy:false", "context.select", "rbac.check"],
+            message: "secondary helper must replay updated policy and selected context before rbac.check"
+        )
+    }
+
+    private static func runModelAndBoundaryContractAssertions() throws {
+        let decoder = JSONDecoder()
+
+        // Verify credential-free context inspection model decoding for k9k-broken-ref & disposable policy blocks.
+        let brokenJSON = #"""
+        {
+          "context": {"name": "k9k-broken-ref", "cluster": "missing-cluster", "user": "missing-user", "namespace": "k9k-fixtures", "active": false},
+          "cluster": {"name": "missing-cluster", "exists": false, "usedBy": ["k9k-broken-ref"]},
+          "authInfo": {"name": "missing-user", "exists": false, "usedBy": ["k9k-broken-ref"]},
+          "diagnostics": [
+            {"code": "cluster_reference_missing", "severity": "error", "message": "Context \"k9k-broken-ref\" references missing cluster \"missing-cluster\"."},
+            {"code": "auth_reference_missing", "severity": "error", "message": "Context \"k9k-broken-ref\" references missing user \"missing-user\"."}
+          ]
+        }
+        """#
+        let brokenInspection = try decoder.decode(KubeconfigContextInspection.self, from: Data(brokenJSON.utf8))
+        precondition(brokenInspection.hasErrors, "k9k-broken-ref inspection must report hasErrors == true")
+        precondition(brokenInspection.cluster.name == "missing-cluster" && !brokenInspection.cluster.exists, "expected missing-cluster reference")
+        precondition(brokenInspection.authInfo.name == "missing-user" && !brokenInspection.authInfo.exists, "expected missing-user reference")
+        precondition(brokenInspection.diagnostics.allSatisfy { $0.symbolName == "exclamationmark.triangle.fill" }, "error diagnostics must use error symbol")
+
+        let healthyJSON = #"""
+        {
+          "context": {"name": "kind-k9k-test", "cluster": "kind-k9k-test", "user": "kind-k9k-test", "namespace": "k9k-fixtures", "active": true},
+          "cluster": {"name": "kind-k9k-test", "exists": true, "usedBy": ["kind-k9k-test"]},
+          "authInfo": {"name": "kind-k9k-test", "exists": true, "usedBy": ["kind-k9k-test"]},
+          "diagnostics": []
+        }
+        """#
+        let healthyInspection = try decoder.decode(KubeconfigContextInspection.self, from: Data(healthyJSON.utf8))
+        precondition(!healthyInspection.hasErrors && healthyInspection.diagnostics.isEmpty, "healthy context inspection must have zero errors")
+
+        // Verify AccessReview decoding across Allowed, Denied, Implicit-deny, and EvaluationError (Unverified) payloads.
+        let allowedReview = try decoder.decode(AccessReview.self, from: Data(#"{"allowed":true,"denied":false}"#.utf8))
+        precondition(allowedReview.allowed && !allowedReview.denied && allowedReview.evaluationError == nil, "allowed review decode mismatch")
+
+        let deniedReview = try decoder.decode(AccessReview.self, from: Data(#"{"allowed":false,"denied":true,"reason":"RBAC denied"}"#.utf8))
+        precondition(!deniedReview.allowed && deniedReview.denied && deniedReview.reason == "RBAC denied", "denied review decode mismatch")
+
+        let unverifiedReview = try decoder.decode(AccessReview.self, from: Data(#"{"allowed":false,"denied":false,"evaluationError":"webhook timeout"}"#.utf8))
+        precondition(!unverifiedReview.allowed && !unverifiedReview.denied && unverifiedReview.evaluationError == "webhook timeout", "unverified review decode mismatch")
+
+        // Verify disposable-only kubeconfig path boundary rejects ~/.kube and colon lists while allowing isolated paths.
+        let disposable = AppRuntimeConfiguration.disposable()
+        defer { disposable.cleanupEphemeralDefaults() }
+        let syntheticHome = "/tmp/k9k-synthetic-home-\(UUID().uuidString)"
+        precondition(!disposable.isPathPermitted("~/.kube/config", homeDirectory: syntheticHome), "disposable mode must reject ~/.kube/config")
+        precondition(!disposable.isPathPermitted("\(syntheticHome)/.kube/config", homeDirectory: syntheticHome), "disposable mode must reject HOME/.kube/config")
+        precondition(!disposable.isPathPermitted("\(syntheticHome)/.config/../.kube/config", homeDirectory: syntheticHome), "disposable mode must reject .. traversal into .kube")
+        precondition(!disposable.isPathPermitted("/tmp/a.yaml:/tmp/b.yaml", homeDirectory: syntheticHome), "disposable mode must reject colon-delimited path lists")
+        precondition(disposable.isPathPermitted("/tmp/k9k-disposable-only-fixture.yaml", homeDirectory: syntheticHome), "disposable mode must permit explicit isolated kubeconfig path")
     }
 
     @MainActor

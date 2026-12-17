@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -580,4 +581,248 @@ func TestRolloutHistoryWrapsGetAndList403WithResourceActionError(t *testing.T) {
 			t.Fatalf("actionErr = %#v, want list/replicasets/empty-name forbidden", actionErr)
 		}
 	})
+}
+
+func TestDisposableOnlyModeBlocksRealUserHomeAndTildeKubePaths(t *testing.T) {
+	currentUser, err := user.Current()
+	if err != nil || strings.TrimSpace(currentUser.HomeDir) == "" {
+		t.Skipf("user.Current unavailable: %v", err)
+	}
+	realHome := currentUser.HomeDir
+	isoHome := t.TempDir()
+
+	t.Setenv("HOME", isoHome)
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	blockedPaths := []string{
+		filepath.Join(realHome, ".kube", "config"),
+		filepath.Join(realHome, ".config", "..", ".kube", "config"),
+		"~/.kube/config",
+		"~/.kube",
+		"~/.config/../.kube/config",
+	}
+	for _, candidate := range blockedPaths {
+		if !isPathWithinUserKubeDir(candidate) {
+			t.Errorf("isPathWithinUserKubeDir(%q) = false, want true", candidate)
+		}
+	}
+
+	safeDisposable := filepath.Join(t.TempDir(), "disposable.yaml")
+	if isPathWithinUserKubeDir(safeDisposable) {
+		t.Errorf("isPathWithinUserKubeDir(%q) = true, want false", safeDisposable)
+	}
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []string{filepath.Join(realHome, ".kube", "config"), "~/.kube/config"} {
+		if _, reloadErr := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: candidate}); !errors.Is(reloadErr, api.ErrKubeconfigInvalid) {
+			t.Errorf("ReloadKubeconfig(%q) err = %v, want ErrKubeconfigInvalid", candidate, reloadErr)
+		}
+	}
+
+	// KUBECONFIG pointing at ~/.kube/config or realHome/.kube/config must be
+	// ignored cleanly in disposable-only mode without reading real home.
+	for _, envVal := range []string{"~/.kube/config", filepath.Join(realHome, ".kube", "config")} {
+		t.Setenv("KUBECONFIG", envVal)
+		isolated, newErr := New()
+		if newErr != nil {
+			t.Fatal(newErr)
+		}
+		status, statusErr := isolated.KubeconfigStatus()
+		if statusErr != nil {
+			t.Fatal(statusErr)
+		}
+		if status.State != "missing" || status.Source != "disposable" || len(status.Paths) != 0 {
+			t.Errorf("KUBECONFIG=%q status = %#v, want missing/disposable with empty paths", envVal, status)
+		}
+		if contexts, ctxErr := isolated.Contexts(); ctxErr != nil || len(contexts) != 0 {
+			t.Errorf("KUBECONFIG=%q contexts = %#v err=%v, want empty", envVal, contexts, ctxErr)
+		}
+	}
+}
+
+func TestDiagnosticRedactionScrubsSecretsTokensPEMAndEndpoints(t *testing.T) {
+	raw := "yaml error near https://api.prod.example.com:6443/v1 token: super-secret-token-123 password=\"hunter2\" Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig -----BEGIN RSA PRIVATE KEY-----\nsecond line secret"
+	redacted := redactSensitiveDiagnosticText(raw)
+	for _, sensitive := range []string{
+		"api.prod.example.com",
+		"super-secret-token-123",
+		"hunter2",
+		"eyJhbGciOiJIUzI1NiJ9",
+		"BEGIN RSA PRIVATE KEY",
+		"second line secret",
+	} {
+		if strings.Contains(redacted, sensitive) {
+			t.Errorf("redactSensitiveDiagnosticText leaked %q in %q", sensitive, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "[REDACTED]") || !strings.Contains(redacted, "[redacted-endpoint]") {
+		t.Errorf("expected explicit redaction markers in %q", redacted)
+	}
+
+	// Malformed kubeconfig containing sensitive fields must not leak secrets via KubeconfigStatus or Contexts.
+	malformedPath := filepath.Join(t.TempDir(), "malformed-secret.yaml")
+	malformed := "apiVersion: v1\nclusters:\n  - cluster: { server: https://secret-cluster.example.test:6443, token: inline-canary-token-999\n"
+	if err := os.WriteFile(malformedPath, []byte(malformed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", malformedPath)
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := cluster.KubeconfigStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(status)
+	for _, canary := range []string{"secret-cluster.example.test", "inline-canary-token-999"} {
+		if strings.Contains(string(encoded), canary) {
+			t.Errorf("malformed KubeconfigStatus leaked %q: %s", canary, encoded)
+		}
+	}
+	if _, ctxErr := cluster.Contexts(); ctxErr != nil {
+		for _, canary := range []string{"secret-cluster.example.test", "inline-canary-token-999"} {
+			if strings.Contains(ctxErr.Error(), canary) {
+				t.Errorf("Contexts() error leaked %q: %v", canary, ctxErr)
+			}
+		}
+	}
+}
+
+func TestSelectContextBrokenRefsEmptyServerAndDisposableErrorsPreserveLiveClients(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "contexts.yaml")
+	missingTokenFile := filepath.Join(t.TempDir(), "sentinel-external-token-file")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "working",
+		Contexts: map[string]*clientcmdapi.Context{
+			"working":           {Cluster: "loopback", AuthInfo: "good-user", Namespace: "team-a"},
+			"k9k-broken-ref":    {Cluster: "missing-cluster", AuthInfo: "missing-user", Namespace: "team-a"},
+			"missing-user-only": {Cluster: "loopback", AuthInfo: "missing-user", Namespace: "team-a"},
+			"empty-server":      {Cluster: "no-server-cluster", AuthInfo: "good-user"},
+			"token-file-ctx":    {Cluster: "loopback", AuthInfo: "file-user"},
+		},
+		Clusters: map[string]*clientcmdapi.Cluster{
+			"loopback":          {Server: "https://127.0.0.1:6443"},
+			"no-server-cluster": {Server: ""},
+		},
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{
+			"good-user": {Token: "synthetic-loopback-token"},
+			"file-user": {TokenFile: missingTokenFile},
+		},
+	}, configPath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", configPath)
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := cluster.KubeconfigStatus()
+	if err != nil || status.State != "ready" || status.ActiveContext != "working" {
+		t.Fatalf("initial status = %#v err=%v, want ready/working", status, err)
+	}
+	originalTyped := cluster.typed
+
+	// InspectContext detects empty server endpoint without exposing endpoints.
+	emptyServerInspection, err := cluster.InspectContext("empty-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasEmptyServerDiag := false
+	for _, diag := range emptyServerInspection.Diagnostics {
+		if diag.Code == "cluster_server_empty" && diag.Severity == "error" {
+			hasEmptyServerDiag = true
+		}
+	}
+	if !hasEmptyServerDiag {
+		t.Fatalf("InspectContext(empty-server) missing cluster_server_empty diagnostic: %#v", emptyServerInspection.Diagnostics)
+	}
+
+	// Selecting k9k-broken-ref names missing-cluster & missing-user cleanly (not KUBERNETES_MASTER).
+	if err := cluster.SelectContext("k9k-broken-ref"); !errors.Is(err, api.ErrContextInvalid) {
+		t.Fatalf("SelectContext(k9k-broken-ref) = %v, want ErrContextInvalid", err)
+	} else {
+		msg := err.Error()
+		if !strings.Contains(msg, "missing-cluster") || !strings.Contains(msg, "missing-user") {
+			t.Errorf("broken-ref error should name missing-cluster and missing-user, got: %q", msg)
+		}
+		if strings.Contains(msg, "KUBERNETES_MASTER") {
+			t.Errorf("broken-ref error should not expose confusing KUBERNETES_MASTER hint: %q", msg)
+		}
+	}
+
+	// Selecting a context with valid cluster but missing user fails cleanly instead of connecting anonymously.
+	if err := cluster.SelectContext("missing-user-only"); !errors.Is(err, api.ErrContextInvalid) || !strings.Contains(err.Error(), "missing-user") {
+		t.Fatalf("SelectContext(missing-user-only) = %v, want ErrContextInvalid naming missing-user", err)
+	}
+
+	// Selecting a cluster with empty server fails with ErrContextInvalid.
+	if err := cluster.SelectContext("empty-server"); !errors.Is(err, api.ErrContextInvalid) || !strings.Contains(err.Error(), "no server endpoint") {
+		t.Fatalf("SelectContext(empty-server) = %v, want ErrContextInvalid naming missing server endpoint", err)
+	}
+
+	// In disposable-only mode, selecting a context with a missing external tokenFile
+	// must fail on disposable policy without leaking the external file path.
+	if err := cluster.SelectContext("token-file-ctx"); !errors.Is(err, api.ErrContextInvalid) {
+		t.Fatalf("SelectContext(token-file-ctx) = %v, want ErrContextInvalid", err)
+	} else {
+		if !strings.Contains(err.Error(), "external credential file paths") {
+			t.Errorf("token-file-ctx error = %q, want disposable external credential policy reason", err.Error())
+		}
+		if strings.Contains(err.Error(), "sentinel-external-token-file") {
+			t.Errorf("token-file-ctx error leaked external path: %q", err.Error())
+		}
+	}
+
+	// Every rejected context switch must leave the live "working" client untouched.
+	if cluster.typed != originalTyped {
+		t.Fatal("failed context selections replaced live typed client")
+	}
+	afterStatus, err := cluster.KubeconfigStatus()
+	if err != nil || afterStatus.State != "ready" || afterStatus.ActiveContext != "working" {
+		t.Fatalf("status after failed selections = %#v err=%v, want ready/working", afterStatus, err)
+	}
+}
+
+func TestContextNamespaceMutationsValidateDNS1123(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "ns-validate.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "dev",
+		Contexts: map[string]*clientcmdapi.Context{
+			"dev": {Cluster: "c1", AuthInfo: "u1", Namespace: "team-a"},
+		},
+		Clusters:  map[string]*clientcmdapi.Cluster{"c1": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{"u1": {Token: "tok"}},
+	}, configPath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", configPath)
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cluster.UpdateContextNamespace("dev", "INVALID_NS"); err == nil {
+		t.Fatal("UpdateContextNamespace unexpectedly accepted invalid DNS-1123 label")
+	}
+	if err := cluster.CopyContext("dev", "dev-bad", "-bad-ns"); err == nil {
+		t.Fatal("CopyContext unexpectedly accepted invalid DNS-1123 label")
+	}
+	if err := cluster.UpdateContextNamespace("dev", "team-b"); err != nil {
+		t.Fatalf("UpdateContextNamespace(team-b) = %v", err)
+	}
+	if err := cluster.CopyContext("dev", "dev-default", ""); err != nil {
+		t.Fatalf("CopyContext with empty default namespace = %v", err)
+	}
 }
