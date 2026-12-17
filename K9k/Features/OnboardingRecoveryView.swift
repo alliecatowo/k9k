@@ -26,30 +26,50 @@ struct OnboardingRecoveryView: View {
     @Environment(ClusterStore.self) private var store
     let openContextManager: () -> Void
 
+    private var presentation: OnboardingRecoveryPresentation {
+        OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: store.connectionState,
+                kubeconfigStatus: store.kubeconfigStatus,
+                contexts: store.contexts,
+                selectedContext: store.selectedContext,
+                connectionDiagnostic: store.connectionDiagnostic,
+                contextSelectionError: store.contextSelectionError,
+                explicitKubeconfigPath: store.explicitKubeconfigPath,
+                isDisposableOnly: store.isDisposableOnly,
+                isReadOnly: store.isReadOnly,
+                isBusy: store.isLoading || store.isSelectingContext
+            )
+        )
+    }
+
     var body: some View {
+        let model = presentation
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                headerSection
-                if store.isDisposableOnly {
-                    disposableSessionBanner
+                headerSection(model)
+                if let banner = model.disposablePolicyBanner {
+                    disposableSessionBanner(banner)
                 }
-                actionButtons
-                if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
+                actionButtons(model.actions)
+                if let selectionError = model.contextSelectionError {
                     contextSelectionErrorSection(selectionError)
                 }
-                if let status = store.kubeconfigStatus,
-                   shouldShowDiagnosticsSection(status) {
-                    diagnosticsSection(status)
+                handoffStepsSection(model.handoffSteps)
+                if model.showsContextsBeforeDiagnostics && model.showsAvailableContexts {
+                    availableContextsSection(model)
                 }
-                if let diagnostic = store.connectionDiagnostic,
-                   shouldShowConnectionDiagnosticSection(diagnostic) {
-                    connectionDiagnosticSection(diagnostic)
+                if let diagnostics = model.diagnosticsSection {
+                    diagnosticsSection(diagnostics)
                 }
-                if !store.contexts.isEmpty {
-                    availableContextsSection
+                if let recovery = model.connectionRecoverySection {
+                    connectionDiagnosticSection(recovery)
                 }
-                if let status = store.kubeconfigStatus {
-                    kubeconfigPathsSection(status)
+                if !model.showsContextsBeforeDiagnostics && model.showsAvailableContexts {
+                    availableContextsSection(model)
+                }
+                if let sourceLine = model.sourceSummaryLine {
+                    sourceFooterSection(sourceLine: sourceLine, technicalDetails: model.sourceTechnicalDetails)
                 }
             }
             .frame(maxWidth: 660, alignment: .leading)
@@ -57,112 +77,48 @@ struct OnboardingRecoveryView: View {
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .background(WindowBackgroundShapeStyle.windowBackground)
-        .navigationTitle(headline)
+        .navigationTitle(model.headline)
     }
 
-    private var disposablePolicyDiagnostic: KubeconfigDiagnostic? {
-        store.kubeconfigStatus?.diagnostics.first(where: { $0.code == "disposable_policy_blocked" })
-    }
-
-    private var isDisposablePolicyBlocked: Bool {
-        disposablePolicyDiagnostic != nil
-    }
-
-    private func shouldShowDiagnosticsSection(_ status: KubeconfigStatus) -> Bool {
-        let hasErrorText = !(status.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if store.connectionState == .invalidKubeconfig || store.connectionState == .invalidContext {
-            return !status.diagnostics.isEmpty || hasErrorText
-        }
-        let actionableDiagnostics = status.diagnostics.filter {
-            $0.code != "disposable_kubeconfig_required" && $0.code != "current_context_unset"
-        }
-        return !actionableDiagnostics.isEmpty
-    }
-
-    private var headline: String {
-        switch store.connectionState {
-        case .connecting: "Connecting to Kubernetes…"
-        case .needsKubeconfig:
-            store.kubeconfigStatus?.state == "empty" ? "No Contexts in Kubeconfig" : "Connect a Kubernetes Cluster"
-        case .invalidKubeconfig: "Kubeconfig Could Not Be Loaded"
-        case .needsContextSelection: "Select a Kubernetes Context"
-        case .invalidContext:
-            isDisposablePolicyBlocked ? "Context Blocked by Disposable-Only Policy" : "Current Kubeconfig Context Is Invalid"
-        case .authenticationFailed: store.connectionDiagnostic?.title ?? "Authentication Failed"
-        case .accessDenied: store.connectionDiagnostic?.title ?? "Cluster Access Denied"
-        case .unreachable: store.connectionDiagnostic?.title ?? "Cluster Unreachable"
-        case .ready: "Connected"
+    private func color(for tone: OnboardingStatusTone) -> Color {
+        switch tone {
+        case .accent: .accentColor
+        case .warning: .orange
+        case .danger: .red
+        case .success: .green
+        case .neutral: .secondary
         }
     }
 
-    private var summaryText: String {
-        switch store.connectionState {
-        case .connecting:
-            "Inspecting kubeconfig and checking Kubernetes API discovery."
-        case .needsKubeconfig:
-            if store.kubeconfigStatus?.state == "empty" {
-                "K9k loaded your kubeconfig file, but it does not define any contexts yet. Add a cluster context or choose another kubeconfig file."
-            } else if store.isDisposableOnly {
-                "Choose an explicit disposable kubeconfig file outside ~/.kube pointing to a loopback HTTPS cluster (127.0.0.1 or [::1]), or reload once one is configured."
-            } else {
-                "K9k did not find a kubeconfig file at the configured location. Choose an existing kubeconfig file or create one (for example with kind, minikube, or your cloud CLI) and reload."
-            }
-        case .invalidKubeconfig:
-            "K9k could not read or parse the configured kubeconfig file. Choose another file or inspect technical details below."
-        case .needsContextSelection:
-            "Your kubeconfig defines \(store.contexts.count) context\(store.contexts.count == 1 ? "" : "s"), but no current-context is selected. Choose one below to connect."
-        case .invalidContext:
-            if isDisposablePolicyBlocked {
-                "Disposable-only mode only connects to explicit loopback HTTPS clusters (127.0.0.1 or [::1]) without proxies, exec authentication, or external credential files."
-            } else {
-                "The kubeconfig current-context cannot be loaded. Pick a working context below or inspect context references."
-            }
-        case .authenticationFailed, .accessDenied, .unreachable:
-            store.connectionDiagnostic?.explanation ?? "K9k could not reach the Kubernetes API server for the selected context."
-        case .ready:
-            ""
-        }
-    }
-
-    private var symbolName: String {
-        switch store.connectionState {
-        case .connecting: "arrow.triangle.2.circlepath"
-        case .needsKubeconfig: "doc.badge.gearshape"
-        case .invalidKubeconfig, .invalidContext: "exclamationmark.triangle.fill"
-        case .needsContextSelection: "server.rack"
-        case .authenticationFailed: "key.slash"
-        case .accessDenied: "hand.raised.fill"
-        case .unreachable: "wifi.exclamationmark"
-        case .ready: "checkmark.shield"
-        }
-    }
-
-    private var symbolColor: Color {
-        switch store.connectionState {
-        case .connecting, .needsKubeconfig, .needsContextSelection: .accentColor
-        case .invalidKubeconfig, .invalidContext, .authenticationFailed, .accessDenied: .orange
-        case .unreachable: .red
-        case .ready: .green
-        }
-    }
-
-    private var headerSection: some View {
+    private func headerSection(_ model: OnboardingRecoveryPresentation) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            if store.connectionState == .connecting {
+            if model.isConnecting {
                 ProgressView()
                     .controlSize(.regular)
                     .frame(width: 28, height: 28)
             } else {
-                Image(systemName: symbolName)
+                Image(systemName: model.symbolName)
                     .font(.system(size: 24, weight: .medium))
-                    .foregroundStyle(symbolColor)
+                    .foregroundStyle(color(for: model.tone))
                     .frame(width: 28, height: 28)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(headline)
-                    .font(.title3.weight(.semibold))
-                Text(summaryText)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(model.headline)
+                        .font(.title3.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if model.isReadOnly {
+                        Label("Read-Only", systemImage: "lock.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .fixedSize()
+                    }
+                }
+                Text(model.summary)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -170,18 +126,24 @@ struct OnboardingRecoveryView: View {
         }
     }
 
-    private var disposableSessionBanner: some View {
+    private func disposableSessionBanner(_ banner: DisposablePolicySummary) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "shield.lefthalf.filled")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Disposable-Only Session")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(banner.title)
                     .font(.callout.weight(.semibold))
-                Text("Personal preferences and ~/.kube/config are isolated and never read or modified. Choose an explicit disposable kubeconfig file to connect.")
+                Text(banner.summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                ForEach(banner.permittedRules, id: \.self) { rule in
+                    Text("• \(rule)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(12)
@@ -211,53 +173,116 @@ struct OnboardingRecoveryView: View {
         .accessibilityIdentifier("onboarding.contextSelectionError")
     }
 
-    private var actionButtons: some View {
+    private func actionButtons(_ actions: [OnboardingActionDescriptor]) -> some View {
         WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
-            Button {
-                Task { await store.reloadKubeconfig() }
-            } label: {
-                Label(store.connectionState == .unreachable || store.connectionState == .authenticationFailed || store.connectionState == .accessDenied ? "Retry Connection" : "Reload Kubeconfig", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(store.isLoading || store.isSelectingContext)
-            .accessibilityIdentifier("onboarding.reloadButton")
-
-            Button {
-                if let path = KubeconfigFilePicker.chooseFile() {
-                    Task { await store.reloadKubeconfig(path: path) }
-                }
-            } label: {
-                Label("Choose Kubeconfig…", systemImage: "folder")
-            }
-            .disabled(store.isLoading || store.isSelectingContext)
-            .accessibilityIdentifier("onboarding.chooseKubeconfigButton")
-
-            if store.explicitKubeconfigPath != nil && !store.isDisposableOnly {
-                Button("Use Default Kubeconfig") {
-                    Task { await store.reloadKubeconfig(useDefault: true) }
-                }
-                .disabled(store.isLoading || store.isSelectingContext)
-                .accessibilityIdentifier("onboarding.useDefaultButton")
-            }
-
-            if !store.contexts.isEmpty {
-                Button("Manage Contexts…", action: openContextManager)
-                    .disabled(store.isLoading || store.isSelectingContext)
-                    .accessibilityIdentifier("onboarding.manageContextsButton")
+            ForEach(actions) { action in
+                onboardingActionButton(action)
             }
         }
     }
 
-    private func diagnosticsSection(_ status: KubeconfigStatus) -> some View {
-        let count = status.diagnostics.count
-        let summary = count > 0
-            ? "\(count) kubeconfig \(count == 1 ? "issue" : "issues") reported. Expand Technical Details to inspect parser and reference messages."
-            : "Kubeconfig validation reported an error. Expand Technical Details to inspect the raw message."
-        return GroupBox("Diagnostics") {
-            VStack(alignment: .leading, spacing: 6) {
-                if store.connectionState == .invalidContext, let blocked = disposablePolicyDiagnostic {
+    @ViewBuilder
+    private func onboardingActionButton(_ action: OnboardingActionDescriptor) -> some View {
+        if action.isProminent {
+            Button {
+                perform(action.kind)
+            } label: {
+                Label(action.title, systemImage: action.systemImage)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(action.isDisabled)
+            .accessibilityIdentifier(action.accessibilityIdentifier)
+        } else {
+            Button {
+                perform(action.kind)
+            } label: {
+                Label(action.title, systemImage: action.systemImage)
+            }
+            .disabled(action.isDisabled)
+            .accessibilityIdentifier(action.accessibilityIdentifier)
+        }
+    }
+
+    private func perform(_ action: OnboardingActionKind) {
+        switch action {
+        case .chooseKubeconfig:
+            if let path = KubeconfigFilePicker.chooseFile() {
+                Task { await store.reloadKubeconfig(path: path) }
+            }
+        case .reloadKubeconfig, .retryConnection:
+            Task { await store.reloadKubeconfig() }
+        case .useDefaultKubeconfig:
+            guard !store.isDisposableOnly else { return }
+            Task { await store.reloadKubeconfig(useDefault: true) }
+        case .manageContexts:
+            openContextManager()
+        }
+    }
+
+    private func handoffStepsSection(_ steps: [OnboardingHandoffStep]) -> some View {
+        GroupBox("Setup Steps") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(steps) { step in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: stepSymbol(for: step))
+                            .font(.callout)
+                            .foregroundStyle(stepColor(for: step.status))
+                            .frame(width: 18, height: 18)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(step.title)
+                                .font(.callout.weight(step.status == .active || step.status == .blocked ? .semibold : .medium))
+                                .foregroundStyle(step.status == .upcoming ? .secondary : .primary)
+                            Text(step.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Step \(step.number): \(step.title), \(stepStatusLabel(for: step.status)). \(step.detail)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+        }
+        .accessibilityIdentifier("onboarding.setupSteps")
+    }
+
+    private func stepSymbol(for step: OnboardingHandoffStep) -> String {
+        switch step.status {
+        case .completed: "checkmark.circle.fill"
+        case .active: "\(step.number).circle.fill"
+        case .blocked: "exclamationmark.circle.fill"
+        case .upcoming: "\(step.number).circle"
+        }
+    }
+
+    private func stepColor(for status: OnboardingStepStatus) -> Color {
+        switch status {
+        case .completed: .green
+        case .active: .accentColor
+        case .blocked: .orange
+        case .upcoming: .secondary
+        }
+    }
+
+    private func stepStatusLabel(for status: OnboardingStepStatus) -> String {
+        switch status {
+        case .completed: "completed"
+        case .active: "current step"
+        case .blocked: "needs attention"
+        case .upcoming: "upcoming"
+        }
+    }
+
+    private func diagnosticsSection(_ diagnostics: OnboardingDiagnosticsPresentation) -> some View {
+        GroupBox(diagnostics.sectionTitle) {
+            VStack(alignment: .leading, spacing: 8) {
+                if diagnostics.isPolicyBlock {
                     Label {
-                        Text(blocked.message)
+                        Text(diagnostics.headlineSummary)
                             .font(.callout)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -267,49 +292,42 @@ struct OnboardingRecoveryView: View {
                     }
                 } else {
                     Label {
-                        Text(summary)
+                        Text(diagnostics.headlineSummary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     } icon: {
-                        Image(systemName: status.diagnostics.contains(where: { $0.severity == "error" }) ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                            .foregroundStyle(status.diagnostics.contains(where: { $0.severity == "error" }) ? .red : .orange)
+                        Image(systemName: diagnostics.isErrorSeverity ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                            .foregroundStyle(diagnostics.isErrorSeverity ? .red : .orange)
                     }
                 }
-                KubeconfigDiagnosticsDisclosure(error: status.error, diagnostics: status.diagnostics)
+                OnboardingTechnicalDetailsDisclosure(details: diagnostics.technicalDetails)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 2)
         }
     }
 
-    private func shouldShowConnectionDiagnosticSection(_ diagnostic: OperationalDiagnostic) -> Bool {
-        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasDistinctHint = !hint.isEmpty && hint.caseInsensitiveCompare(explanation) != .orderedSame
-        let hasRawDetail = !diagnostic.rawDetail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasDistinctHint || hasRawDetail
-    }
-
-    private func connectionDiagnosticSection(_ diagnostic: OperationalDiagnostic) -> some View {
-        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
-        let showsHint = !hint.isEmpty && hint.caseInsensitiveCompare(explanation) != .orderedSame
-        return GroupBox("Recovery Details") {
+    private func connectionDiagnosticSection(_ recovery: OnboardingConnectionRecoveryPresentation) -> some View {
+        GroupBox(recovery.sectionTitle) {
             VStack(alignment: .leading, spacing: 6) {
-                if showsHint {
+                if let hint = recovery.recoveryHint {
                     Text(hint)
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic, includeExplanation: false)
+                DiagnosticTechnicalDetailsDisclosure(
+                    summary: nil,
+                    rawDetail: recovery.redactedRawDetail,
+                    label: recovery.technicalDetailsLabel
+                )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 2)
         }
     }
 
-    private var availableContextsSection: some View {
+    private func availableContextsSection(_ model: OnboardingRecoveryPresentation) -> some View {
         GroupBox("Available Contexts") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(store.contexts) { context in
@@ -324,7 +342,7 @@ struct OnboardingRecoveryView: View {
                                     .truncationMode(.middle)
                                     .help(context.name)
                                 if isInvalidCurrent {
-                                    Text(isDisposablePolicyBlocked ? "Blocked" : "Invalid Current")
+                                    Text(model.isDisposablePolicyBlocked ? "Blocked" : "Invalid Current")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.orange)
                                         .padding(.horizontal, 6)
@@ -369,40 +387,27 @@ struct OnboardingRecoveryView: View {
         }
     }
 
-    private func kubeconfigPathsSection(_ status: KubeconfigStatus) -> some View {
-        GroupBox("Kubeconfig Source (\(status.sourceDisplayName))") {
-            VStack(alignment: .leading, spacing: 6) {
-                if status.paths.isEmpty {
-                    Text("No kubeconfig paths configured.")
+    @ViewBuilder
+    private func sourceFooterSection(sourceLine: String, technicalDetails: OnboardingTechnicalDetails?) -> some View {
+        if let technicalDetails {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(sourceLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(status.paths) { file in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: file.exists && file.readable ? "checkmark.circle.fill" : (file.exists ? "exclamationmark.triangle.fill" : "xmark.circle"))
-                                .foregroundStyle(file.exists && file.readable ? .green : (file.exists ? .orange : .secondary))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(file.path)
-                                    .font(.caption.monospaced())
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if let error = file.error, !error.isEmpty {
-                                    Text(error)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if !file.exists {
-                                    Text("File does not exist")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("onboarding.sourceSummary")
+                    OnboardingTechnicalDetailsDisclosure(details: technicalDetails)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 4)
+        } else {
+            Label(sourceLine, systemImage: "doc.text")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("onboarding.sourceSummary")
         }
     }
 }
@@ -607,11 +612,13 @@ struct DiagnosticTechnicalDetailsDisclosure: View {
     }
 
     private var trimmedSummary: String {
-        summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let raw = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "" : SensitiveMetadataRedactor.redactText(raw)
     }
 
     private var trimmedRawDetail: String {
-        rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "" : SensitiveMetadataRedactor.redactText(raw)
     }
 
     private var detailKey: String {
@@ -655,30 +662,61 @@ struct DiagnosticTechnicalDetailsDisclosure: View {
     }
 }
 
-private struct KubeconfigDiagnosticsDisclosure: View {
-    let error: String?
-    let diagnostics: [KubeconfigDiagnostic]
-    @State private var isExpanded = false
+private struct OnboardingTechnicalDetailsDisclosure: View {
+    let details: OnboardingTechnicalDetails
+    @State private var isExpanded: Bool
 
-    private var trimmedError: String {
-        error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-
-    private var showsStandaloneError: Bool {
-        guard !trimmedError.isEmpty else { return false }
-        return !diagnostics.contains(where: { $0.message.localizedCaseInsensitiveContains(trimmedError) })
-    }
-
-    private var contentKey: String {
-        "\(trimmedError)|\(diagnostics.map { "\($0.code):\($0.message)" }.joined(separator: ";"))"
+    init(details: OnboardingTechnicalDetails) {
+        self.details = details
+        self._isExpanded = State(initialValue: details.isExpandedByDefault)
     }
 
     var body: some View {
-        if showsStandaloneError || !diagnostics.isEmpty {
+        if details.hasContent {
             DisclosureGroup(isExpanded: $isExpanded) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if showsStandaloneError {
-                        Text(trimmedError)
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Source: \(details.sourceDisplayName) · Contexts: \(details.contextCount)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if details.files.isEmpty {
+                            Text("Kubeconfig files: none configured")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(details.files) { file in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Image(systemName: file.exists && file.readable ? "checkmark.circle.fill" : (file.exists ? "exclamationmark.triangle.fill" : "xmark.circle"))
+                                        .font(.caption2)
+                                        .foregroundStyle(file.exists && file.readable ? .green : (file.exists ? .orange : .secondary))
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(file.redactedPath) (\(file.statusLabel))")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if let error = file.redactedError, !error.isEmpty {
+                                            Text(error)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.red)
+                                                .textSelection(.enabled)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    if let standaloneError = details.standaloneError, !standaloneError.isEmpty {
+                        Text(standaloneError)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -687,9 +725,10 @@ private struct KubeconfigDiagnosticsDisclosure: View {
                             .padding(8)
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    ForEach(diagnostics) { diagnostic in
+
+                    ForEach(details.diagnostics) { diagnostic in
                         Label {
-                            Text(diagnostic.message)
+                            Text(diagnostic.redactedMessage)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
@@ -700,15 +739,22 @@ private struct KubeconfigDiagnosticsDisclosure: View {
                                 .foregroundStyle(diagnostic.severity == "error" ? .red : .orange)
                         }
                     }
+
+                    Text("Home directory paths and credential material are redacted from technical details.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 4)
             } label: {
-                Text("Technical Details")
+                Text(details.label)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
             }
-            .onChange(of: contentKey) { _, _ in isExpanded = false }
+            .onChange(of: details.contentKey) { _, _ in
+                isExpanded = details.isExpandedByDefault
+            }
             .accessibilityIdentifier("onboarding.diagnosticsTechnicalDetails")
         }
     }
