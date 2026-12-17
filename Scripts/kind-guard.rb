@@ -245,7 +245,7 @@ def cmd_paths(args)
   real_kube = canonical_real_path(kubeconfig)
   real_personas = canonical_real_path(personas)
 
-  forbidden_dirs = %w[/ /tmp /private/tmp /var /private/var /Users]
+  forbidden_dirs = %w[/ /tmp /private/tmp /var /private/var /Users /Applications]
   if forbidden_dirs.include?(real_dir) || real_dir == real_root || real_dir == real_local_root
     fail_guard("Refusing unsafe K9K_KIND_DIR '#{real_dir}'.")
   end

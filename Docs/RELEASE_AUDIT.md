@@ -1,8 +1,14 @@
 # K9k release audit and implementation backlog
 
-Audit date: 2026-08-07  
-Audited revision: `0e5069e`  
-Target: macOS Tahoe 26+, Swift 6, Go 1.25, Kubernetes client libraries 0.35
+- Original audit date: 2026-08-07
+- Original audited revision: `0e5069e`
+- Original baseline: macOS Tahoe 26+, Swift 6, Go 1.25, Kubernetes client libraries 0.35
+
+> [!NOTE]
+> **Current repository baseline update**:
+> - **Toolchain & dependencies**: macOS Tahoe 26+, Swift 6, Go `1.27` (`Backend/go.mod`: `go 1.27.0`), Kubernetes client libraries `k8s.io/* v0.37.2` (`helm.sh/helm/v3 v3.22.1`).
+> - **Active CI & verification harnesses**: `.github/workflows/ci.yml` (Go formatting/race/vet/build, macOS app build, Swift policy/onboarding/UI/geometry/benchmark harnesses, installer/Kind/preview safety audits) and `.github/workflows/release.yml` (tag/dispatch release packaging and Homebrew cask rendering).
+> - **Signing status (truthful disclosure)**: Local preview (`Scripts/package-preview.sh`) and release artifacts built without Apple distribution secrets remain **ad-hoc signed only (`codesign --sign -`)** — they are **not** Developer ID signed and **not** notarized until distribution signing credentials are configured.
 
 ## Decision
 
@@ -78,13 +84,13 @@ Status meanings: **Done** has implementation and verification evidence; **Assign
 | K9K-IPC-008 | P1 | Open | Unary IPC work has deadlines, concurrency limits, and cancellation. |
 | K9K-PERF-009 | P1 | Open | Service forwarding resolves one Pod without returning a raw Pod list. |
 | K9K-UI-010 | P1 | Open | Primary toolbar actions remain discoverable without opaque overflow. |
-| K9K-UI-011 | P1 | Open | Command Palette supports reliable keyboard result navigation. |
+| K9K-UI-011 | P1 | Partial | Command Palette has deterministic matching and keyboard handlers; live AX arrow-key verification remains open. |
 | K9K-UI-012 | P1 | Done | Inspector values remain readable and reveal work is latency-aware. |
 | K9K-MAN-013 | P1 | Open | Manifest Workspace safely renders bounded local Kustomizations. |
 | K9K-NAV-014 | P1 | Open | Aggregate workload browsing and direct Show Pods navigation. |
 | K9K-LOG-015 | P1 | Open | Opt-in merged logs for sidecar-heavy Pods. |
-| K9K-REL-016 | P1 | Partial | Non-mutating CI and a signed/notarized release path. |
-| K9K-QA-017 | P1 | Partial | Swift behavioral and UI regression tests cover safety-critical state. |
+| K9K-REL-016 | P1 | Partial | Non-mutating CI, tooling/preview audits, and ad-hoc preview/release packaging exist; Developer ID signing, notarization, and SBOM remain open. |
+| K9K-QA-017 | P1 | Partial | Standalone Swift behavioral/UI/geometry/preview harnesses run in CI; native XCTest target and remaining coverage remain open. |
 | K9K-LOCAL-018 | P2 | Open | Local plugin/scanner output and process lifecycle remain bounded. |
 | K9K-A11Y-019 | P2 | Open | Reduced Motion/Transparency, contrast, and VoiceOver are verified. |
 | K9K-UI-020 | P2 | Open | Operational sheets use consistent, resizable native presentation. |
@@ -92,7 +98,7 @@ Status meanings: **Done** has implementation and verification evidence; **Assign
 | K9K-OPS-022 | P2 | Open | Completed/failed Pod cleanup has a safe preview and UID preconditions. |
 | K9K-HELM-023 | P2 | Open | Helm storage driver support is not hard-coded to Secrets. |
 | K9K-DOC-024 | P2 | Done | Architecture, README, notices, and parity claims match the product. |
-| K9K-APP-025 | P2 | Open | The New Cluster Window command works or is removed. |
+| K9K-APP-025 | P2 | Open | New Cluster Window opens a second window but still shares one app-level ClusterStore instead of per-window state. |
 | K9K-UI-026 | P3 | Open | Content surfaces remain flat; glass/material stays in navigation controls. |
 | K9K-REN-027 | P3 | Open | Remaining K9s custom renderer compatibility is explicit and tested. |
 
@@ -203,7 +209,7 @@ At ordinary width, Command Palette, Help, inspector toggle, import, and the reso
 
 ### K9K-UI-011 — Fix Command Palette keyboard navigation
 
-The focused text field consumes Up/Down before the current `onKeyPress` handlers update the active row. `⌘K` must focus search; Up/Down must visibly and accessibly change one result; Return activates it; Escape closes it. Add an AX smoke test.
+`CommandPaletteView` now implements a deterministic `CommandPaletteMatcher`, `highlightedItemID` selection state, `ScrollViewReader`, accessibility labels/hints, and `.onKeyPress` handlers for Up/Down/Return/Escape. Remaining work: confirm under live macOS AX interaction that a focused `TextField` does not intercept Up/Down before the palette updates the active row, and add an automated AX smoke test.
 
 ### K9K-UI-012 — Make inspector detail readable without reintroducing reveal jank
 
@@ -223,11 +229,11 @@ The current single-container viewer now supports regular, init, and ephemeral co
 
 ### K9K-REL-016 — Establish CI and a distributable release path
 
-There is no checked-in CI workflow. `mise check` mutates source with `gofmt -w`; the current script builds an unsigned Debug app and copies the helper after Xcode build. Add non-mutating format checks, Go test/vet/race, app build, and integration gates for pull requests. For tags, bundle before signing, archive, sign, verify, notarize/staple, and publish checksums plus an SBOM. Add a real app icon and verify the final bundle has no development override.
+Checked-in CI (`.github/workflows/ci.yml`), release automation (`.github/workflows/release.yml`), non-mutating Go format checks (`Scripts/check-go-format.sh`), hardened local preview packaging (`Scripts/package-preview.sh`), and offline tooling/preview safety suites (`Scripts/check-tooling.sh`, `Scripts/test-preview-safety.sh`) are now active. Release and local preview builds without Apple distribution secrets remain locally ad-hoc signed only (`codesign --sign -`) — they are not Developer ID signed and not notarized. Remaining work: configure Developer ID signing and notarization/stapling (`Scripts/notarize.sh`), publish an SBOM alongside checksums, and verify final distribution artifacts have no development override.
 
 ### K9K-QA-017 — Add Swift behavioral and UI tests
 
-The Xcode project has only the app target. Add focused tests for CoreClient fragmentation/restart/policy replay, context state generation, resource paging/watch coalescing, port-forward reconnect, local process caps, navigation, and split-view/inspector geometry. Keep Kind acceptance separate from deterministic unit/UI tests.
+The Xcode project still has only the app target, while standalone Swift and offline harnesses now run in CI covering `CoreClient` policy replay (`Scripts/test-core-client-policy.sh`), onboarding and permission-error recovery (`Scripts/test-onboarding-recovery.sh`), macOS SwiftUI/AppKit integration (`Scripts/test-macos-ui-harness.sh`), workspace geometry (`Scripts/check-workspace-geometry.sh`), bounded benchmark history (`Scripts/test-benchmark-history.sh`), disposable Kind safety (`Scripts/kind-tooling-test.sh`), and preview safety (`Scripts/test-preview-safety.sh`). Remaining work: add a native XCTest target and expand coverage for `CoreClient` fragmentation, resource paging/watch coalescing, port-forward reconnect, and local process caps, keeping live Kind acceptance separate from deterministic unit/UI tests.
 
 ## P2/P3 tickets
 
@@ -261,7 +267,7 @@ The architecture still calls reconnect/relist unfinished while the parity ledger
 
 ### K9K-APP-025 — Fix the New Cluster Window command
 
-`New Cluster Window` currently has an empty action. Implement genuine independent per-window cluster state with standard window commands, or remove the command until that architecture exists. Never create two windows that misleadingly share selection/context state.
+`New Cluster Window` now invokes `openWindow(id: "workspace")` instead of an empty action, but `K9kApp` still injects one shared `@State` `ClusterStore` into every workspace window. Implement genuine independent per-window cluster state with standard window commands, or remove the command until that architecture exists. Never create two windows that misleadingly share selection/context state.
 
 ### K9K-UI-026 — Keep Liquid Glass out of dense content
 

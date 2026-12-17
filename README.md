@@ -90,7 +90,7 @@ The app never reads kubeconfig credentials into Swift. The helper owns Kubernete
 brew install --cask alliecatowo/tap/k9k
 ```
 
-Releases are Apple Silicon builds, ad-hoc signed and not yet notarized. The cask clears the quarantine flag so Gatekeeper does not block first launch; downloading the zip from the [Releases](https://github.com/alliecatowo/k9k/releases) page instead means right-click, Open. `checksums.txt` is attached to every release. Release builds are produced by `.github/workflows/release.yml`; Developer ID signing and notarization turn on automatically once the Apple secrets described in `Scripts/notarize.sh` exist.
+Releases are Apple Silicon builds that are currently **locally ad-hoc signed only** — they are **not** Developer ID signed and **not** notarized until the Apple distribution secrets described in `Scripts/notarize.sh` are configured. Do not bypass macOS Gatekeeper or quarantine protections; to build, sign locally, and verify from source on your own Mac, follow [LOCAL_PREVIEW_DEMO.md](Docs/LOCAL_PREVIEW_DEMO.md). `checksums.txt` is attached to every release on the [Releases](https://github.com/alliecatowo/k9k/releases) page, and release builds are produced by `.github/workflows/release.yml`.
 
 ## Build and run
 
@@ -110,10 +110,14 @@ For an isolated Kind fixture cluster (writes exclusively under `.local/kind-test
 mise run cluster:create
 mise run cluster:seed
 mise run cluster:smoke
-KUBECONFIG="$PWD/.local/kind-test/kubeconfig-personas.yaml" open DerivedData/Build/Products/Debug/K9k.app
+iso=$(mktemp -d "${TMPDIR:-/tmp}/k9k-kind-home.XXXXXX")
+mkdir -p "$iso/.config"
+HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  open -W -n DerivedData/Build/Products/Debug/K9k.app \
+  --args --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
 ```
 
-When finished, run `mise run cluster:destroy` to delete the disposable `k9k-test` cluster and remove `.local/kind-test/`. See [DISPOSABLE_KIND_TEST_PLAN.md](Docs/DISPOSABLE_KIND_TEST_PLAN.md) for the full onboarding and permission-recovery test plan.
+When finished, remove `"$iso"` and, if you created the disposable `k9k-test` cluster for this session, run `mise run cluster:destroy` to delete it and remove `.local/kind-test/`. See [DISPOSABLE_KIND_TEST_PLAN.md](Docs/DISPOSABLE_KIND_TEST_PLAN.md) for the full onboarding and permission-recovery test plan.
 
 ## Safety model
 

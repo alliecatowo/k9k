@@ -59,6 +59,29 @@ mkdir -p "$K9K_KIND_DIR" "$(dirname -- "$K9K_KIND_KUBECONFIG")"
 chmod 700 "$K9K_KIND_DIR"
 k9k_assert_safe_kind_env
 
+kind_dir_marker="$K9K_KIND_DIR/.k9k-kind-dir"
+if [ -L "$kind_dir_marker" ]; then
+  echo "Refusing symlinked marker file at $kind_dir_marker." >&2
+  exit 1
+fi
+printf 'K9k disposable Kind state directory (%s)\n' "$K9K_KIND_CLUSTER" > "$kind_dir_marker"
+chmod 600 "$kind_dir_marker"
+
+created_kubeconfig_pending=false
+cleanup_partial_kubeconfig() {
+  if [ "$created_kubeconfig_pending" = "true" ]; then
+    created_kubeconfig_pending=false
+    if [ -f "$K9K_KIND_KUBECONFIG" ] && [ ! -L "$K9K_KIND_KUBECONFIG" ]; then
+      rm -f "$K9K_KIND_KUBECONFIG"
+    fi
+  fi
+}
+trap cleanup_partial_kubeconfig EXIT
+trap 'cleanup_partial_kubeconfig; exit 129' HUP
+trap 'cleanup_partial_kubeconfig; exit 130' INT
+trap 'cleanup_partial_kubeconfig; exit 143' TERM
+
+created_kubeconfig_pending=true
 env -u KUBECONFIG kind create cluster \
   --name "$K9K_KIND_CLUSTER" \
   --config "$config_file" \
@@ -66,6 +89,7 @@ env -u KUBECONFIG kind create cluster \
 
 chmod 600 "$K9K_KIND_KUBECONFIG"
 k9k_validate_kubeconfig admin "$K9K_KIND_KUBECONFIG"
+created_kubeconfig_pending=false
 
 echo "Disposable Kind cluster ready."
 echo "Isolated kubeconfig: $K9K_KIND_KUBECONFIG"

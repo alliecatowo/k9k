@@ -7,20 +7,37 @@
 # ONLY — NEVER a Developer ID or notarized distribution artifact.
 #
 # Usage:
-#   Scripts/package-preview.sh [--dry-run] [--configuration Debug|Release] [outdir]
+#   Scripts/package-preview.sh [--dry-run] [--allow-dirty] [--configuration Debug|Release] [outdir]
 #   Scripts/package-preview.sh --verify-archive <path-to-preview.zip>
 set -eu
 
 dry_run=false
+allow_dirty=false
 configuration="Debug"
 verify_archive=""
 outdir=""
 saw_outdir=false
 
+verify_scratch=""
+unpack_dir=""
+cleanup_preview_tmp() {
+  if [ -n "$verify_scratch" ]; then
+    rm -rf "$verify_scratch"
+  fi
+  if [ -n "$unpack_dir" ]; then
+    rm -rf "$unpack_dir"
+  fi
+}
+trap cleanup_preview_tmp EXIT HUP INT TERM
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run)
       dry_run=true
+      shift
+      ;;
+    --allow-dirty)
+      allow_dirty=true
       shift
       ;;
     --configuration)
@@ -50,7 +67,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -*)
-      echo "Unknown option: $1 (usage: package-preview.sh [--dry-run] [--configuration Debug|Release] [outdir] | --verify-archive <zip>)" >&2
+      echo "Unknown option: $1 (usage: package-preview.sh [--dry-run] [--allow-dirty] [--configuration Debug|Release] [outdir] | --verify-archive <zip>)" >&2
       exit 1
       ;;
     *)
@@ -191,6 +208,25 @@ validate_outdir() {
   ' "$root" "$1"
 }
 
+verify_linked_libs() {
+  bin_path="$1"
+  otool_out=$(otool -L "$bin_path") || exit 1
+  ruby -e '
+    bin, out = ARGV
+    lines = out.lines.drop(1)
+    abort("otool -L returned no linked libraries for #{bin}") if lines.empty?
+    lines.each do |raw|
+      lib = raw.strip.sub(/\s+\(compatibility version.*\z/, "")
+      next if lib.empty?
+      allowed = lib.start_with?("/System/Library/", "/usr/lib/", "@rpath/", "@executable_path/")
+      unless allowed
+        warn "Disallowed dynamic library reference in #{bin}: #{lib}"
+        exit 1
+      end
+    end
+  ' "$bin_path" "$otool_out" || exit 1
+}
+
 verify_app_bundle() {
   target_app="$1"
   expected_arch="$2"
@@ -208,15 +244,20 @@ verify_app_bundle() {
       echo "Mach-O architecture mismatch on $req_exec: expected Mach-O $expected_arch, got $(file -b "$req_exec")" >&2
       exit 1
     fi
+    verify_linked_libs "$req_exec"
   done
 
   if [ -L "$info_plist" ] || [ ! -f "$info_plist" ]; then
     echo "Missing Info.plist at $info_plist" >&2
     exit 1
   fi
-  plutil -lint "$info_plist" >/dev/null
-  bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$info_plist")
-  bundle_exec=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$info_plist")
+  plutil -lint "$info_plist" >/dev/null || exit 1
+  bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$info_plist") || exit 1
+  bundle_exec=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$info_plist") || exit 1
+  bundle_pkg_type=$(/usr/libexec/PlistBuddy -c "Print :CFBundlePackageType" "$info_plist") || exit 1
+  bundle_short_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$info_plist") || exit 1
+  bundle_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$info_plist") || exit 1
+  bundle_min_macos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$info_plist") || exit 1
   if [ "$bundle_id" != "com.k9k.app" ]; then
     echo "Unexpected Info.plist CFBundleIdentifier: got '$bundle_id', expected 'com.k9k.app'" >&2
     exit 1
@@ -225,9 +266,24 @@ verify_app_bundle() {
     echo "Unexpected Info.plist CFBundleExecutable: got '$bundle_exec', expected 'K9k'" >&2
     exit 1
   fi
+  if [ "$bundle_pkg_type" != "APPL" ]; then
+    echo "Unexpected Info.plist CFBundlePackageType: got '$bundle_pkg_type', expected 'APPL'" >&2
+    exit 1
+  fi
+  if [ -z "$bundle_short_ver" ] || [ -z "$bundle_ver" ] || [ -z "$bundle_min_macos" ]; then
+    echo "Info.plist missing required non-empty version or LSMinimumSystemVersion metadata." >&2
+    exit 1
+  fi
 
-  codesign --verify --deep --strict "$target_app"
-  sig_info=$(codesign -dvv "$target_app" 2>&1)
+  codesign --verify --strict "$bundled_helper" || exit 1
+  helper_sig_info=$(codesign -dvv "$bundled_helper" 2>&1) || exit 1
+  if ! printf '%s\n' "$helper_sig_info" | grep -Fq "Signature=adhoc"; then
+    echo "Expected locally ad-hoc signature (Signature=adhoc) on bundled helper." >&2
+    exit 1
+  fi
+
+  codesign --verify --deep --strict "$target_app" || exit 1
+  sig_info=$(codesign -dvv "$target_app" 2>&1) || exit 1
   if ! printf '%s\n' "$sig_info" | grep -Fq "Signature=adhoc"; then
     echo "Expected locally ad-hoc signature (Signature=adhoc) on preview bundle." >&2
     exit 1
@@ -277,7 +333,7 @@ contexts:
 EOF
   chmod 600 "$verify_scratch/home/.kube/config" "$verify_scratch/external-prod.yaml"
 
-  if ! ruby -rjson -ropen3 -e '
+  ruby -rjson -ropen3 -e '
     helper, home, external_kc = ARGV
     decoy_kc = File.join(home, ".kube", "config")
     env = {
@@ -289,44 +345,100 @@ EOF
       "HTTP_PROXY" => nil,
       "HTTPS_PROXY" => nil,
       "ALL_PROXY" => nil,
+      "http_proxy" => nil,
+      "https_proxy" => nil,
+      "all_proxy" => nil,
+      "KUBERNETES_MASTER" => nil,
+      "KUBERNETES_SERVICE_HOST" => nil,
+      "KUBERNETES_SERVICE_PORT" => nil,
     }
+    ENV.keys.each { |k| env[k] = nil if k.match?(/\AKUBECTL_/i) }
+
     Open3.popen3(env, helper, "serve") do |stdin, stdout, stderr, thr|
       stdin.sync = true
+      stderr_thread = Thread.new do
+        begin
+          while stderr.read(4096)
+          end
+        rescue IOError
+          nil
+        end
+      end
+      buf = String.new(encoding: Encoding::BINARY)
+      read_line = lambda do |op|
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10.0
+        loop do
+          if (idx = buf.index("\n"))
+            return buf.slice!(0, idx + 1).force_encoding(Encoding::UTF_8)
+          end
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          raise "Timed out waiting for #{op}" if remaining <= 0
+          ready = IO.select([stdout], nil, nil, remaining)
+          raise "Timed out waiting for #{op}" unless ready
+          begin
+            buf << stdout.read_nonblock(65_536)
+          rescue IO::WaitReadable
+            next
+          rescue EOFError
+            raise "EOF waiting for #{op}"
+          end
+        end
+      end
       call_rpc = lambda do |id, op, params = {}|
         stdin.puts(JSON.generate({ version: 1, id: id, operation: op, params: params }))
-        line = stdout.gets
-        raise "EOF waiting for #{op}" unless line
+        line = read_line.call(op)
         env_json = JSON.parse(line)
         raise "mismatched id #{env_json["id"]}" unless env_json["id"] == id
         env_json
       end
 
-      ping = call_rpc.call("v1", "health.ping")
-      raise "bad ping #{ping}" unless ping["error"].nil? && ping.dig("result", "status") == "ok"
+      begin
+        ping = call_rpc.call("v1", "health.ping")
+        raise "bad ping #{ping}" unless ping["error"].nil? && ping.dig("result", "status") == "ok"
 
-      st = call_rpc.call("v2", "kubeconfig.status")
-      raise "bad disposable status #{st}" unless st["error"].nil? && st.dig("result", "state") == "missing" && st.dig("result", "source") == "disposable"
+        st = call_rpc.call("v2", "kubeconfig.status")
+        raise "bad disposable status #{st}" unless st["error"].nil? && st.dig("result", "state") == "missing" && st.dig("result", "source") == "disposable"
 
-      ctxs = call_rpc.call("v3", "context.list")
-      raise "decoy leaked into context.list: #{ctxs}" unless ctxs["error"].nil? && ctxs["result"] == []
+        ctxs = call_rpc.call("v3", "context.list")
+        raise "decoy leaked into context.list: #{ctxs}" unless ctxs["error"].nil? && ctxs["result"] == []
 
-      decoy_reload = call_rpc.call("v4", "kubeconfig.reload", { "path" => decoy_kc })
-      raise "disposable mode allowed loading ~/.kube/config: #{decoy_reload}" if decoy_reload["error"].nil?
+        decoy_reload = call_rpc.call("v4", "kubeconfig.reload", { "path" => decoy_kc })
+        raise "disposable mode allowed loading ~/.kube/config: #{decoy_reload}" if decoy_reload["error"].nil?
 
-      ext_reload = call_rpc.call("v5", "kubeconfig.reload", { "path" => external_kc })
-      raise "disposable mode connected to external cluster: #{ext_reload}" unless ext_reload["error"].nil? && ext_reload.dig("result", "state") == "invalid_current_context" && ext_reload.dig("result", "activeContext").to_s.empty?
+        ext_reload = call_rpc.call("v5", "kubeconfig.reload", { "path" => external_kc })
+        raise "disposable mode connected to external cluster: #{ext_reload}" unless ext_reload["error"].nil? && ext_reload.dig("result", "state") == "invalid_current_context" && ext_reload.dig("result", "activeContext").to_s.empty?
 
-      ext_sel = call_rpc.call("v6", "context.select", { "name" => "external-prod" })
-      raise "disposable mode selected external cluster context: #{ext_sel}" if ext_sel["error"].nil?
+        ext_sel = call_rpc.call("v6", "context.select", { "name" => "external-prod" })
+        raise "disposable mode selected external cluster context: #{ext_sel}" if ext_sel["error"].nil?
 
-      stdin.close
-      raise "helper did not exit cleanly" unless thr.join(5) && thr.value && thr.value.success?
+        stdin.close
+        raise "helper did not exit cleanly" unless thr.join(5) && thr.value && thr.value.success?
+      ensure
+        stdin.close unless stdin.closed?
+        unless thr.join(2)
+          begin
+            Process.kill("TERM", thr.pid)
+          rescue Errno::ESRCH
+            nil
+          end
+          unless thr.join(1)
+            begin
+              Process.kill("KILL", thr.pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            thr.join(1)
+          end
+        end
+        stdout.close unless stdout.closed?
+        stderr.close unless stderr.closed?
+        stderr_thread.join(1)
+      end
     end
-  ' "$bundled_helper" "$verify_scratch/home" "$verify_scratch/external-prod.yaml"; then
-    rm -rf "$verify_scratch"
-    exit 1
-  fi
+  ' "$bundled_helper" "$verify_scratch/home" "$verify_scratch/external-prod.yaml" || exit 1
+
   rm -rf "$verify_scratch"
+  verify_scratch=""
 }
 
 verify_zip_archive() {
@@ -335,26 +447,47 @@ verify_zip_archive() {
     echo "Archive not found or is a symlink: $zip_file" >&2
     exit 1
   fi
-  if [ -f "$zip_file.sha256" ]; then
+  if [ -L "$zip_file.sha256" ]; then
+    echo "Refusing symlinked checksum file: $zip_file.sha256" >&2
+    exit 1
+  fi
+  if [ -e "$zip_file.sha256" ]; then
+    if [ ! -f "$zip_file.sha256" ]; then
+      echo "Checksum path is not a regular file: $zip_file.sha256" >&2
+      exit 1
+    fi
+    zip_base=$(basename -- "$zip_file")
+    ruby -e '
+      sha_path, expected_name = ARGV
+      lines = File.readlines(sha_path, chomp: true).reject(&:empty?)
+      if lines.length != 1
+        warn "Expected exactly one checksum entry in #{sha_path}, got #{lines.length}"
+        exit 1
+      end
+      m = /\A([0-9a-fA-F]{64}) [ *](.+)\z/.match(lines.first)
+      unless m
+        warn "Malformed SHA-256 checksum line in #{sha_path}"
+        exit 1
+      end
+      recorded = m[2]
+      if recorded != expected_name
+        warn "Checksum filename mismatch in #{sha_path}: recorded #{recorded.inspect}, expected #{expected_name.inspect}"
+        exit 1
+      end
+    ' "$zip_file.sha256" "$zip_base" || exit 1
     zip_dir=$(CDPATH= cd -- "$(dirname -- "$zip_file")" && pwd)
-    (cd "$zip_dir" && shasum -a 256 -c "$(basename -- "$zip_file").sha256" >/dev/null)
+    (cd "$zip_dir" && shasum -a 256 -c "${zip_base}.sha256" >/dev/null) || exit 1
   fi
   umask 077
   unpack_dir=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-unpack.XXXXXX")
-  if ! ditto -x -k "$zip_file" "$unpack_dir"; then
-    rm -rf "$unpack_dir"
-    exit 1
-  fi
+  ditto -x -k "$zip_file" "$unpack_dir" || exit 1
   if [ ! -d "$unpack_dir/K9k.app" ]; then
-    rm -rf "$unpack_dir"
     echo "Unpacked archive did not contain K9k.app" >&2
     exit 1
   fi
-  if ! verify_app_bundle "$unpack_dir/K9k.app" "$arch_tag"; then
-    rm -rf "$unpack_dir"
-    exit 1
-  fi
+  verify_app_bundle "$unpack_dir/K9k.app" "$arch_tag"
   rm -rf "$unpack_dir"
+  unpack_dir=""
 }
 
 if [ -n "$verify_archive" ]; then
@@ -376,12 +509,34 @@ derived="$root/DerivedData"
 if [ "$dry_run" = "true" ]; then
   echo "[dry-run] Would build & verify locally ad-hoc signed K9k preview:"
   echo "  configuration: $configuration"
+  echo "  allow dirty:   $allow_dirty"
   echo "  architecture:  $arch_tag (Go GOARCH=$go_arch)"
   echo "  build jobs:    go=$go_jobs, xcode=$xcode_jobs"
   echo "  signing:       ad-hoc local signature only ('-'; no Developer ID / not notarized)"
   echo "  output dir:    $outdir (validated; refuses overwriting unrelated folders)"
   echo "  artifacts:     $outdir/K9k.app, $outdir/K9k-preview-macos-${arch_tag}.zip, .sha256, PREVIEW_MANIFEST.txt"
   exit 0
+fi
+
+git_commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || printf 'unknown')
+git_branch=$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'unknown')
+git_porcelain=$(git -C "$root" status --porcelain 2>/dev/null || true)
+if [ -z "$git_porcelain" ]; then
+  worktree_status="clean"
+elif [ "$allow_dirty" = "true" ]; then
+  worktree_status="dirty (--allow-dirty)"
+else
+  worktree_status="dirty"
+fi
+if [ "$configuration" = "Release" ] && [ "$allow_dirty" = "false" ]; then
+  if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "Release preview builds require a git worktree for provenance (or pass --allow-dirty)." >&2
+    exit 1
+  fi
+  if [ -n "$git_porcelain" ]; then
+    echo "Refusing Release preview build from a dirty git worktree. Commit/stash changes or pass --allow-dirty." >&2
+    exit 1
+  fi
 fi
 
 if ! xcrun metal --version >/dev/null 2>&1; then
@@ -397,6 +552,14 @@ helper="$root/Backend/bin/k9k-core"
 if [ ! -x "$helper" ]; then
   echo "Expected built helper at $helper." >&2
   exit 1
+fi
+
+helper_vcs_lines=$(go version -m "$helper" 2>/dev/null | awk '$1=="build" && ($2 ~ /^vcs\.revision=/ || $2 ~ /^vcs\.modified=/) { print "  " $2 }' || true)
+if [ "$configuration" = "Release" ] && [ "$allow_dirty" = "false" ]; then
+  if printf '%s\n' "$helper_vcs_lines" | grep -Fq "vcs.modified=true"; then
+    echo "Refusing Release preview: built k9k-core reports vcs.modified=true (pass --allow-dirty to override)." >&2
+    exit 1
+  fi
 fi
 
 # 2. Build K9k.app with bounded Xcode jobs, reusing local DerivedData caches.
@@ -429,18 +592,35 @@ mkdir -p "$preview_app/Contents/Resources"
 cp "$helper" "$preview_app/Contents/Resources/k9k-core"
 chmod 755 "$preview_app/Contents/Resources/k9k-core"
 
+if [ "$configuration" = "Release" ]; then
+  # Strip N_SO/N_OSO debug-map host paths from the staged Release binary while
+  # keeping dSYMs untouched in DerivedData.
+  strip -S "$preview_app/Contents/MacOS/K9k" || exit 1
+  if strings - "$preview_app/Contents/MacOS/K9k" | grep -Fq "$root"; then
+    echo "Host workspace path leaked into staged Release binary: $preview_app/Contents/MacOS/K9k" >&2
+    exit 1
+  fi
+
+  expected_minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$preview_app/Contents/Info.plist") || exit 1
+  helper_minos=$(otool -l "$preview_app/Contents/Resources/k9k-core" | awk '/cmd LC_BUILD_VERSION/{in_bv=1; next} in_bv && $1=="minos"{print $2; exit}')
+  if [ "$helper_minos" != "$expected_minos" ]; then
+    echo "Bundled k9k-core LC_BUILD_VERSION minos mismatch: got '${helper_minos:-missing}', expected '$expected_minos'" >&2
+    exit 1
+  fi
+fi
+
 # Ad-hoc local signature only (signing identities absent; not distribution-signed).
-codesign --force --sign - "$preview_app/Contents/Resources/k9k-core"
+codesign --force --sign - --identifier com.k9k.app.k9k-core "$preview_app/Contents/Resources/k9k-core"
 codesign --force --sign - "$preview_app"
 
 # 4. Verify assembled bundle before archiving.
 verify_app_bundle "$preview_app" "$arch_tag"
 
-# 5. Archive, compute SHA-256, and verify clean unpack of the zip archive.
+# 5. Archive without AppleDouble sidecars, compute SHA-256, and verify clean unpack.
 zip_name="K9k-preview-macos-${arch_tag}.zip"
 zip_path="$outdir/$zip_name"
 rm -f "$zip_path" "$zip_path.sha256"
-ditto -c -k --keepParent "$preview_app" "$zip_path"
+ditto -c -k --keepParent --norsrc --noextattr "$preview_app" "$zip_path"
 zip_sha=$(shasum -a 256 "$zip_path" | awk '{print $1}')
 printf '%s  %s\n' "$zip_sha" "$zip_name" > "$zip_path.sha256"
 
@@ -453,16 +633,62 @@ build_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$info_plist")
 min_macos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$info_plist")
 app_arch=$(file -b "$preview_app/Contents/MacOS/K9k")
 helper_arch=$(file -b "$preview_app/Contents/Resources/k9k-core")
-codesign_info=$(codesign -dvv "$preview_app" 2>&1)
+codesign_info=$(codesign -dvv "$preview_app" 2>&1 | sed 's|^Executable=.*K9k\.app/|Executable=K9k.app/|')
+app_cdhash=$(codesign -dvvv "$preview_app" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')
+helper_cdhash=$(codesign -dvvv "$preview_app/Contents/Resources/k9k-core" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')
+
+xcode_ver=$(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/ *$//')
+metal_ver=$(xcrun metal --version 2>&1 | head -n 1 | sed 's/ *$//')
+go_ver=$(go version 2>/dev/null | sed 's/ *$//')
+
+file_sha256() {
+  if [ -f "$1" ]; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    printf 'absent'
+  fi
+}
+
+sha_app_bin=$(file_sha256 "$preview_app/Contents/MacOS/K9k")
+sha_helper=$(file_sha256 "$preview_app/Contents/Resources/k9k-core")
+sha_plist=$(file_sha256 "$preview_app/Contents/Info.plist")
+sha_assets=$(file_sha256 "$preview_app/Contents/Resources/Assets.car")
+sha_metallib=$(file_sha256 "$preview_app/Contents/Resources/SwiftTerm_SwiftTerm.bundle/Contents/Resources/default.metallib")
+
+manifest_app_path="$preview_app"
+manifest_zip_path="$zip_path"
+case "$manifest_app_path" in
+  "$root"/*) manifest_app_path="${manifest_app_path#"$root"/}" ;;
+  /Users/*) manifest_app_path="./K9k.app" ;;
+esac
+case "$manifest_zip_path" in
+  "$root"/*) manifest_zip_path="${manifest_zip_path#"$root"/}" ;;
+  /Users/*) manifest_zip_path="./$zip_name" ;;
+esac
+if [ -z "$helper_vcs_lines" ]; then
+  helper_vcs_lines="  (unavailable)"
+fi
 
 manifest="$outdir/PREVIEW_MANIFEST.txt"
 cat > "$manifest" <<EOF
 K9k Local Installable Preview Manifest
 ======================================
 Configuration:     $configuration
-Bundle Path:       $preview_app
-Archive Path:      $zip_path
+Bundle Path:       $manifest_app_path
+Archive Path:      $manifest_zip_path
 Archive SHA-256:   $zip_sha
+
+Git & Go Provenance:
+  Git Commit:      $git_commit
+  Git Branch:      $git_branch
+  Worktree Status: $worktree_status
+  k9k-core VCS metadata (go version -m):
+$helper_vcs_lines
+
+Toolchain Versions:
+  Xcode:           ${xcode_ver:-unknown}
+  Metal:           ${metal_ver:-unknown}
+  Go:              ${go_ver:-unknown}
 
 Bundle Metadata:
   CFBundleIdentifier:         $bundle_id
@@ -470,14 +696,26 @@ Bundle Metadata:
   CFBundleVersion:            $build_ver
   LSMinimumSystemVersion:     $min_macos
 
-Verified Executables (Pre-Archive & Post-Unpack):
+Verified Executables & Dynamic Link Hygiene (Pre-Archive & Post-Unpack):
   Contents/MacOS/K9k:          $app_arch
   Contents/Resources/k9k-core: $helper_arch
+  otool -L hygiene:            PASSED (system /System/Library, /usr/lib, @rpath, or @executable_path only)
+
+Per-File SHA-256 Digests:
+  Contents/MacOS/K9k:                                                        $sha_app_bin
+  Contents/Resources/k9k-core:                                               $sha_helper
+  Contents/Info.plist:                                                       $sha_plist
+  Contents/Resources/Assets.car:                                             $sha_assets
+  Contents/Resources/SwiftTerm_SwiftTerm.bundle/Contents/Resources/default.metallib: $sha_metallib
 
 Code Signing Status (TRUTHFUL DISCLOSURE):
   Locally ad-hoc signed ONLY (codesign --sign -).
   Signing identities are absent; NOT Developer ID signed and NOT notarized.
-  Verified pre-archive and post-unpack with: codesign --verify --deep --strict
+  Verified pre-archive and post-unpack with:
+    codesign --verify --strict Contents/Resources/k9k-core
+    codesign --verify --deep --strict K9k.app
+  K9k.app CDHash:  ${app_cdhash:-unknown}
+  k9k-core CDHash: ${helper_cdhash:-unknown}
 
 codesign -dvv summary:
 $codesign_info
@@ -492,7 +730,7 @@ Safe Disposable Launch Example (Coordinator):
   iso=\$(mktemp -d "\${TMPDIR:-/tmp}/k9k-preview-home.XXXXXX")
   mkdir -p "\$iso/.config"
   HOME="\$iso" XDG_CONFIG_HOME="\$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \\
-    open -W -n "$preview_app" --args --disposable-only --read-only
+    open -W -n "$manifest_app_path" --args --disposable-only --read-only
 EOF
 
 echo "Verified locally ad-hoc signed preview ready:"

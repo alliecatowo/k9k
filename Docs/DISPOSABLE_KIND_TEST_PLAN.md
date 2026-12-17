@@ -85,22 +85,30 @@ Scripts/kind-smoke.sh
 
 ## 5. Manual Native macOS GUI Checklist
 
-Launch the built Debug app inside a fresh isolated `HOME`:
+Launch the built Debug app inside a fresh isolated `HOME` with explicit disposable-only isolation:
 
 ```sh
 iso=$(mktemp -d "${TMPDIR:-/tmp}/k9k-gui-home.XXXXXX")
-HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
-  open -W -n DerivedData/Build/Products/Debug/K9k.app
+mkdir -p "$iso/.config"
+
+# First-run onboarding check (no initial kubeconfig):
+HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  open -W -n DerivedData/Build/Products/Debug/K9k.app --args --disposable-only --read-only
+
+# Or launch directly against the disposable personas kubeconfig:
+# HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+#   open -W -n DerivedData/Build/Products/Debug/K9k.app \
+#   --args --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
 ```
 
 Verify each workflow:
 
 1. **First-run missing kubeconfig**:
-   - Sidebar shows `No Cluster` / `Setup Required` (never `Connecting…` + `Connected`).
-   - Workspace renders `OnboardingRecoveryView` listing `$iso/missing.yaml` as missing.
-   - Click **Choose Kubeconfig…** and select `.local/kind-test/kubeconfig-personas.yaml`.
-2. **Invalid context recovery**:
-   - Select `k9k-broken-ref` (or edit a temp copy to set `current-context: k9k-broken-ref`) and verify diagnostics show missing cluster/user reference names without endpoints/tokens, and sibling contexts are one-click selectable.
+   - Sidebar shows `No Cluster` / `Setup Required` and the **Disposable Session** badge (never `Connecting…` + `Connected`, and **Use Default Kubeconfig** is hidden).
+   - Workspace renders `OnboardingRecoveryView` with zero fallback to `~/.kube/config`.
+   - Press `⇧⌘O` or click **Choose Kubeconfig…** and select `.local/kind-test/kubeconfig-personas.yaml`.
+2. **Invalid context recovery (`⇧⌘C` Manage Contexts)**:
+   - Press `⇧⌘C` (**Manage Contexts…**), inspect `k9k-broken-ref` (or edit a temp copy inside `$iso/` to set `current-context: k9k-broken-ref`), and verify diagnostics show missing cluster/user reference names without endpoints/tokens while sibling contexts remain one-click selectable.
 3. **Read-only context switching & namespace-scoped 403 recovery**:
    - Enable **Read-only Mode** in toolbar Actions / Settings.
    - Switch to `k9k-ns-scoped` — switching succeeds while Read-only remains active.
@@ -116,16 +124,17 @@ Verify each workflow:
    - Switch to `k9k-rollout-readonly`, open **View Logs** -> toggle **Previous** (triggers **View Current Container Logs** recovery), then confirm live nginx logs stream cleanly.
 6. **Rollout history & rollback recovery (`k9k-ns-scoped` → `k9k-rollout-readonly` → `kind-k9k-test`)**:
    - On `k9k-ns-scoped`, inspect `Deployment/web` -> **Load Revision History** shows inline `apps/v1` permission denial with **Check Access…**.
-   - On `k9k-rollout-readonly`, **Load Revision History** loads revision 2 (Active) and revision 1 (Inactive). Open revision 1 -> shows Read-only Mode notice; temporarily disable Read-only -> click **Roll Back…** -> shows inline **Rollback Permission Denied** (`update` on `apps/v1/deployments`) with **Check Update Access…** and **Close**.
+   - On `k9k-rollout-readonly`, **Load Revision History** loads revision 2 (Active) and revision 1 (Inactive). Open revision 1 -> shows Read-only Mode notice; temporarily disable Read-only -> click **Roll Back…** and confirm the rollback confirmation dialog -> shows inline **Rollback Permission Denied** (`update` on `apps/v1/deployments`) with **Check Update Access…** and **Close**.
    - Verify switching between `Deployment/web` and `StatefulSet/database` resets revision history cleanly with no stale rows.
 
 ## 6. Teardown
 
-Always destroy the disposable cluster and isolated kubeconfig state after validation:
+Remove your temporary isolated `HOME` directory when finished. If you created and own the disposable `k9k-test` cluster for this validation run and no longer need it, retire the cluster and isolated kubeconfig state with `Scripts/kind-down.sh`:
 
 ```sh
-Scripts/kind-down.sh
 rm -rf "$iso"
+# Run only when retiring a disposable cluster you created/own:
+Scripts/kind-down.sh
 ```
 
 Verify host config was untouched: `$HOME/.kube/config` modification timestamp and current context remain unchanged.

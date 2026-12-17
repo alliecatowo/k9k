@@ -17,16 +17,17 @@ K9K_GO_JOBS=1 K9K_XCODE_JOBS=1 Scripts/package-preview.sh --configuration Releas
 `Scripts/package-preview.sh` refuses to overwrite unrelated existing folders or symlinked paths and produces:
 
 - `"$preview_out/K9k.app"` — ad-hoc signed app bundle with embedded `Contents/Resources/k9k-core`
-- `"$preview_out/K9k-preview-macos-arm64.zip"` — archive (`ditto -c -k --keepParent`)
+- `"$preview_out/K9k-preview-macos-arm64.zip"` — archive (`ditto -c -k --keepParent --norsrc --noextattr`)
 - `"$preview_out/K9k-preview-macos-arm64.zip.sha256"` — SHA-256 checksum
-- `"$preview_out/PREVIEW_MANIFEST.txt"` — bundle metadata, Mach-O architecture checks, `codesign --verify --deep --strict` proof, and post-unpack offline disposable-isolation check results
+- `"$preview_out/PREVIEW_MANIFEST.txt"` — Git/Go provenance, toolchain versions, bundle metadata, per-file SHA-256 digests, Mach-O and `otool -L` hygiene checks, `codesign --verify --deep --strict` proof (with `CDHash`), and post-unpack offline disposable-isolation check results
 
 ## 2. Clean Local Unpack & Integrity Recheck
 
-Verify the archive checksum, unpack into a fresh temporary installation folder (never overwriting `/Applications` or existing user folders), and re-verify the unpacked bundle:
+Verify the archive checksum, run automated offline archive qualification, unpack into a fresh temporary installation folder (never overwriting `/Applications` or existing user folders), and re-verify the unpacked bundle:
 
 ```sh
 Scripts/package-preview.sh --verify-archive "$preview_out/K9k-preview-macos-arm64.zip"
+Scripts/qualify-preview-archive.sh "$preview_out/K9k-preview-macos-arm64.zip"
 
 install_dir=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-install.XXXXXX")
 (cd "$preview_out" && shasum -a 256 -c K9k-preview-macos-arm64.zip.sha256)
@@ -72,22 +73,25 @@ What `--disposable-only` (`K9K_DISPOSABLE_ONLY=1`) guarantees independently in b
 
 1. **First-run onboarding (`No Cluster` / `Setup Required`)**:
    - Confirm the **Disposable Session** banner appears and **Use Default Kubeconfig** is hidden.
-   - Press `⇧⌘O` (**Cluster → Choose Kubeconfig…**) and select `.local/kind-test/kubeconfig-personas.yaml`.
-2. **Context inspection & broken-reference recovery (`⇧⌘C`)**:
+2. **Invalid config, disposable policy blocking & retry recovery**:
+   - Create two synthetic test configs inside `$iso/`: a malformed YAML (`printf 'clusters: [broken\n' > "$iso/invalid.yaml"`) and an invented external-cluster YAML (`"$iso/external.yaml"` pointing to `https://api.prod.example.com:6443`).
+   - Press `⇧⌘O` (**Cluster → Choose Kubeconfig…**) and select `"$iso/invalid.yaml"` -> verify plain-English parse diagnostics appear with **Retry** and **Choose Kubeconfig…** recovery.
+   - Press `⇧⌘O` and select `"$iso/external.yaml"` -> verify plain-English **Context Blocked by Disposable-Only Policy** appears (refusing external endpoints with zero network contact), then use **Retry** / **Choose Kubeconfig…** (`⇧⌘O`) to load `.local/kind-test/kubeconfig-personas.yaml` and recover cleanly.
+3. **Context inspection & broken-reference recovery (`⇧⌘C`)**:
    - Press `⇧⌘C` (**Manage Contexts…**), click `k9k-broken-ref` -> verify missing `cluster` and `user` reference diagnostics appear with zero endpoint/credential disclosure.
    - Select `k9k-ns-scoped` and click **Use Context** (works cleanly while **Read-only Mode** stays active).
-3. **Least-privilege namespace, inspector, events & logs recovery (`k9k-ns-scoped`)**:
+4. **Least-privilege namespace, inspector, events & logs recovery (`k9k-ns-scoped`)**:
    - Confirm the compact inline banner notes cluster namespace listing was denied and K9k auto-scoped to `k9k-fixtures`, listing `web-*` Pods.
    - Switch Namespace picker to **All Namespaces** -> click **Use Namespace “k9k-fixtures”** to recover in one click (or press `⌥⌘N` to test **Enter Namespace…**).
    - Click a `web-*` Pod -> press `⌘1` (Overview), `⌘2` (Events: paused polling), `⌘3` (Raw JSON), `⌘4` (Metadata) — confirm permission recovery is concise with raw errors tucked inside expandable **Technical Details**.
    - Press `⌘L` (**View Pod Logs**) -> inline **Pod Logs Access Denied** -> click **Check Access…** to see `SelfSubjectAccessReview` auto-run for `get v1/pods` subresource `log` -> press `Esc` to close sheets.
-4. **Inspector success, actual pod logs & rollout history (`⌘K` keyboard workflow)**:
+5. **Inspector success, actual pod logs & rollout history (`⌘K` keyboard workflow)**:
    - Press `⌘K` (Command Palette), type `rollout`, select **Context: k9k-rollout-readonly** and press `↩`.
    - Confirm sidebar Storage rows (`Volume Claims` vs `Volumes`), Networking rows, and toolbar context/scope labels are clear and never truncate identically.
    - Select a `web-*` Pod -> press `⌘1` / `⌘2` / `⌘3` to verify full hydrated Pod details, events, and sorted Raw JSON.
    - Press `⌘L` to stream live nginx logs -> toggle **Previous** -> click **View Current Container Logs** -> press `⌘F` to filter lines, `Esc` to clear/close.
-   - Press `⌘K`, type `deploy`, select **Deployment**, click `web` -> click **Load Revision History** -> open inactive Revision 1 -> observe Read-only Mode notice -> press `⌥⌘L` to toggle Read-only off temporarily, click **Roll Back…** -> observe inline **Rollback Permission Denied** (`update apps/v1/deployments`) -> press `⌥⌘L` to re-enable Read-only Mode.
-5. **Keyboard & Help check**:
+   - Press `⌘K`, type `deploy`, select **Deployment**, click `web` -> click **Load Revision History** -> open inactive Revision 1 -> observe Read-only Mode notice -> press `⌥⌘L` to toggle Read-only off temporarily, click **Roll Back…**, and confirm the rollback confirmation dialog -> observe inline **Rollback Permission Denied** (`update apps/v1/deployments`) -> press `⌥⌘L` to re-enable Read-only Mode.
+6. **Keyboard & Help check**:
    - Press `⌘?` (**Navigation & Commands**) to inspect shortcuts and recent navigation history, then `Esc` to close.
 
 ## 6. Clean Up Local Temp Directories

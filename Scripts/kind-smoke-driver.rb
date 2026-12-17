@@ -79,6 +79,7 @@ class CoreSession
       "HOME" => isolated_home,
       "XDG_CONFIG_HOME" => File.join(isolated_home, ".config"),
       "KUBECONFIG" => initial_kubeconfig,
+      "K9S_CONFIG_DIR" => nil,
       "HTTP_PROXY" => nil,
       "HTTPS_PROXY" => nil,
       "ALL_PROXY" => nil,

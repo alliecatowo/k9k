@@ -113,7 +113,7 @@ jobs:
     env:
       # Notarization hook: set these repository secrets and the build signs
       # with Developer ID and notarizes (see Scripts/notarize.sh). Until then
-      # the app is ad-hoc signed and the cask clears quarantine.
+      # the app is ad-hoc signed only (not Developer ID signed or notarized).
       DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
       DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
       DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
@@ -174,7 +174,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           tag="v${VERSION}"
-          notes="Unsigned build: K9k.app is ad-hoc signed and not notarized. Install with \`brew install --cask alliecatowo/tap/k9k\` (clears quarantine) or download the zip and right-click Open. Verify downloads against checksums.txt."
+          notes="Unsigned build: K9k.app is ad-hoc signed only — it is not Developer ID signed and not notarized until distribution signing credentials are configured. Do not bypass macOS Gatekeeper or quarantine protections; see Docs/LOCAL_PREVIEW_DEMO.md for building and verifying locally from source. Verify downloads against checksums.txt."
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
           else

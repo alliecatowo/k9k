@@ -20,6 +20,9 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy \
   KUBERNETES_MASTER KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT \
   KUBECTL_CONTEXT KUBECTL_CLUSTER KUBECTL_USER KUBECTL_SERVER \
   DOCKER_HOST
+for _k in $(env | awk -F= '$1 ~ /^[Kk][Uu][Bb][Ee][Cc][Tt][Ll]_[A-Za-z0-9_]*$/ { print $1 }'); do
+  unset "$_k"
+done
 
 sentinel_log="$scratch/sentinel-invoked.log"
 
@@ -183,6 +186,7 @@ assert_ok "kind-up --dry-run allows local unix DOCKER_HOST" \
 
 valid_dir="$scratch/valid-kind-dir"
 mkdir -p "$valid_dir"
+printf 'K9k disposable Kind state directory (k9k-test)\n' > "$valid_dir/.k9k-kind-dir"
 write_valid_admin_kc "$valid_dir/kubeconfig.yaml" "https://127.0.0.1:54321"
 write_valid_personas_kc "$valid_dir/kubeconfig-personas.yaml" "https://127.0.0.1:54321"
 assert_ok "kind-seed --dry-run accepts valid loopback IPv4 admin kubeconfig" \
@@ -191,6 +195,29 @@ assert_ok "kind-smoke --dry-run accepts valid loopback IPv4 personas kubeconfig"
   env K9K_KIND_DIR="$valid_dir" "$root/Scripts/kind-smoke.sh" --dry-run
 assert_ok "kind-down --dry-run accepts valid loopback IPv4 admin kubeconfig" \
   env K9K_KIND_DIR="$valid_dir" "$root/Scripts/kind-down.sh" --dry-run
+
+# Interrupted kind-up.sh recovery: 0-byte and truncated loopback kubeconfig
+# can be retired safely by kind-down.sh, while truncated remote endpoints fail.
+partial_empty_dir="$scratch/partial-empty-kind-dir"
+mkdir -p "$partial_empty_dir"
+printf 'K9k disposable Kind state directory (k9k-test)\n' > "$partial_empty_dir/.k9k-kind-dir"
+: > "$partial_empty_dir/kubeconfig.yaml"
+assert_ok "kind-down --dry-run allows retiring 0-byte partial kubeconfig" \
+  env K9K_KIND_DIR="$partial_empty_dir" "$root/Scripts/kind-down.sh" --dry-run
+
+partial_trunc_dir="$scratch/partial-trunc-kind-dir"
+mkdir -p "$partial_trunc_dir"
+printf 'K9k disposable Kind state directory (k9k-test)\n' > "$partial_trunc_dir/.k9k-kind-dir"
+printf 'apiVersion: v1\nclusters:\n  - cluster:\n      server: https://127.0.0.1:54321\n      bad: [unterminated\n' > "$partial_trunc_dir/kubeconfig.yaml"
+assert_ok "kind-down --dry-run allows retiring truncated loopback kubeconfig" \
+  env K9K_KIND_DIR="$partial_trunc_dir" "$root/Scripts/kind-down.sh" --dry-run
+
+partial_remote_dir="$scratch/partial-remote-kind-dir"
+mkdir -p "$partial_remote_dir"
+printf 'K9k disposable Kind state directory (k9k-test)\n' > "$partial_remote_dir/.k9k-kind-dir"
+printf 'apiVersion: v1\nclusters:\n  - cluster:\n      server: https://api.prod.example.com:6443\n      bad: [unterminated\n' > "$partial_remote_dir/kubeconfig.yaml"
+assert_rejected "kind-down rejects truncated kubeconfig with remote endpoint" "non-loopback or non-HTTPS" \
+  env K9K_KIND_DIR="$partial_remote_dir" "$root/Scripts/kind-down.sh" --dry-run
 
 ipv6_dir="$scratch/ipv6-kind-dir"
 mkdir -p "$ipv6_dir"
@@ -265,6 +292,23 @@ assert_rejected "reject K9K_KIND_DIR inside tracked Scripts/" "must live under \
   env K9K_KIND_DIR="$root/Scripts" "$root/Scripts/kind-down.sh" --dry-run
 assert_rejected "reject K9K_KIND_DIR equal to /tmp" "unsafe K9K_KIND_DIR" \
   env K9K_KIND_DIR="/tmp" "$root/Scripts/kind-down.sh" --dry-run
+assert_rejected "reject K9K_KIND_DIR equal to /Applications" "unsafe K9K_KIND_DIR" \
+  env K9K_KIND_DIR="/Applications" "$root/Scripts/kind-down.sh" --dry-run
+
+# Negative test: kind-down.sh refuses to delete unrelated user files inside K9K_KIND_DIR
+unrelated_dir="$scratch/kind-dir-with-unrelated-file"
+mkdir -p "$unrelated_dir"
+printf 'K9k disposable Kind state directory (k9k-test)\n' > "$unrelated_dir/.k9k-kind-dir"
+write_valid_admin_kc "$unrelated_dir/kubeconfig.yaml" "https://127.0.0.1:54321"
+printf 'precious-unrelated-user-file\n' > "$unrelated_dir/important.txt"
+assert_rejected "kind-down --dry-run refuses directory containing unrelated file" "unrelated entry" \
+  env K9K_KIND_DIR="$unrelated_dir" "$root/Scripts/kind-down.sh" --dry-run
+assert_rejected "kind-down refuses to delete directory containing unrelated file" "unrelated entry" \
+  env K9K_KIND_DIR="$unrelated_dir" "$root/Scripts/kind-down.sh"
+if [ ! -f "$unrelated_dir/important.txt" ] || [ "$(cat "$unrelated_dir/important.txt")" != "precious-unrelated-user-file" ]; then
+  fail_test "kind-down modified or removed unrelated user file important.txt!"
+fi
+passed=$((passed + 1))
 
 for bad_cluster in production default kind k9k k9k-BAD "k9k-test/evil"; do
   assert_rejected "reject non-disposable cluster name '$bad_cluster'" "non-disposable cluster" \
@@ -775,6 +819,44 @@ if grep -Eq '^(create|export) ' "$reuse_log"; then
   echo "kind-up unexpectedly invoked create/export on existing cluster:" >&2
   cat "$reuse_log" >&2
   exit 1
+fi
+passed=$((passed + 1))
+
+# (c) Failure cleanup trap removes partial kubeconfig if `kind create cluster` fails.
+fail_create_bin="$scratch/fail-create-bin"
+fail_create_dir="$scratch/fail-create-kind-dir"
+mkdir -p "$fail_create_bin"
+cat > "$fail_create_bin/kind" <<'EOF'
+#!/bin/sh
+if [ "$1" = "get" ] && [ "$2" = "clusters" ]; then
+  exit 0
+fi
+if [ "$1" = "create" ] && [ "$2" = "cluster" ]; then
+  kc=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--kubeconfig" ]; then
+      shift
+      kc="$1"
+      break
+    fi
+    shift
+  done
+  if [ -n "$kc" ]; then
+    printf 'apiVersion: v1\nclusters: [partial\n' > "$kc"
+  fi
+  exit 1
+fi
+exit 99
+EOF
+chmod +x "$fail_create_bin/kind"
+if env PATH="$fail_create_bin:$PATH" K9K_KIND_DIR="$fail_create_dir" "$root/Scripts/kind-up.sh" >"$scratch/last.out" 2>"$scratch/last.err"; then
+  fail_test "kind-up unexpectedly succeeded when kind create cluster failed"
+fi
+if [ -e "$fail_create_dir/kubeconfig.yaml" ]; then
+  fail_test "kind-up failed to clean up partial kubeconfig after failed create"
+fi
+if [ ! -f "$fail_create_dir/.k9k-kind-dir" ]; then
+  fail_test "kind-up did not write .k9k-kind-dir marker"
 fi
 passed=$((passed + 1))
 
