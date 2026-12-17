@@ -36,15 +36,24 @@ private struct PulseMetricsCollectionResult {
 @MainActor
 @Observable
 final class ClusterStore {
+    let runtimeConfiguration: AppRuntimeConfiguration
+    private let defaults: UserDefaults
+    private var isInitializing = true
+    private var hasAttemptedInitialConnect = false
+    private var terminationObserver: NSObjectProtocol?
+
+    var isDisposableOnly: Bool { runtimeConfiguration.isDisposableOnly }
     var contexts: [KubeContext] = []
     var kubeconfigStatus: KubeconfigStatus?
     var explicitKubeconfigPath: String?
     var connectionState: WorkspaceConnectionState = .connecting
     var connectionDiagnostic: OperationalDiagnostic?
+    var contextSelectionError: String?
     var namespaceDiagnostic: OperationalDiagnostic?
     var resourceListDiagnostic: OperationalDiagnostic?
     var watchDiagnostic: OperationalDiagnostic?
     var selectedResourceHydrationDiagnostic: OperationalDiagnostic?
+    var isHydratingSelectedResource = false
     var eventsDiagnostic: OperationalDiagnostic?
     var metricsDiagnostic: OperationalDiagnostic?
     var logDiagnostic: OperationalDiagnostic?
@@ -59,9 +68,17 @@ final class ClusterStore {
     var namespaces: [String] = ["All Namespaces"]
     var discoveredResources: [ResourceType] = []
     var selectedContext: KubeContext?
-    var selectedNamespace = UserDefaults.standard.string(forKey: "k9k.selectedNamespace") ?? "All Namespaces" { didSet { UserDefaults.standard.set(selectedNamespace, forKey: "k9k.selectedNamespace") } }
-    var favoriteNamespaces = UserDefaults.standard.stringArray(forKey: "k9k.favoriteNamespaces") ?? [] {
-        didSet { UserDefaults.standard.set(favoriteNamespaces, forKey: "k9k.favoriteNamespaces") }
+    var selectedNamespace = "All Namespaces" {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(selectedNamespace, forKey: "k9k.selectedNamespace")
+        }
+    }
+    var favoriteNamespaces: [String] = [] {
+        didSet {
+            guard !isInitializing else { return }
+            defaults.set(favoriteNamespaces, forKey: "k9k.favoriteNamespaces")
+        }
     }
     var selectedResourceType: ResourceType? {
         didSet {
@@ -83,13 +100,18 @@ final class ClusterStore {
     private var selectorResourceTypeID: String?
     var errorMessage: String?
     var isLoading = false
+    /// Prevents SwiftUI `.onChange` observers on `selectedResourceType` and
+    /// `selectedNamespace` from launching overlapping `loadResources()` calls
+    /// while `connect`, `selectContext`, or multi-field navigation owns the transition.
+    private(set) var isTransitioningWorkspace = false
     /// Context switching has a separate lifecycle from ordinary resource
     /// loading. ClusterStore is MainActor-isolated but reentrant at awaits, so
     /// this gate prevents two toolbar/settings selections from interleaving.
     private(set) var isSelectingContext = false
-    var isReadOnly = UserDefaults.standard.bool(forKey: "k9k.readOnly") {
+    var isReadOnly = false {
         didSet {
-            UserDefaults.standard.set(isReadOnly, forKey: "k9k.readOnly")
+            guard !isInitializing else { return }
+            defaults.set(isReadOnly, forKey: "k9k.readOnly")
             CoreClient.setApplicationReadOnlyPolicy(isReadOnly)
             Task { await synchronizeReadOnlyPolicy() }
         }
@@ -142,9 +164,11 @@ final class ClusterStore {
     private var rollbackAccessGeneration = 0
     private var execAccessGeneration = 0
     private var manifestAccessGeneration = 0
+    private var hydrationGeneration = 0
     private var eventsGeneration = 0
     private var resourceMetricsGeneration = 0
     private var rolloutHistoryGeneration = 0
+    private var logGeneration = 0
     private var lastLogTarget: (resource: ResourceSummary, container: String, previous: Bool)?
     // XRay may refresh while an operator also presses Refresh. Only the most
     // recent request is allowed to replace the visible topology; a slow older
@@ -178,17 +202,39 @@ final class ClusterStore {
 
     private let client = CoreClient()
 
-    init() {
-        // The initial property value does not run didSet. Publish it before
-        // any of this store's or a secondary sheet's CoreClient can launch.
+    init(configuration: AppRuntimeConfiguration = .fromProcess()) {
+        self.runtimeConfiguration = configuration
+        self.defaults = configuration.makeUserDefaults()
+        self.selectedNamespace = defaults.string(forKey: "k9k.selectedNamespace") ?? "All Namespaces"
+        self.favoriteNamespaces = defaults.stringArray(forKey: "k9k.favoriteNamespaces") ?? []
+        self.isReadOnly = configuration.initialReadOnlyOverride ?? defaults.bool(forKey: "k9k.readOnly")
+        self.isInitializing = false
+
+        // Publish disposable-only and initial read-only policies before any of
+        // this store's or a secondary sheet's CoreClient can launch.
+        CoreClient.setApplicationDisposableOnly(configuration.isDisposableOnly)
         CoreClient.setApplicationReadOnlyPolicy(isReadOnly)
         client.onEvent = { [weak self] envelope in self?.apply(event: envelope) }
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.shutdown()
+            }
+        }
         loadNavigationHistory()
         loadSavedResourceQueries()
     }
 
     func shutdown() {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            terminationObserver = nil
+        }
         client.stop()
+        runtimeConfiguration.cleanupEphemeralDefaults()
     }
 
     /// Current-context history only. This avoids a Back command unexpectedly
@@ -314,6 +360,7 @@ final class ClusterStore {
             errorMessage = "This saved query is unavailable in the active Kubernetes context."
             return
         }
+        isTransitioningWorkspace = true
         isRestoringNavigation = true
         selectedNamespace = query.namespace
         labelSelector = query.labelSelector
@@ -322,6 +369,7 @@ final class ClusterStore {
         selectedResources.removeAll()
         selectedResourceType = type
         isRestoringNavigation = false
+        isTransitioningWorkspace = false
         recordNavigation(to: type)
         await loadResources()
     }
@@ -332,16 +380,39 @@ final class ClusterStore {
         else { favoriteNamespaces.append(namespace); favoriteNamespaces.sort() }
     }
 
+    /// Runs initial connection once per store lifecycle so opening additional
+    /// cluster windows (`⇧⌘N`) attaches to the live workspace without tearing
+    /// down an existing window's active connection or watch.
+    func connectIfNeeded() async {
+        guard !hasAttemptedInitialConnect else { return }
+        hasAttemptedInitialConnect = true
+        await connect()
+    }
+
     func connect() async {
+        hasAttemptedInitialConnect = true
         isLoading = true
+        isTransitioningWorkspace = true
         connectionState = .connecting
         connectionDiagnostic = nil
+        contextSelectionError = nil
         namespaceDiagnostic = nil
         resourceListDiagnostic = nil
         watchDiagnostic = nil
-        defer { isLoading = false }
+        defer {
+            isTransitioningWorkspace = false
+            isLoading = false
+        }
         do {
             await synchronizeReadOnlyPolicy()
+            if explicitKubeconfigPath == nil, let initialPath = runtimeConfiguration.initialKubeconfigPath {
+                if runtimeConfiguration.isPathPermitted(initialPath) {
+                    explicitKubeconfigPath = initialPath
+                    _ = try await client.request("kubeconfig.reload", parameters: .object(["path": .string(initialPath)]))
+                } else {
+                    contextSelectionError = "Disposable-only mode prohibits kubeconfig paths inside ~/.kube."
+                }
+            }
             let status = try decode((try await client.request("kubeconfig.status")).result, as: KubeconfigStatus.self)
             kubeconfigStatus = status
             if status.state != "invalid" {
@@ -386,13 +457,32 @@ final class ClusterStore {
 
     func reloadKubeconfig(path: String? = nil, useDefault: Bool = false) async {
         guard !isSelectingContext else { return }
+        if runtimeConfiguration.isDisposableOnly {
+            if useDefault {
+                contextSelectionError = "Disposable-only mode prohibits falling back to ~/.kube/config."
+                if connectionState == .ready { errorMessage = contextSelectionError }
+                return
+            }
+            if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !runtimeConfiguration.isPathPermitted(path) {
+                contextSelectionError = "Disposable-only mode prohibits kubeconfig paths inside ~/.kube."
+                if connectionState == .ready { errorMessage = contextSelectionError }
+                return
+            }
+        }
         isSelectingContext = true
-        defer { isSelectingContext = false }
+        isTransitioningWorkspace = true
+        defer {
+            isTransitioningWorkspace = false
+            isSelectingContext = false
+        }
         isLoading = true
         defer { isLoading = false }
+        contextSelectionError = nil
         contextGeneration &+= 1
         do {
             await closeStreamsForContextChange()
+            invalidateSelectionAndBackgroundWork()
             var params: [String: JSONValue] = [:]
             if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cleaned = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,7 +495,11 @@ final class ClusterStore {
             kubeconfigStatus = try decode((try await client.request("kubeconfig.reload", parameters: .object(params))).result, as: KubeconfigStatus.self)
             await connect()
         } catch {
-            errorMessage = error.localizedDescription
+            if connectionState == .ready {
+                errorMessage = error.localizedDescription
+            } else {
+                contextSelectionError = error.localizedDescription
+            }
         }
     }
 
@@ -415,18 +509,68 @@ final class ClusterStore {
         discoveredResources = []
         selectedResourceType = nil
         selectedResources.removeAll()
+        namespaces = ["All Namespaces"]
+        customNamespaces = []
+        searchText = ""
+        labelSelector = ""
+        fieldSelector = ""
+        selectorResourceTypeID = nil
         beginResourceSnapshot()
-        clearSelectionDiagnostics()
+        invalidateSelectionAndBackgroundWork()
     }
 
-    private func clearSelectionDiagnostics() {
+    private func invalidateSelectionAndBackgroundWork() {
+        hydrationGeneration &+= 1
+        eventsGeneration &+= 1
+        resourceMetricsGeneration &+= 1
+        rolloutHistoryGeneration &+= 1
+        deleteAccessGeneration &+= 1
+        scaleAccessGeneration &+= 1
+        restartAccessGeneration &+= 1
+        rollbackAccessGeneration &+= 1
+        execAccessGeneration &+= 1
+        manifestAccessGeneration &+= 1
+        relationshipLoadGeneration &+= 1
+        logGeneration &+= 1
+
+        isHydratingSelectedResource = false
         selectedResourceHydrationDiagnostic = nil
+        events = []
         eventsDiagnostic = nil
+        resourceMetrics = nil
+        metricsUnavailableMessage = nil
         metricsDiagnostic = nil
+        isLoadingMetrics = false
         rolloutHistory = nil
         rolloutHistoryResourceID = nil
+        isLoadingRolloutHistory = false
         rolloutDiagnostic = nil
         rolloutRollbackDiagnostic = nil
+        deleteAccess = nil
+        isCheckingDeleteAccess = false
+        scaleAccess = nil
+        isCheckingScaleAccess = false
+        restartAccess = nil
+        isCheckingRestartAccess = false
+        rollbackAccess = nil
+        isCheckingRollbackAccess = false
+        cronJobTriggerAccess = nil
+        nodePatchAccess = nil
+        nodeDrainAccess = nil
+        nodeShellAccess = nil
+        execAccess = nil
+        isCheckingExecAccess = false
+        attachAccess = nil
+        debugAccess = nil
+        manifestAccess = nil
+        isCheckingManifestAccess = false
+        relationshipGraph = nil
+        isLoadingRelationships = false
+        pulseNodeMetrics = []
+        pulsePodMetrics = []
+        pulseMetricsDiagnostics = []
+        pulseMetricsUnavailableMessage = nil
+        isLoadingPulseMetrics = false
     }
 
     private func workspaceState(for category: CoreErrorCategory) -> WorkspaceConnectionState {
@@ -474,18 +618,23 @@ final class ClusterStore {
     func selectContext(_ context: KubeContext) async {
         guard !isSelectingContext else { return }
         isSelectingContext = true
-        defer { isSelectingContext = false }
+        isTransitioningWorkspace = true
+        defer {
+            isTransitioningWorkspace = false
+            isSelectingContext = false
+        }
         isLoading = true
         defer { isLoading = false }
+        contextSelectionError = nil
         contextGeneration &+= 1
         let generation = contextGeneration
         do {
             // A loopback listener, terminal, log follow, or watch must never
             // silently retarget a different kubeconfig context. Clear local
-            // ownership before issuing cancellations so late old events are
-            // ignored even if the helper is concurrently unwinding a stream.
+            // ownership and stale per-context filters before issuing
+            // cancellations so late old events can never leak into the next context.
             await closeStreamsForContextChange()
-            clearSelectionDiagnostics()
+            invalidateSelectionAndBackgroundWork()
             connectionDiagnostic = nil
             namespaceDiagnostic = nil
             resourceListDiagnostic = nil
@@ -498,6 +647,13 @@ final class ClusterStore {
             if let status = try? decode((try await client.request("kubeconfig.status")).result, as: KubeconfigStatus.self) {
                 kubeconfigStatus = status
             }
+            selectedResources.removeAll()
+            customNamespaces = []
+            searchText = ""
+            labelSelector = ""
+            fieldSelector = ""
+            selectorResourceTypeID = nil
+            namespaces = ["All Namespaces"]
             let contextDefault = context.namespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             selectedNamespace = contextDefault.isEmpty ? "All Namespaces" : contextDefault
             await loadClusterAfterContextReady(preferContextDefaultNamespace: true)
@@ -509,7 +665,14 @@ final class ClusterStore {
             // original selection failure.
             let selectionError = error.localizedDescription
             await restoreContextAfterSelectionFailure(generation: generation)
-            if generation == contextGeneration { errorMessage = selectionError }
+            if generation == contextGeneration {
+                let message = "Could not connect to context “\(context.name)”: \(selectionError)"
+                if connectionState == .ready {
+                    errorMessage = message
+                } else {
+                    contextSelectionError = message
+                }
+            }
         }
     }
 
@@ -953,6 +1116,7 @@ final class ClusterStore {
             errorMessage = "\(entry.kind) is no longer available in this cluster's API discovery."
             return
         }
+        isTransitioningWorkspace = true
         isRestoringNavigation = true
         selectedNamespace = namespaces.contains(entry.namespace) ? entry.namespace : "All Namespaces"
         labelSelector = entry.labelSelector
@@ -961,11 +1125,13 @@ final class ClusterStore {
         selectedResources.removeAll()
         selectedResourceType = type
         isRestoringNavigation = false
+        isTransitioningWorkspace = false
         navigationHistoryIndex = index
+        await loadResources()
     }
 
     private func loadNavigationHistory() {
-        guard let data = UserDefaults.standard.data(forKey: navigationHistoryDefaultsKey),
+        guard let data = defaults.data(forKey: navigationHistoryDefaultsKey),
               let saved = try? JSONDecoder().decode([ResourceNavigationEntry].self, from: data) else { return }
         navigationHistory = Array(saved.suffix(navigationHistoryLimit))
         navigationHistoryIndex = navigationHistory.indices.last
@@ -973,11 +1139,11 @@ final class ClusterStore {
 
     private func persistNavigationHistory() {
         guard let data = try? JSONEncoder().encode(navigationHistory) else { return }
-        UserDefaults.standard.set(data, forKey: navigationHistoryDefaultsKey)
+        defaults.set(data, forKey: navigationHistoryDefaultsKey)
     }
 
     private func loadSavedResourceQueries() {
-        guard let data = UserDefaults.standard.data(forKey: savedResourceQueriesDefaultsKey),
+        guard let data = defaults.data(forKey: savedResourceQueriesDefaultsKey),
               let saved = try? JSONDecoder().decode([SavedResourceQuery].self, from: data) else { return }
         // Bound local state just as navigation history is bounded. This keeps
         // the app's preferences small even when a shared workstation has many
@@ -987,7 +1153,7 @@ final class ClusterStore {
 
     private func persistSavedResourceQueries() {
         guard let data = try? JSONEncoder().encode(savedResourceQueries) else { return }
-        UserDefaults.standard.set(data, forKey: savedResourceQueriesDefaultsKey)
+        defaults.set(data, forKey: savedResourceQueriesDefaultsKey)
     }
 
     /// Keeps user-authored selectors associated with the current GVR. This
@@ -1081,9 +1247,10 @@ final class ClusterStore {
             return false
         }
 
-        // Suppress the didSet history entry until all destination scope is in
-        // place; otherwise Back could restore this GVR with the source
-        // resource's selectors or namespace.
+        // Suppress the didSet history entry and automatic onChange reloads until
+        // all destination scope is in place; otherwise Back could restore this
+        // GVR with the source resource's selectors or namespace.
+        isTransitioningWorkspace = true
         isRestoringNavigation = true
         selectedNamespace = type.namespaced ? (node.namespace ?? "All Namespaces") : "All Namespaces"
         labelSelector = ""
@@ -1092,6 +1259,7 @@ final class ClusterStore {
         selectedResources.removeAll()
         selectedResourceType = type
         isRestoringNavigation = false
+        isTransitioningWorkspace = false
         recordNavigation(to: type)
 
         // Match the normal browser lifecycle so any existing watch is
@@ -1158,6 +1326,7 @@ final class ClusterStore {
         // Install every part of the destination before recording it. This
         // produces one useful history entry rather than an intermediate GVR
         // with the source namespace or selector attached.
+        isTransitioningWorkspace = true
         isRestoringNavigation = true
         selectedNamespace = namespace
         labelSelector = ""
@@ -1166,6 +1335,7 @@ final class ClusterStore {
         selectedResources.removeAll()
         selectedResourceType = type
         isRestoringNavigation = false
+        isTransitioningWorkspace = false
         recordNavigation(to: type)
 
         await loadResources()
@@ -1220,6 +1390,10 @@ final class ClusterStore {
         manifestAccess = nil
 
         guard let initialResource = resource(for: selection) else {
+            hydrationGeneration &+= 1
+            eventsGeneration &+= 1
+            resourceMetricsGeneration &+= 1
+            isHydratingSelectedResource = false
             deleteAccess = nil
             isCheckingDeleteAccess = false
             return
@@ -1243,14 +1417,26 @@ final class ClusterStore {
 
     private func hydrateResourceIfNeeded(_ resource: ResourceSummary, force: Bool = false) async -> ResourceSummary {
         guard (force || resource.raw == nil), let type = selectedResourceType else { return resource }
+        hydrationGeneration &+= 1
+        let generation = hydrationGeneration
+        let ctxGeneration = contextGeneration
         selectedResourceHydrationDiagnostic = nil
+        isHydratingSelectedResource = true
+        defer {
+            if generation == hydrationGeneration { isHydratingSelectedResource = false }
+        }
         do {
             let raw = try decode((try await client.request("resource.get", parameters: operationParameters(type: type, resource: resource))).result, as: JSONValue.self)
-            guard let index = resourceIndexByID[resource.id], resources.indices.contains(index), resources[index].id == resource.id else { return resource }
+            guard generation == hydrationGeneration,
+                  ctxGeneration == contextGeneration,
+                  let index = resourceIndexByID[resource.id],
+                  resources.indices.contains(index),
+                  resources[index].id == resource.id else { return resource }
+            let latest = resources[index]
             let hydrated = ResourceSummary(
-                apiVersion: resource.apiVersion, kind: resource.kind, namespace: resource.namespace, name: resource.name, uid: resource.uid,
-                resourceVersion: resource.resourceVersion, createdAt: resource.createdAt, age: resource.age, status: resource.status,
-                labels: resource.labels, columns: resource.columns, raw: raw
+                apiVersion: latest.apiVersion, kind: latest.kind, namespace: latest.namespace, name: latest.name, uid: latest.uid,
+                resourceVersion: latest.resourceVersion, createdAt: latest.createdAt, age: latest.age, status: latest.status,
+                labels: latest.labels, columns: latest.columns, raw: raw
             )
             resources[index] = hydrated
             recomputeVisibleResources()
@@ -1262,7 +1448,9 @@ final class ClusterStore {
             // that expected control flow as an error.
             return resource
         } catch {
-            if selectedResources.contains(resource.id) {
+            if generation == hydrationGeneration,
+               ctxGeneration == contextGeneration,
+               selectedResources.contains(resource.id) {
                 selectedResourceHydrationDiagnostic = OperationalDiagnostic.forResourceGet(error, type: type, resource: resource)
             }
             return resource
@@ -1396,6 +1584,16 @@ final class ClusterStore {
     /// of deriving permissions from RBAC objects, which can be incomplete when
     /// aggregated roles or external authorization are in play.
     func checkAccess(verb: String, type: ResourceType, namespace: String, name: String, subresource: String) async -> AccessReview? {
+        switch await evaluateAccess(verb: verb, type: type, namespace: namespace, name: name, subresource: subresource) {
+        case let .success(review):
+            return review
+        case let .failure(error):
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    func evaluateAccess(verb: String, type: ResourceType, namespace: String, name: String, subresource: String) async -> Result<AccessReview, Error> {
         var parameters = type.requestParameters.objectValue ?? [:]
         parameters["verb"] = .string(verb.trimmingCharacters(in: .whitespacesAndNewlines))
         let normalizedNamespace = namespace.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1405,10 +1603,10 @@ final class ClusterStore {
         if !normalizedName.isEmpty { parameters["name"] = .string(normalizedName) }
         if !normalizedSubresource.isEmpty { parameters["subresource"] = .string(normalizedSubresource) }
         do {
-            return try decode((try await client.request("rbac.check", parameters: .object(parameters))).result, as: AccessReview.self)
+            let review = try decode((try await client.request("rbac.check", parameters: .object(parameters))).result, as: AccessReview.self)
+            return .success(review)
         } catch {
-            errorMessage = error.localizedDescription
-            return nil
+            return .failure(error)
         }
     }
 
@@ -1581,6 +1779,7 @@ final class ClusterStore {
         guard let namespace = resource.namespace, !namespace.isEmpty else { return }
         rolloutHistoryGeneration &+= 1
         let generation = rolloutHistoryGeneration
+        let ctxGeneration = contextGeneration
         rolloutHistoryResourceID = resource.id
         isLoadingRolloutHistory = true
         rolloutDiagnostic = nil
@@ -1600,13 +1799,13 @@ final class ClusterStore {
                 ]))).result,
                 as: RolloutHistory.self
             )
-            guard generation == rolloutHistoryGeneration else { return }
+            guard generation == rolloutHistoryGeneration, ctxGeneration == contextGeneration else { return }
             rolloutHistory = loaded
             rolloutDiagnostic = nil
         } catch is CancellationError {
             return
         } catch {
-            guard generation == rolloutHistoryGeneration else { return }
+            guard generation == rolloutHistoryGeneration, ctxGeneration == contextGeneration else { return }
             rolloutHistory = nil
             rolloutDiagnostic = OperationalDiagnostic.forRolloutHistory(error, type: type, resource: resource)
         }
@@ -1653,6 +1852,12 @@ final class ClusterStore {
                 "confirm": .bool(true),
             ]))
             await loadResources()
+            if let current = resource(for: rolloutHistoryResourceID) {
+                await loadRolloutHistory(for: current, type: deploymentType)
+            } else {
+                rolloutHistory = nil
+                rolloutHistoryResourceID = nil
+            }
             return true
         } catch {
             rolloutRollbackDiagnostic = OperationalDiagnostic.forRolloutRollback(error, history: history)
@@ -2260,13 +2465,19 @@ final class ClusterStore {
             )
             return
         }
-        if let activeLogStreamID { await client.cancel(streamID: activeLogStreamID) }
-        let streamID = UUID().uuidString
+        logGeneration &+= 1
+        let generation = logGeneration
+        let ctxGeneration = contextGeneration
+        let previousStreamID = activeLogStreamID
+        activeLogStreamID = nil
         logLines = []
         droppedLogLineCount = 0
         logDiagnostic = nil
         isLoadingLogs = true
         lastLogTarget = (resource: resource, container: container, previous: previous)
+        if let previousStreamID { await client.cancel(streamID: previousStreamID) }
+        guard generation == logGeneration, ctxGeneration == contextGeneration else { return }
+        let streamID = UUID().uuidString
         activeLogStreamID = streamID
         do {
             var parameters: [String: JSONValue] = [
@@ -2274,14 +2485,14 @@ final class ClusterStore {
             ]
             if let sinceSeconds { parameters["sinceSeconds"] = .number(Double(sinceSeconds)) }
             _ = try await client.request("logs.open", parameters: .object(parameters))
-            if activeLogStreamID == streamID { isLoadingLogs = false }
+            if generation == logGeneration, activeLogStreamID == streamID { isLoadingLogs = false }
         } catch is CancellationError {
-            if activeLogStreamID == streamID {
+            if generation == logGeneration, activeLogStreamID == streamID {
                 activeLogStreamID = nil
                 isLoadingLogs = false
             }
         } catch {
-            if activeLogStreamID == streamID {
+            if generation == logGeneration, activeLogStreamID == streamID {
                 activeLogStreamID = nil
                 isLoadingLogs = false
                 logDiagnostic = OperationalDiagnostic.forLogs(error, resource: resource, container: container, previous: previous)
@@ -2290,11 +2501,13 @@ final class ClusterStore {
     }
 
     func closeLogs() async {
-        if let activeLogStreamID { await client.cancel(streamID: activeLogStreamID) }
+        logGeneration &+= 1
+        let previousStreamID = activeLogStreamID
         activeLogStreamID = nil
         isLoadingLogs = false
         logDiagnostic = nil
         lastLogTarget = nil
+        if let previousStreamID { await client.cancel(streamID: previousStreamID) }
     }
 
     func openPortForward(for resource: ResourceSummary, remotePort: Int, localPort: Int = 0) async -> ActivePortForward? {
@@ -2423,6 +2636,7 @@ final class ClusterStore {
     /// from the old helper session can never be accepted by the new context.
     private func closeStreamsForContextChange() async {
         resourceLoadGeneration &+= 1
+        logGeneration &+= 1
         let resourceWatch = activeStreamID
         activeStreamID = nil
 
@@ -2430,6 +2644,9 @@ final class ClusterStore {
         activeLogStreamID = nil
         logLines = []
         droppedLogLineCount = 0
+        isLoadingLogs = false
+        logDiagnostic = nil
+        lastLogTarget = nil
 
         let terminalStream = activeExecStreamID
         activeExecStreamID = nil
@@ -2704,18 +2921,35 @@ final class ClusterStore {
                 recomputeVisibleResources()
             }
         } else if ["resource.added", "resource.modified"].contains(event.type), let summary = try? decode(result, as: ResourceSummary.self) {
+            var previousVersion: String?
+            var merged = summary
             if let index = resourceIndexByID[summary.id], resources.indices.contains(index) {
-                resources[index] = summary
+                let existing = resources[index]
+                previousVersion = existing.resourceVersion
+                if summary.raw == nil, let existingRaw = existing.raw {
+                    // Preserve hydrated object details across compact watch ticks so
+                    // the inspector never flickers blank while re-hydrating.
+                    merged = ResourceSummary(
+                        apiVersion: summary.apiVersion, kind: summary.kind, namespace: summary.namespace, name: summary.name, uid: summary.uid,
+                        resourceVersion: summary.resourceVersion, createdAt: summary.createdAt, age: summary.age, status: summary.status,
+                        labels: summary.labels, columns: summary.columns, raw: existingRaw
+                    )
+                }
+                resources[index] = merged
             } else {
                 resourceIndexByID[summary.id] = resources.count
-                resources.append(summary)
+                resources.append(merged)
             }
             if let type = selectedResourceType {
                 if !applyK9sViewSort(for: type) { recomputeVisibleResources() }
             } else {
                 recomputeVisibleResources()
             }
-            if selectedResources.contains(summary.id) { Task { _ = await self.hydrateResourceIfNeeded(summary) } }
+            if selectedResources.contains(summary.id),
+               summary.resourceVersion != previousVersion,
+               selectedResourceHydrationDiagnostic?.category != .forbidden {
+                Task { _ = await self.hydrateResourceIfNeeded(merged, force: true) }
+            }
         }
     }
 

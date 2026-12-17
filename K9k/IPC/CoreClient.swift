@@ -37,6 +37,7 @@ final class CoreClient {
     // rather than trusting each feature view to remember a setup request.
     private static var applicationReadOnlyPolicy = UserDefaults.standard.bool(forKey: "k9k.readOnly")
     private static var applicationPolicyGeneration: UInt64 = 0
+    private static var applicationDisposableOnly = false
     // Explicit kubeconfig override and active context are synchronized across
     // primary, secondary, and relaunched helpers just like read-only policy, so
     // secondary sheets never read from a stale or default user context.
@@ -68,6 +69,20 @@ final class CoreClient {
         applicationPolicyGeneration &+= 1
     }
 
+    static func setApplicationDisposableOnly(_ enabled: Bool) {
+        applicationDisposableOnly = enabled
+    }
+
+    static func resetApplicationSessionStateForTesting(readOnly: Bool = false, disposableOnly: Bool = false) {
+        applicationDisposableOnly = disposableOnly
+        applicationReadOnlyPolicy = readOnly
+        applicationPolicyGeneration &+= 1
+        applicationKubeconfigPath = nil
+        applicationKubeconfigGeneration = 0
+        applicationSelectedContext = nil
+        applicationContextGeneration = 0
+    }
+
     static func setApplicationKubeconfigPath(_ path: String?) {
         let normalized = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = (normalized?.isEmpty == false) ? normalized : nil
@@ -97,6 +112,22 @@ final class CoreClient {
         let newProcess = Process()
         newProcess.executableURL = executable
         newProcess.arguments = ["serve"]
+        if Self.applicationDisposableOnly {
+            var environment = ProcessInfo.processInfo.environment
+            environment["K9K_DISPOSABLE_ONLY"] = "1"
+            if let envKubeconfig = environment["KUBECONFIG"], !envKubeconfig.isEmpty {
+                let allowedEntries = envKubeconfig
+                    .split(separator: ":")
+                    .map(String.init)
+                    .filter { !AppRuntimeConfiguration.isPathInsideUserKubeDirectory($0) }
+                if allowedEntries.isEmpty {
+                    environment.removeValue(forKey: "KUBECONFIG")
+                } else {
+                    environment["KUBECONFIG"] = allowedEntries.joined(separator: ":")
+                }
+            }
+            newProcess.environment = environment
+        }
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         newProcess.standardInput = stdin
         newProcess.standardOutput = stdout

@@ -26,6 +26,7 @@ struct KubeconfigStatus: Codable, Hashable {
         switch source {
         case "env": "KUBECONFIG environment"
         case "explicit": "Selected file"
+        case "disposable": "Disposable-only session"
         case "default": "Default (~/.kube/config)"
         default: source
         }
@@ -33,6 +34,9 @@ struct KubeconfigStatus: Codable, Hashable {
 
     var primaryPathDisplay: String {
         if paths.isEmpty {
+            if source == "disposable" {
+                return "No disposable kubeconfig selected"
+            }
             return ProcessInfo.processInfo.environment["KUBECONFIG"] ?? "~/.kube/config"
         }
         return paths.map(\.path).joined(separator: ", ")
