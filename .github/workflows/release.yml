@@ -4,7 +4,8 @@ name: Release
 # Run by hand (Actions > Release > Run workflow) with `publish` off to dry-run
 # the builds; with `publish` on it creates the tag and release itself.
 #
-# Builds: the unsigned (ad-hoc signed) K9k.app as a zip on a macos runner, plus
+# Builds: K9k.app as a zip on a macOS runner (Developer ID signed and notarized
+# when all 6 signing secrets are configured; ad-hoc signed otherwise), plus
 # standalone k9k-core Go server binaries. Publishes checksums.txt, then updates
 # the Homebrew cask in alliecatowo/homebrew-tap through a deploy key.
 on:
@@ -42,6 +43,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
+          set -eu
           if [ "$EVENT" = "push" ]; then
             version="${GITHUB_REF_NAME#v}"
             publish=true
@@ -49,10 +51,12 @@ jobs:
             version="${INPUT_VERSION#v}"
             publish="$INPUT_PUBLISH"
           fi
-          case "$version" in
-            [0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "::error::version '$version' is not X.Y.Z"; exit 1 ;;
-          esac
+          version_lines=$(printf '%s\n' "$version" | wc -l | tr -d '[:space:]')
+          if [ "$version_lines" -ne 1 ] || \
+             ! printf '%s\n' "$version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version '$version' must match strict semver (X.Y.Z or X.Y.Z-prerelease)"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
@@ -106,12 +110,14 @@ jobs:
           path: dist/*.tar.gz
 
   macos-app:
-    name: macOS app (unsigned)
+    name: macOS app
     needs: [version, test]
     runs-on: macos-26
     timeout-minutes: 40
+    outputs:
+      notarized: ${{ steps.signing.outputs.notarized }}
     env:
-      # Notarization hook: set these repository secrets and the build signs
+      # Notarization hook: set all 6 repository secrets and the build signs
       # with Developer ID and notarizes (see Scripts/notarize.sh). Until then
       # the app is ad-hoc signed only (not Developer ID signed or notarized).
       DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
@@ -126,23 +132,49 @@ jobs:
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
-      - name: Import Developer ID certificate (when configured)
+      - id: signing
+        name: Import Developer ID certificate (when configured)
         run: |
-          if [ -z "$DEVELOPER_ID_CERT_P12" ] || [ -z "$DEVELOPER_ID_APPLICATION" ] || [ -z "$APPLE_ID" ]; then
-            echo "No Developer ID secrets: building an unsigned (ad-hoc) release."
+          set -eu
+          missing=""
+          present=0
+          check_secret() {
+            if [ -n "$2" ]; then
+              present=$((present + 1))
+            else
+              missing="${missing:+$missing, }$1"
+            fi
+          }
+          check_secret DEVELOPER_ID_CERT_P12 "${DEVELOPER_ID_CERT_P12:-}"
+          check_secret DEVELOPER_ID_CERT_PASSWORD "${DEVELOPER_ID_CERT_PASSWORD:-}"
+          check_secret DEVELOPER_ID_APPLICATION "${DEVELOPER_ID_APPLICATION:-}"
+          check_secret APPLE_ID "${APPLE_ID:-}"
+          check_secret APPLE_TEAM_ID "${APPLE_TEAM_ID:-}"
+          check_secret APPLE_APP_PASSWORD "${APPLE_APP_PASSWORD:-}"
+          if [ "$present" -eq 0 ]; then
+            echo "No Developer ID / notarization secrets configured: building an unsigned (ad-hoc) release."
+            echo "NOTARIZE=false" >> "$GITHUB_ENV"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ -n "$missing" ]; then
+            echo "::error::Partial Developer ID / notarization secret configuration ($present/6 set); missing: $missing. Configure all 6 secrets or leave all 6 unset for an ad-hoc build."
+            exit 1
+          fi
           keychain="$RUNNER_TEMP/release.keychain-db"
+          cert_file="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f "$cert_file"' EXIT
           password="$(uuidgen)"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
-          echo "$DEVELOPER_ID_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
+          (umask 077 && printf '%s' "$DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_file")
+          security import "$cert_file" -k "$keychain" -P "$DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           security list-keychains -d user -s "$keychain" login.keychain-db
-          rm -f "$RUNNER_TEMP/cert.p12"
+          rm -f "$cert_file"
           echo "NOTARIZE=true" >> "$GITHUB_ENV"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
       - name: Build, bundle and zip
         run: Scripts/package-release.sh "${{ needs.version.outputs.version }}" dist
       - uses: actions/upload-artifact@v7
@@ -172,13 +204,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          NOTARIZED: ${{ needs.macos-app.outputs.notarized }}
         run: |
+          set -eu
           tag="v${VERSION}"
-          notes="Unsigned build: K9k.app is ad-hoc signed only — it is not Developer ID signed and not notarized until distribution signing credentials are configured. Do not bypass macOS Gatekeeper or quarantine protections; see Docs/LOCAL_PREVIEW_DEMO.md for building and verifying locally from source. Verify downloads against checksums.txt."
+          if [ "${NOTARIZED:-false}" = "true" ]; then
+            notes="Developer ID signed and Apple notarized release of K9k ${VERSION}. Verify downloads against checksums.txt."
+          else
+            notes="Unsigned build: K9k.app is ad-hoc signed only — it is not Developer ID signed and not notarized until distribution signing credentials are configured. Do not bypass macOS Gatekeeper or quarantine protections; see Docs/LOCAL_PREVIEW_DEMO.md for building and verifying locally from source. Verify downloads against checksums.txt."
+          fi
+          is_prerelease=false
+          case "$VERSION" in
+            0.*|*-*) is_prerelease=true ;;
+          esac
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
           else
-            gh release create "$tag" artifacts/* --target "$GITHUB_SHA" --title "K9k ${VERSION}" --notes "$notes" --prerelease="$([ "${VERSION%%.*}" = 0 ] && echo true || echo false)"
+            gh release create "$tag" artifacts/* --target "$GITHUB_SHA" --title "K9k ${VERSION}" --notes "$notes" --prerelease="$is_prerelease"
           fi
 
   update-homebrew:
