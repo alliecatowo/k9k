@@ -40,6 +40,7 @@ final class ClusterStore {
     private let defaults: UserDefaults
     private var isInitializing = true
     private var hasAttemptedInitialConnect = false
+    private var hasAppliedInitialKubeconfigPath = false
     private var terminationObserver: NSObjectProtocol?
 
     var isDisposableOnly: Bool { runtimeConfiguration.isDisposableOnly }
@@ -408,12 +409,15 @@ final class ClusterStore {
         }
         do {
             await synchronizeReadOnlyPolicy()
-            if explicitKubeconfigPath == nil, let initialPath = runtimeConfiguration.initialKubeconfigPath {
-                if runtimeConfiguration.isPathPermitted(initialPath) {
-                    explicitKubeconfigPath = initialPath
-                    _ = try await client.request("kubeconfig.reload", parameters: .object(["path": .string(initialPath)]))
-                } else {
-                    contextSelectionError = "Disposable-only mode prohibits kubeconfig paths inside ~/.kube."
+            if !hasAppliedInitialKubeconfigPath {
+                hasAppliedInitialKubeconfigPath = true
+                if explicitKubeconfigPath == nil, let initialPath = runtimeConfiguration.initialKubeconfigPath {
+                    if runtimeConfiguration.isPathPermitted(initialPath) {
+                        explicitKubeconfigPath = initialPath
+                        _ = try await client.request("kubeconfig.reload", parameters: .object(["path": .string(initialPath)]))
+                    } else {
+                        contextSelectionError = "Disposable-only mode prohibits kubeconfig paths inside ~/.kube."
+                    }
                 }
             }
             let status = try decode((try await client.request("kubeconfig.status")).result, as: KubeconfigStatus.self)
@@ -460,14 +464,16 @@ final class ClusterStore {
 
     func reloadKubeconfig(path: String? = nil, useDefault: Bool = false) async {
         guard !isSelectingContext else { return }
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExplicitPath = trimmedPath?.isEmpty == false
         if runtimeConfiguration.isDisposableOnly {
             if useDefault {
                 contextSelectionError = "Disposable-only mode prohibits falling back to ~/.kube/config."
                 if connectionState == .ready { errorMessage = contextSelectionError }
                 return
             }
-            if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !runtimeConfiguration.isPathPermitted(path) {
+            if let cleaned = trimmedPath, !cleaned.isEmpty,
+               !runtimeConfiguration.isPathPermitted(cleaned) {
                 contextSelectionError = "Disposable-only mode prohibits kubeconfig paths inside ~/.kube."
                 if connectionState == .ready { errorMessage = contextSelectionError }
                 return
@@ -487,15 +493,31 @@ final class ClusterStore {
             await closeStreamsForContextChange()
             invalidateSelectionAndBackgroundWork()
             var params: [String: JSONValue] = [:]
-            if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let cleaned = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleaned = trimmedPath, !cleaned.isEmpty {
                 params["path"] = .string(cleaned)
-                explicitKubeconfigPath = cleaned
             } else if useDefault {
                 params["useDefault"] = .bool(true)
-                explicitKubeconfigPath = nil
+            } else if let existing = explicitKubeconfigPath, !existing.isEmpty {
+                params["path"] = .string(existing)
             }
             kubeconfigStatus = try decode((try await client.request("kubeconfig.reload", parameters: .object(params))).result, as: KubeconfigStatus.self)
+            if let cleaned = trimmedPath, !cleaned.isEmpty {
+                explicitKubeconfigPath = cleaned
+                hasAppliedInitialKubeconfigPath = true
+            } else if useDefault {
+                explicitKubeconfigPath = nil
+                hasAppliedInitialKubeconfigPath = true
+            }
+            if hasExplicitPath || useDefault {
+                selectedResources.removeAll()
+                customNamespaces = []
+                searchText = ""
+                labelSelector = ""
+                fieldSelector = ""
+                selectorResourceTypeID = nil
+                namespaces = ["All Namespaces"]
+                selectedNamespace = "All Namespaces"
+            }
             await connect()
         } catch {
             if connectionState == .ready {
@@ -865,7 +887,7 @@ final class ClusterStore {
         } catch { errorMessage = error.localizedDescription; return false }
     }
 
-    func loadResources() async {
+    func loadResources(resetWatchAttempts: Bool = true) async {
         guard let type = selectedResourceType else { return }
         resourceLoadGeneration &+= 1
         let generation = resourceLoadGeneration
@@ -907,7 +929,9 @@ final class ClusterStore {
             } while continuation?.isEmpty == false
             guard generation == resourceLoadGeneration, selectedResourceType?.id == type.id else { return }
             applyK9sViewSort(for: type)
-            watchReconnectAttempts = 0
+            if resetWatchAttempts {
+                watchReconnectAttempts = 0
+            }
             activeStreamID = streamID
             params.removeValue(forKey: "continue")
             params["streamID"] = .string(streamID)
@@ -1376,6 +1400,8 @@ final class ClusterStore {
         metricsDiagnostic = nil
         isLoadingMetrics = false
         if rolloutHistoryResourceID != selection {
+            rolloutHistoryGeneration &+= 1
+            isLoadingRolloutHistory = false
             rolloutHistory = nil
             rolloutHistoryResourceID = nil
             rolloutDiagnostic = nil
@@ -1856,7 +1882,7 @@ final class ClusterStore {
             ]))
             await loadResources()
             if let current = resource(for: rolloutHistoryResourceID) {
-                await loadRolloutHistory(for: current, type: deploymentType)
+                await loadRolloutHistory(for: current, type: selectedResourceType ?? deploymentType)
             } else {
                 rolloutHistory = nil
                 rolloutHistoryResourceID = nil
@@ -2331,15 +2357,14 @@ final class ClusterStore {
     func loadEvents(for resource: ResourceSummary?) async -> Bool {
         eventsGeneration &+= 1
         let generation = eventsGeneration
+        eventsDiagnostic = nil
         guard let resource else {
             events = []
-            eventsDiagnostic = nil
             return false
         }
         let namespace = resource.namespace ?? ""
         guard !namespace.isEmpty || !resource.uid.isEmpty else {
             events = []
-            eventsDiagnostic = nil
             return false
         }
         do {
@@ -2902,21 +2927,41 @@ final class ClusterStore {
         }
         if event.streamID == activeStreamID, event.type == "resource.watch.closed" {
             activeStreamID = nil
+            if event.result?.objectValue?["reason"]?.stringValue == "cancelled" {
+                return
+            }
             guard watchReconnectAttempts < 3 else {
-                errorMessage = "K9k stopped reconnecting the resource watch after repeated failures. Use Refresh to retry."
+                if let type = selectedResourceType {
+                    watchDiagnostic = OperationalDiagnostic.forWatch(
+                        CoreError(code: "watch_closed", message: "K9k stopped reconnecting the resource watch after repeated failures. Use Retry or Refresh to reconnect."),
+                        type: type,
+                        namespace: selectedNamespace
+                    )
+                }
                 return
             }
             watchReconnectAttempts += 1
+            let expectedContextGeneration = contextGeneration
+            let expectedResourceLoadGeneration = resourceLoadGeneration
             let delay = UInt64(watchReconnectAttempts * watchReconnectAttempts) * 500_000_000
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: delay)
-                guard let self, self.activeStreamID == nil else { return }
-                await self.loadResources()
+                guard let self,
+                      self.activeStreamID == nil,
+                      self.contextGeneration == expectedContextGeneration,
+                      self.resourceLoadGeneration == expectedResourceLoadGeneration,
+                      self.connectionState == .ready else { return }
+                await self.loadResources(resetWatchAttempts: false)
             }
             return
         }
         guard event.streamID == activeStreamID, let result = event.result else { return }
+        if event.type == "resource.watch.bookmark" || event.type == "resource.event" {
+            watchReconnectAttempts = 0
+            return
+        }
         if event.type == "resource.deleted", let summary = try? decode(result, as: ResourceSummary.self) {
+            watchReconnectAttempts = 0
             if let index = resourceIndexByID[summary.id], resources.indices.contains(index) {
                 resources.remove(at: index)
                 resourceIndexByID.removeValue(forKey: summary.id)
@@ -2924,6 +2969,7 @@ final class ClusterStore {
                 recomputeVisibleResources()
             }
         } else if ["resource.added", "resource.modified"].contains(event.type), let summary = try? decode(result, as: ResourceSummary.self) {
+            watchReconnectAttempts = 0
             var previousVersion: String?
             var merged = summary
             if let index = resourceIndexByID[summary.id], resources.indices.contains(index) {

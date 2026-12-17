@@ -219,6 +219,14 @@ func (c *Cluster) InspectContext(name string) (api.KubeconfigContextInspection, 
 			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("current_context_missing", "warning", fmt.Sprintf("kubeconfig current-context %q is not defined.", raw.CurrentContext)))
 		}
 	}
+	if isDisposableOnlyMode() && !hasErrorDiagnostic(inspection.Diagnostics) {
+		if dispErr := validateDisposableClientConfig(&raw, name, nil); dispErr != nil {
+			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic(
+				"disposable_policy_blocked", "error",
+				disposablePolicyMessage(dispErr),
+			))
+		}
+	}
 	return inspection, nil
 }
 
@@ -534,7 +542,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "deployments":
 		deployment, err := typed.AppsV1().Deployments(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "deployments",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(deployment.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -543,7 +554,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "replicasets":
 		replicaSet, err := typed.AppsV1().ReplicaSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "replicasets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(replicaSet.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -554,7 +568,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 		}
 		deployment, err := typed.AppsV1().Deployments(request.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "deployments",
+				Namespace: request.Namespace, Name: owner.Name, Err: err,
+			}
 		}
 		if string(deployment.UID) != string(owner.UID) {
 			return api.RolloutHistory{}, fmt.Errorf("ReplicaSet controller no longer matches the Deployment")
@@ -563,7 +580,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "statefulsets":
 		workload, err := typed.AppsV1().StatefulSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "statefulsets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(workload.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -572,7 +592,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "daemonsets":
 		workload, err := typed.AppsV1().DaemonSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "daemonsets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(workload.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -600,7 +623,10 @@ func (c *Cluster) deploymentRolloutHistory(ctx context.Context, typed kubernetes
 		}
 		list, err := typed.AppsV1().ReplicaSets(deployment.Namespace).List(ctx, metav1.ListOptions{Limit: limit, Continue: continueToken})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "list", Group: "apps", Version: "v1", Resource: "replicasets",
+				Namespace: deployment.Namespace, Name: "", Err: err,
+			}
 		}
 		scanned += len(list.Items)
 		for index := range list.Items {
@@ -654,7 +680,10 @@ func (c *Cluster) controllerRevisionHistory(ctx context.Context, typed kubernete
 		}
 		list, err := typed.AppsV1().ControllerRevisions(namespace).List(ctx, metav1.ListOptions{Limit: limit, Continue: continueToken})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "list", Group: "apps", Version: "v1", Resource: "controllerrevisions",
+				Namespace: namespace, Name: "", Err: err,
+			}
 		}
 		scanned += len(list.Items)
 		for index := range list.Items {

@@ -430,6 +430,21 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable {
                 canChooseKubeconfig: false,
                 canSwitchToCurrentLogs: false
             )
+        case .unauthorized:
+            return OperationalDiagnostic(
+                id: "get-unauthorized-\(resource.id)",
+                category: .unauthorized,
+                title: "Authentication Required for Details",
+                explanation: "Kubernetes rejected your credentials while reading full details for \(resource.name).",
+                recoveryHint: "Refresh your kubeconfig credentials, switch contexts, or reload kubeconfig and retry.",
+                rawDetail: message,
+                accessCheckPrefill: nil,
+                suggestedNamespace: nil,
+                canRetry: true,
+                canSwitchContext: true,
+                canChooseKubeconfig: true,
+                canSwitchToCurrentLogs: false
+            )
         case .notFound:
             return OperationalDiagnostic(
                 id: "get-notfound-\(resource.id)",
@@ -489,7 +504,7 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable {
             suggestedNamespace: nil,
             canRetry: true,
             canSwitchContext: category == .forbidden || category == .unauthorized,
-            canChooseKubeconfig: false,
+            canChooseKubeconfig: category == .unauthorized,
             canSwitchToCurrentLogs: false
         )
     }
@@ -639,19 +654,20 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable {
         let deniedResource = (coreError?.resource?.isEmpty == false) ? coreError!.resource! : defaultHistoryResource
         let deniedGroup = (coreError?.group?.isEmpty == false) ? coreError!.group! : "apps"
         let deniedVerb: String
-        if deniedResource == type.resource && coreError?.verb == "get" {
+        if coreError?.verb == "get" || (deniedResource == type.resource && deniedResource != defaultHistoryResource) {
             deniedVerb = "get"
         } else if deniedResource == defaultHistoryResource {
             deniedVerb = "list"
         } else {
             deniedVerb = coreError?.verb ?? "list"
         }
+        let deniedName = (coreError?.resourceName?.isEmpty == false) ? coreError!.resourceName! : resource.name
         let gvr = deniedGroup.isEmpty ? "v1/\(deniedResource)" : "\(deniedGroup)/v1/\(deniedResource)"
         let prefill = AccessCheckPrefill(
             gvr: gvr,
             verb: deniedVerb,
             namespace: resource.namespace ?? "",
-            name: deniedVerb == "get" ? resource.name : "",
+            name: deniedVerb == "get" ? deniedName : "",
             subresource: "",
             summary: "Check \(deniedVerb) access for \(gvr) in \(resource.namespace ?? "")"
         )

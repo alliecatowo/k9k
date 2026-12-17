@@ -15,6 +15,7 @@ struct ResourceInspectorView: View {
     @State private var overviewDetailsResourceID: ResourceSummary.ID?
     @State private var overviewPreparationTask: Task<Void, Never>?
     @State private var handledPresentationGeneration = 0
+    @State private var contextManagerPresented = false
 
     /// The raw-object viewer can be revisited many times while a watch is
     /// updating the resource list. Keep the expensive JSON serialization out
@@ -103,6 +104,29 @@ struct ResourceInspectorView: View {
             overviewPreparationTask?.cancel()
             overviewPreparationTask = nil
         }
+        .sheet(isPresented: $contextManagerPresented) {
+            KubeconfigContextManagerView(isPresented: $contextManagerPresented)
+        }
+    }
+
+    private var switchContextAction: (() -> Void)? {
+        store.contexts.count > 1 ? { contextManagerPresented = true } : nil
+    }
+
+    private func chooseKubeconfig() {
+        if let path = KubeconfigFilePicker.chooseFile() {
+            Task { await store.reloadKubeconfig(path: path) }
+        }
+    }
+
+    private func retryHydration(for diagnostic: OperationalDiagnostic) {
+        Task {
+            if diagnostic.category == .unauthorized {
+                await store.reloadKubeconfig()
+                guard store.connectionState == .ready else { return }
+            }
+            await store.retrySelectedResourceHydration()
+        }
     }
 
     private func inspectorHeader(_ resource: ResourceSummary) -> some View {
@@ -154,9 +178,20 @@ struct ResourceInspectorView: View {
         } else if let diagnostic = store.eventsDiagnostic {
             PermissionRecoveryEmptyView(
                 diagnostic: diagnostic,
+                onSwitchContext: switchContextAction,
+                onChooseKubeconfig: chooseKubeconfig,
                 onCheckAccess: { store.openAccessCheck(prefill: $0) },
                 onRetry: {
-                    eventsReloadNonce &+= 1
+                    if diagnostic.category == .unauthorized {
+                        Task {
+                            await store.reloadKubeconfig()
+                            if store.connectionState == .ready {
+                                eventsReloadNonce &+= 1
+                            }
+                        }
+                    } else {
+                        eventsReloadNonce &+= 1
+                    }
                 }
             )
             .padding(.top, 16)
@@ -194,13 +229,27 @@ struct ResourceInspectorView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                        Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
+                        Button("Retry Details") { retryHydration(for: hydrationDiagnostic) }
                         if let prefill = hydrationDiagnostic.accessCheckPrefill {
                             Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                        if hydrationDiagnostic.canSwitchContext, let switchContextAction {
+                            Button("Switch Context…", action: switchContextAction)
+                        }
+                        if hydrationDiagnostic.canChooseKubeconfig {
+                            Button("Choose Kubeconfig…", action: chooseKubeconfig)
                         }
                     }
                     .controlSize(.small)
                     DiagnosticTechnicalDetailsDisclosure(diagnostic: hydrationDiagnostic)
+                }
+            } else if resource.raw == nil && store.isHydratingSelectedResource {
+                Section("Object Details") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading full object details…")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             if overviewDetailsResourceID == resource.id {
@@ -741,9 +790,15 @@ struct ResourceInspectorView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                        Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
+                        Button("Retry Details") { retryHydration(for: hydrationDiagnostic) }
                         if let prefill = hydrationDiagnostic.accessCheckPrefill {
                             Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                        if hydrationDiagnostic.canSwitchContext, let switchContextAction {
+                            Button("Switch Context…", action: switchContextAction)
+                        }
+                        if hydrationDiagnostic.canChooseKubeconfig {
+                            Button("Choose Kubeconfig…", action: chooseKubeconfig)
                         }
                     }
                     .controlSize(.small)
@@ -791,8 +846,10 @@ struct ResourceInspectorView: View {
         } else if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
             PermissionRecoveryEmptyView(
                 diagnostic: diagnostic,
+                onSwitchContext: switchContextAction,
+                onChooseKubeconfig: chooseKubeconfig,
                 onCheckAccess: { store.openAccessCheck(prefill: $0) },
-                onRetry: { Task { await store.retrySelectedResourceHydration() } }
+                onRetry: { retryHydration(for: diagnostic) }
             )
             .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
         } else {

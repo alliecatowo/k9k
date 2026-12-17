@@ -38,7 +38,7 @@ struct OnboardingRecoveryView: View {
                     contextSelectionErrorSection(selectionError)
                 }
                 if let status = store.kubeconfigStatus,
-                   !status.diagnostics.isEmpty || ((store.connectionState == .invalidKubeconfig || store.connectionState == .invalidContext) && !(status.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) {
+                   shouldShowDiagnosticsSection(status) {
                     diagnosticsSection(status)
                 }
                 if let diagnostic = store.connectionDiagnostic,
@@ -60,6 +60,25 @@ struct OnboardingRecoveryView: View {
         .navigationTitle(headline)
     }
 
+    private var disposablePolicyDiagnostic: KubeconfigDiagnostic? {
+        store.kubeconfigStatus?.diagnostics.first(where: { $0.code == "disposable_policy_blocked" })
+    }
+
+    private var isDisposablePolicyBlocked: Bool {
+        disposablePolicyDiagnostic != nil
+    }
+
+    private func shouldShowDiagnosticsSection(_ status: KubeconfigStatus) -> Bool {
+        let hasErrorText = !(status.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if store.connectionState == .invalidKubeconfig || store.connectionState == .invalidContext {
+            return !status.diagnostics.isEmpty || hasErrorText
+        }
+        let actionableDiagnostics = status.diagnostics.filter {
+            $0.code != "disposable_kubeconfig_required" && $0.code != "current_context_unset"
+        }
+        return !actionableDiagnostics.isEmpty
+    }
+
     private var headline: String {
         switch store.connectionState {
         case .connecting: "Connecting to Kubernetes…"
@@ -67,7 +86,8 @@ struct OnboardingRecoveryView: View {
             store.kubeconfigStatus?.state == "empty" ? "No Contexts in Kubeconfig" : "Connect a Kubernetes Cluster"
         case .invalidKubeconfig: "Kubeconfig Could Not Be Loaded"
         case .needsContextSelection: "Select a Kubernetes Context"
-        case .invalidContext: "Current Kubeconfig Context Is Invalid"
+        case .invalidContext:
+            isDisposablePolicyBlocked ? "Context Blocked by Disposable-Only Policy" : "Current Kubeconfig Context Is Invalid"
         case .authenticationFailed: store.connectionDiagnostic?.title ?? "Authentication Failed"
         case .accessDenied: store.connectionDiagnostic?.title ?? "Cluster Access Denied"
         case .unreachable: store.connectionDiagnostic?.title ?? "Cluster Unreachable"
@@ -82,6 +102,8 @@ struct OnboardingRecoveryView: View {
         case .needsKubeconfig:
             if store.kubeconfigStatus?.state == "empty" {
                 "K9k loaded your kubeconfig file, but it does not define any contexts yet. Add a cluster context or choose another kubeconfig file."
+            } else if store.isDisposableOnly {
+                "Choose an explicit disposable kubeconfig file outside ~/.kube pointing to a loopback HTTPS cluster (127.0.0.1 or [::1]), or reload once one is configured."
             } else {
                 "K9k did not find a kubeconfig file at the configured location. Choose an existing kubeconfig file or create one (for example with kind, minikube, or your cloud CLI) and reload."
             }
@@ -90,7 +112,11 @@ struct OnboardingRecoveryView: View {
         case .needsContextSelection:
             "Your kubeconfig defines \(store.contexts.count) context\(store.contexts.count == 1 ? "" : "s"), but no current-context is selected. Choose one below to connect."
         case .invalidContext:
-            "The kubeconfig current-context cannot be loaded. Pick a working context below or inspect context references."
+            if isDisposablePolicyBlocked {
+                "Disposable-only mode only connects to explicit loopback HTTPS clusters (127.0.0.1 or [::1]) without proxies, exec authentication, or external credential files."
+            } else {
+                "The kubeconfig current-context cannot be loaded. Pick a working context below or inspect context references."
+            }
         case .authenticationFailed, .accessDenied, .unreachable:
             store.connectionDiagnostic?.explanation ?? "K9k could not reach the Kubernetes API server for the selected context."
         case .ready:
@@ -229,14 +255,26 @@ struct OnboardingRecoveryView: View {
             : "Kubeconfig validation reported an error. Expand Technical Details to inspect the raw message."
         return GroupBox("Diagnostics") {
             VStack(alignment: .leading, spacing: 6) {
-                Label {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: status.diagnostics.contains(where: { $0.severity == "error" }) ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                        .foregroundStyle(status.diagnostics.contains(where: { $0.severity == "error" }) ? .red : .orange)
+                if store.connectionState == .invalidContext, let blocked = disposablePolicyDiagnostic {
+                    Label {
+                        Text(blocked.message)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "shield.slash.fill")
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    Label {
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: status.diagnostics.contains(where: { $0.severity == "error" }) ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                            .foregroundStyle(status.diagnostics.contains(where: { $0.severity == "error" }) ? .red : .orange)
+                    }
                 }
                 KubeconfigDiagnosticsDisclosure(error: status.error, diagnostics: status.diagnostics)
             }
@@ -286,7 +324,7 @@ struct OnboardingRecoveryView: View {
                                     .truncationMode(.middle)
                                     .help(context.name)
                                 if isInvalidCurrent {
-                                    Text("Invalid Current")
+                                    Text(isDisposablePolicyBlocked ? "Blocked" : "Invalid Current")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.orange)
                                         .padding(.horizontal, 6)

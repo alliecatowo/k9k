@@ -125,7 +125,7 @@ struct LogStreamView: View {
                     secondaryActionTitle: diagnostic.canSwitchToCurrentLogs ? "Current Logs" : nil,
                     onSecondaryAction: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
                     onCheckAccess: { accessCheckPrefill = $0 },
-                    onRetry: { reload() }
+                    onRetry: { retry(for: diagnostic) }
                 )
             }
             if store.isLoadingLogs && store.logLines.isEmpty {
@@ -136,8 +136,13 @@ struct LogStreamView: View {
                 PermissionRecoveryEmptyView(
                     diagnostic: diagnostic,
                     onSwitchToCurrentLogs: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
+                    onChooseKubeconfig: {
+                        if let path = KubeconfigFilePicker.chooseFile() {
+                            Task { await store.reloadKubeconfig(path: path) }
+                        }
+                    },
                     onCheckAccess: { accessCheckPrefill = $0 },
-                    onRetry: { reload() }
+                    onRetry: { retry(for: diagnostic) }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visibleLines.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -201,9 +206,7 @@ struct LogStreamView: View {
                     .onChange(of: isFollowing) { _, following in
                         guard following else { return }
                         pendingLineCount = 0
-                        if hasStarted && store.activeLogStreamID == nil {
-                            reload()
-                        } else {
+                        if store.activeLogStreamID != nil {
                             scrollToLatest(with: proxy)
                         }
                     }
@@ -221,12 +224,22 @@ struct LogStreamView: View {
                 selectedContainerID = first
             }
         }
-        .onChange(of: selectedContainerID) { previousID, _ in
+        .onChange(of: selectedContainerID) { previousID, newID in
             if selectedContainer?.supportsPrevious == false { previous = false }
             // The initial selection is established by the task above; do not
-            // immediately cancel and reopen that first stream.
-            guard hasStarted, !previousID.isEmpty else { return }
-            reload()
+            // immediately cancel and reopen that first stream unless it failed
+            // or finished (for example when container metadata hydrated late).
+            guard hasStarted, !newID.isEmpty else { return }
+            if !previousID.isEmpty || store.logDiagnostic != nil || store.activeLogStreamID == nil {
+                reload()
+            }
+        }
+        .onChange(of: isFollowing) { _, following in
+            guard following else { return }
+            pendingLineCount = 0
+            if hasStarted && store.activeLogStreamID == nil {
+                reload()
+            }
         }
         .onChange(of: previous) { _, _ in guard hasStarted else { return }; reload() }
         .onChange(of: timestamps) { _, _ in guard hasStarted else { return }; reload() }
@@ -252,6 +265,20 @@ struct LogStreamView: View {
         case .some(21_600): "Last 6h"
         case .some(86_400): "Last day"
         default: "Recent"
+        }
+    }
+
+    private func retry(for diagnostic: OperationalDiagnostic) {
+        if diagnostic.category == .unauthorized {
+            pendingLineCount = 0
+            Task {
+                await store.reloadKubeconfig()
+                if store.connectionState == .ready {
+                    reload()
+                }
+            }
+        } else {
+            reload()
         }
     }
 

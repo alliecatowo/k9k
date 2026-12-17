@@ -1,13 +1,23 @@
 package kube
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/k9k-app/k9k/backend/internal/api"
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -426,4 +436,148 @@ func TestContextMutationsWorkWhenConfigIsNilAfterUnsetReload(t *testing.T) {
 	if err := cluster.DeleteContext("delta"); err != nil {
 		t.Fatalf("DeleteContext with nil config = %v", err)
 	}
+}
+
+func TestDisposablePolicyBlockedDiagnosticInStatusAndInspectContext(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	externalPath := filepath.Join(t.TempDir(), "external.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "prod-ext",
+		Contexts: map[string]*clientcmdapi.Context{
+			"prod-ext": {Cluster: "prod-cluster", AuthInfo: "prod-user", Namespace: "INVALID_NS"},
+			"exec-ctx": {Cluster: "loopback-cluster", AuthInfo: "exec-user"},
+			"tf-ctx":   {Cluster: "loopback-cluster", AuthInfo: "tf-user"},
+		},
+		Clusters: map[string]*clientcmdapi.Cluster{
+			"prod-cluster":     {Server: "https://api.prod.example.com:6443"},
+			"loopback-cluster": {Server: "https://127.0.0.1:6443"},
+		},
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{
+			"prod-user": {Token: "top-secret-prod-token"},
+			"exec-user": {Exec: &clientcmdapi.ExecConfig{APIVersion: "client.authentication.k8s.io/v1beta1", Command: "/bin/echo"}},
+			"tf-user":   {TokenFile: filepath.Join(t.TempDir(), "missing-token-file")},
+		},
+	}, externalPath); err != nil {
+		t.Fatal(err)
+	}
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: externalPath})
+	if err != nil {
+		t.Fatalf("ReloadKubeconfig = %v", err)
+	}
+	if status.State != "invalid_current_context" {
+		t.Fatalf("status.State = %q, want invalid_current_context", status.State)
+	}
+	var foundStatusBlocked *api.KubeconfigDiagnostic
+	for i := range status.Diagnostics {
+		if status.Diagnostics[i].Code == "disposable_policy_blocked" {
+			foundStatusBlocked = &status.Diagnostics[i]
+			break
+		}
+	}
+	if foundStatusBlocked == nil || foundStatusBlocked.Severity != "error" {
+		t.Fatalf("expected disposable_policy_blocked error even with namespace warning, got %#v", status.Diagnostics)
+	}
+	if strings.Contains(foundStatusBlocked.Message, api.ErrContextInvalid.Error()) {
+		t.Errorf("disposable_policy_blocked message should not repeat sentinel prefix: %q", foundStatusBlocked.Message)
+	}
+
+	for _, ctxName := range []string{"prod-ext", "exec-ctx", "tf-ctx"} {
+		inspection, inspectErr := cluster.InspectContext(ctxName)
+		if inspectErr != nil {
+			t.Fatalf("InspectContext(%q) error = %v", ctxName, inspectErr)
+		}
+		var foundBlocked *api.KubeconfigDiagnostic
+		for i := range inspection.Diagnostics {
+			if inspection.Diagnostics[i].Code == "disposable_policy_blocked" {
+				foundBlocked = &inspection.Diagnostics[i]
+				break
+			}
+		}
+		if foundBlocked == nil || foundBlocked.Severity != "error" {
+			t.Fatalf("InspectContext(%q) missing disposable_policy_blocked diagnostic: %#v", ctxName, inspection.Diagnostics)
+		}
+		if strings.Contains(foundBlocked.Message, api.ErrContextInvalid.Error()) {
+			t.Errorf("InspectContext(%q) diagnostic repeated sentinel prefix: %q", ctxName, foundBlocked.Message)
+		}
+		encoded, _ := json.Marshal(inspection)
+		for _, secret := range []string{"api.prod.example.com", "top-secret-prod-token", "/bin/echo", "missing-token-file"} {
+			if strings.Contains(string(encoded), secret) {
+				t.Errorf("InspectContext(%q) leaked %q: %s", ctxName, secret, encoded)
+			}
+		}
+	}
+}
+
+func TestKubeconfigStatusDistinguishesUnreadableFileFromParseError(t *testing.T) {
+	home := t.TempDir()
+	dirPath := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("KUBECONFIG", dirPath)
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := cluster.KubeconfigStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != "invalid" {
+		t.Fatalf("directory kubeconfig status.State = %q, want invalid", status.State)
+	}
+	wantError := "Kubeconfig file could not be read. Check file permissions or choose another kubeconfig file."
+	if status.Error != wantError {
+		t.Fatalf("directory kubeconfig status.Error = %q, want %q", status.Error, wantError)
+	}
+	if strings.Contains(status.Error, "could not be parsed") {
+		t.Errorf("unreadable kubeconfig should not claim YAML parse failure: %q", status.Error)
+	}
+}
+
+func TestRolloutHistoryWrapsGetAndList403WithResourceActionError(t *testing.T) {
+	t.Run("get deployment 403", func(t *testing.T) {
+		typed := fake.NewSimpleClientset()
+		typed.PrependReactor("get", "deployments", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", errors.New("get denied"))
+		})
+		cluster := &Cluster{typed: typed}
+		_, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{
+			Group: "apps", Version: "v1", Resource: "deployments", Namespace: "team-a", Name: "web", ExpectedUID: "dep-uid",
+		})
+		var actionErr *api.ResourceActionError
+		if !errors.As(err, &actionErr) {
+			t.Fatalf("err = %T (%v), want *api.ResourceActionError", err, err)
+		}
+		if actionErr.Verb != "get" || actionErr.Resource != "deployments" || actionErr.Name != "web" || !apierrors.IsForbidden(err) {
+			t.Fatalf("actionErr = %#v, want get/deployments/web forbidden", actionErr)
+		}
+	})
+
+	t.Run("list replicasets 403", func(t *testing.T) {
+		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "team-a", UID: types.UID("dep-uid")}}
+		typed := fake.NewSimpleClientset(deployment)
+		typed.PrependReactor("list", "replicasets", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "", errors.New("list denied"))
+		})
+		cluster := &Cluster{typed: typed}
+		_, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{
+			Group: "apps", Version: "v1", Resource: "deployments", Namespace: "team-a", Name: "web", ExpectedUID: "dep-uid",
+		})
+		var actionErr *api.ResourceActionError
+		if !errors.As(err, &actionErr) {
+			t.Fatalf("err = %T (%v), want *api.ResourceActionError", err, err)
+		}
+		if actionErr.Verb != "list" || actionErr.Resource != "replicasets" || actionErr.Name != "" || !apierrors.IsForbidden(err) {
+			t.Fatalf("actionErr = %#v, want list/replicasets/empty-name forbidden", actionErr)
+		}
+	})
 }

@@ -689,13 +689,16 @@ struct SettingsView: View {
                             Task { await store.reloadKubeconfig(path: path) }
                         }
                     }
+                    .disabled(store.isLoading || store.isSelectingContext)
                     Button("Reload Kubeconfig") {
                         Task { await store.reloadKubeconfig() }
                     }
+                    .disabled(store.isLoading || store.isSelectingContext)
                     if store.explicitKubeconfigPath != nil && !store.isDisposableOnly {
                         Button("Use Default") {
                             Task { await store.reloadKubeconfig(useDefault: true) }
                         }
+                        .disabled(store.isLoading || store.isSelectingContext)
                     }
                 }
                 if store.isDisposableOnly {
@@ -739,6 +742,22 @@ struct SettingsView: View {
                 }
             }
             Section("Kubernetes Contexts") {
+                if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(selectionError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Dismiss") { store.contextSelectionError = nil }
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
                 ForEach(store.contexts) { context in
                     let isActive = store.connectionState == .ready && store.selectedContext?.id == context.id
                     let isInvalidCurrent = store.connectionState == .invalidContext && store.kubeconfigStatus?.currentContext == context.name

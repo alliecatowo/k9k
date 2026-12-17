@@ -37,6 +37,50 @@ struct KubeconfigContextManagerView: View {
             .padding()
             Divider()
 
+            if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(selectionError)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { store.contextSelectionError = nil }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                .accessibilityIdentifier("contextManager.selectionError")
+                Divider()
+            } else if store.connectionState != .ready, let diagnostic = store.connectionDiagnostic {
+                let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(diagnostic.title)
+                            .font(.caption.weight(.semibold))
+                        if !guidance.isEmpty, guidance.caseInsensitiveCompare(diagnostic.title) != .orderedSame {
+                            Text(guidance)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                .accessibilityIdentifier("contextManager.connectionDiagnostic")
+                Divider()
+            }
+
             HSplitView {
                 List(store.contexts, selection: $selectedContextID) { context in
                     VStack(alignment: .leading, spacing: 2) {
@@ -45,7 +89,7 @@ struct KubeconfigContextManagerView: View {
                             if isConnectedActive(context) {
                                 Text("Active").font(.caption).foregroundStyle(.green)
                             } else if isInvalidCurrent(context) {
-                                Text("Invalid").font(.caption).foregroundStyle(.orange)
+                                Text(isDisposablePolicyBlocked ? "Blocked" : "Invalid").font(.caption).foregroundStyle(.orange)
                             }
                         }
                         Text("Cluster: \(context.cluster) · User: \(context.user)")
@@ -151,6 +195,10 @@ struct KubeconfigContextManagerView: View {
         }
     }
 
+    private var isDisposablePolicyBlocked: Bool {
+        store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true
+    }
+
     private func isConnectedActive(_ context: KubeContext) -> Bool {
         store.connectionState == .ready && store.selectedContext?.id == context.id
     }
@@ -160,7 +208,10 @@ struct KubeconfigContextManagerView: View {
     }
 
     private func selectInitialContext() {
-        selectedContextID = store.selectedContext?.id ?? store.contexts.first?.id
+        let currentContextID = store.kubeconfigStatus?.currentContext.flatMap { name in
+            store.contexts.first(where: { $0.name == name })?.id
+        }
+        selectedContextID = store.selectedContext?.id ?? currentContextID ?? store.contexts.first?.id
         renamedContext = selectedContext?.name ?? ""
         copiedContextNamespace = selectedContext?.namespace ?? ""
     }

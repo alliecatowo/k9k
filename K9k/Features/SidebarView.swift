@@ -43,24 +43,30 @@ struct SidebarView: View {
                     .accessibilityLabel("Disposable-only session; personal settings and ~/.kube are untouched")
                     .accessibilityIdentifier("sidebar.disposableBadge")
                 }
-                if store.connectionState == .ready, store.namespaceDiagnostic != nil {
+                if store.connectionState == .ready, let nsDiagnostic = store.namespaceDiagnostic {
+                    let isForbidden = nsDiagnostic.category == .forbidden
                     Label {
-                        Text("Scoped Namespace")
+                        Text(isForbidden ? "Scoped Namespace" : "Namespace Limit")
                             .lineLimit(1)
                             .truncationMode(.tail)
                     } icon: {
-                        Image(systemName: "hand.raised")
+                        Image(systemName: isForbidden ? "hand.raised" : "exclamationmark.triangle")
                     }
                     .font(.caption2)
                     .foregroundStyle(.orange)
-                    .help("Cluster-wide namespace listing is restricted; using scoped namespace access.")
-                    .accessibilityLabel("Scoped Namespace Access")
+                    .help(isForbidden
+                        ? "Cluster-wide namespace listing is restricted; using scoped namespace access."
+                        : "Namespace list could not be loaded; using fallback or custom namespace scope.")
+                    .accessibilityLabel(isForbidden ? "Scoped Namespace Access" : "Namespace List Limited")
                 }
                 if store.connectionState != .ready && store.connectionState != .connecting {
+                    let recoveryLabel = (store.connectionState == .unreachable || store.connectionState == .authenticationFailed || store.connectionState == .accessDenied)
+                        ? "Retry Connection"
+                        : "Reload Kubeconfig"
                     Button {
                         Task { await store.reloadKubeconfig() }
                     } label: {
-                        Label("Reload Kubeconfig", systemImage: "arrow.clockwise")
+                        Label(recoveryLabel, systemImage: "arrow.clockwise")
                             .lineLimit(1)
                     }
                     .disabled(store.isLoading || store.isSelectingContext)

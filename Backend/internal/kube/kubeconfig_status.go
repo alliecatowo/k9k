@@ -115,6 +115,7 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 	if effectiveContext == "" && raw != nil {
 		effectiveContext = strings.TrimSpace(raw.CurrentContext)
 	}
+	var rawServer string
 	if raw != nil && effectiveContext != "" {
 		ctxEntry, exists := raw.Contexts[effectiveContext]
 		if !exists || ctxEntry == nil {
@@ -124,6 +125,7 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 		if !hasCluster || clusterEntry == nil {
 			return fmt.Errorf("%w: disposable-only context %q references missing cluster %q", api.ErrContextInvalid, effectiveContext, ctxEntry.Cluster)
 		}
+		rawServer = strings.TrimSpace(clusterEntry.Server)
 		if strings.TrimSpace(clusterEntry.ProxyURL) != "" {
 			return fmt.Errorf("%w: disposable-only mode prohibits cluster proxy-url overrides", api.ErrContextInvalid)
 		}
@@ -150,10 +152,14 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 		}
 	}
 
-	if restConfig == nil {
+	serverEndpoint := rawServer
+	if restConfig != nil {
+		serverEndpoint = strings.TrimSpace(restConfig.Host)
+	}
+	if serverEndpoint == "" {
 		return fmt.Errorf("%w: disposable-only mode requires a valid loopback cluster endpoint", api.ErrContextInvalid)
 	}
-	parsed, err := url.Parse(strings.TrimSpace(restConfig.Host))
+	parsed, err := url.Parse(serverEndpoint)
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 		return fmt.Errorf("%w: disposable-only mode only permits explicit loopback HTTPS endpoints (127.0.0.1 or ::1)", api.ErrContextInvalid)
 	}
@@ -165,9 +171,40 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 	if parsed.Port() == "" {
 		return fmt.Errorf("%w: disposable-only mode requires an explicit loopback port", api.ErrContextInvalid)
 	}
-	// Never route disposable loopback requests through environment proxies.
-	restConfig.Proxy = nil
+	if restConfig != nil {
+		// Never route disposable loopback requests through environment proxies.
+		restConfig.Proxy = nil
+	}
 	return nil
+}
+
+func hasErrorDiagnostic(diagnostics []api.KubeconfigDiagnostic) bool {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == "error" {
+			return true
+		}
+	}
+	return false
+}
+
+func disposablePolicyMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.TrimSpace(err.Error())
+	for _, sentinel := range []error{api.ErrContextInvalid, api.ErrKubeconfigInvalid, api.ErrKubeconfigMissing} {
+		prefix := sentinel.Error() + ":"
+		if strings.HasPrefix(message, prefix) {
+			message = strings.TrimSpace(strings.TrimPrefix(message, prefix))
+		}
+	}
+	if message != "" {
+		message = strings.ToUpper(message[:1]) + message[1:]
+		if !strings.HasSuffix(message, ".") {
+			message += "."
+		}
+	}
+	return message
 }
 
 // defaultLoadingRules resolves kubeconfig paths from the current environment.
@@ -357,8 +394,10 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 			return status, nil
 		}
 		status.State = "invalid"
-		status.Error = "Kubeconfig could not be parsed. Fix its YAML structure or choose another kubeconfig file."
-		if !anyFileErr {
+		if anyFileErr {
+			status.Error = "Kubeconfig file could not be read. Check file permissions or choose another kubeconfig file."
+		} else {
+			status.Error = "Kubeconfig could not be parsed. Fix its YAML structure or choose another kubeconfig file."
 			status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
 				"kubeconfig_parse_error", "error",
 				fmt.Sprintf("Kubeconfig could not be parsed: %s", sanitizeParseError(rawErr)),
@@ -411,19 +450,22 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 	status.State = "invalid_current_context"
 	status.Error = fmt.Sprintf("Current context %q could not be loaded.", raw.CurrentContext)
 	status.Diagnostics = append(status.Diagnostics, contextStructuralDiagnostics(&raw, raw.CurrentContext)...)
-	if isDisposableOnlyMode() && len(status.Diagnostics) == 0 {
+	if isDisposableOnlyMode() && !hasErrorDiagnostic(status.Diagnostics) {
+		var restConfig *rest.Config
 		if config != nil {
-			if restConfig, err := config.ClientConfig(); err == nil {
-				if dispErr := validateDisposableClientConfig(&raw, raw.CurrentContext, restConfig); dispErr != nil {
-					status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
-						"disposable_policy_blocked", "error",
-						dispErr.Error(),
-					))
-				}
+			if rc, rcErr := config.ClientConfig(); rcErr == nil {
+				restConfig = rc
 			}
 		}
+		if dispErr := validateDisposableClientConfig(&raw, raw.CurrentContext, restConfig); dispErr != nil {
+			status.Error = fmt.Sprintf("Current context %q is blocked by disposable-only policy.", raw.CurrentContext)
+			status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
+				"disposable_policy_blocked", "error",
+				disposablePolicyMessage(dispErr),
+			))
+		}
 	}
-	if len(status.Diagnostics) == 0 {
+	if !hasErrorDiagnostic(status.Diagnostics) {
 		status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
 			"client_config_invalid", "error",
 			fmt.Sprintf("Context %q could not initialize a Kubernetes client from its cluster or authentication settings.", raw.CurrentContext),
@@ -481,8 +523,9 @@ func (c *Cluster) ReloadKubeconfig(request api.KubeconfigReloadRequest) (api.Kub
 
 	// If reloading the same source without switching files, keep the operator's
 	// previously selected context when it still exists in the reloaded file.
+	sameExplicitPath := trimmedPath != "" && previousSource == "explicit" && previousRules != nil && filepath.Clean(previousRules.ExplicitPath) == filepath.Clean(trimmedPath)
 	candidateContext := ""
-	if trimmedPath == "" && !request.UseDefault && previousContext != "" {
+	if (trimmedPath == "" || sameExplicitPath) && !request.UseDefault && previousContext != "" {
 		if raw, err := loadRawKubeconfig(nextRules, nil, ""); err == nil {
 			if ctxValue, exists := raw.Contexts[previousContext]; exists && ctxValue != nil {
 				candidateContext = previousContext

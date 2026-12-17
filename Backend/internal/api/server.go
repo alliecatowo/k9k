@@ -337,6 +337,34 @@ type operationError struct {
 	details any
 }
 
+// ResourceActionError wraps a Kubernetes API error with the exact verb and
+// resource target that failed, allowing multi-step operations such as rollout
+// history (GET workload followed by LIST revision objects) to report accurate
+// RBAC recovery details.
+type ResourceActionError struct {
+	Verb      string
+	Group     string
+	Version   string
+	Resource  string
+	Namespace string
+	Name      string
+	Err       error
+}
+
+func (e *ResourceActionError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *ResourceActionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func invalidParams(err error) *operationError {
 	return &operationError{code: "invalid_params", err: err}
 }
@@ -743,10 +771,38 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 			if errors.Is(historyErr, ErrManifestIdentityMismatch) {
 				return nil, &operationError{code: "identity_mismatch", err: historyErr}
 			}
-			return nil, kubeErrorWithContext(historyErr, errorContext{
+			meta := errorContext{
 				Verb: "list", Group: params.Group, Version: params.Version, Resource: params.Resource,
 				Namespace: params.Namespace, Name: params.Name, Namespaced: boolPtr(true), AllowStatusResourceOverride: true,
-			})
+			}
+			var actionErr *ResourceActionError
+			if errors.As(historyErr, &actionErr) {
+				meta = errorContext{
+					Verb:       actionErr.Verb,
+					Group:      actionErr.Group,
+					Version:    actionErr.Version,
+					Resource:   actionErr.Resource,
+					Namespace:  actionErr.Namespace,
+					Name:       actionErr.Name,
+					Namespaced: boolPtr(true),
+				}
+				if meta.Verb == "" {
+					meta.Verb = "list"
+				}
+				if meta.Group == "" {
+					meta.Group = params.Group
+				}
+				if meta.Version == "" {
+					meta.Version = params.Version
+				}
+				if meta.Resource == "" {
+					meta.Resource = params.Resource
+				}
+				if meta.Namespace == "" {
+					meta.Namespace = params.Namespace
+				}
+			}
+			return nil, kubeErrorWithContext(historyErr, meta)
 		}
 		return result, nil
 	case "resource.get":

@@ -219,6 +219,7 @@ struct CommandPaletteView: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.title3)
                 .focused($queryIsFocused)
+                .onSubmit { chooseHighlightedOrFirst() }
                 .accessibilityLabel("Command Palette Search")
                 .accessibilityHint("Type to filter resources, contexts, namespaces, and commands. Use Up and Down Arrow to select a result, then Return to open it.")
                 .accessibilityIdentifier("commandPalette.searchField")
@@ -303,7 +304,7 @@ struct CommandPaletteView: View {
             return .handled
         }
         .onKeyPress(.return) {
-            if let item = matches.first(where: { $0.id == highlightedItemID }) { choose(item) }
+            chooseHighlightedOrFirst()
             return .handled
         }
         .onKeyPress(.escape) {
@@ -314,6 +315,14 @@ struct CommandPaletteView: View {
 
     private func selectFirstResult() {
         highlightedItemID = matches.first?.id
+    }
+
+    private func chooseHighlightedOrFirst() {
+        guard isPresented else { return }
+        let items = matches
+        if let item = items.first(where: { $0.id == highlightedItemID }) ?? items.first {
+            choose(item)
+        }
     }
 
     private func moveHighlight(by offset: Int) {

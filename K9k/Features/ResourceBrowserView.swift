@@ -24,7 +24,7 @@ struct ResourceBrowserView: View {
                         onSwitchToNamespace: { namespace in
                             _ = store.addCustomNamespace(namespace)
                         },
-                        onEnterCustomNamespace: type.namespaced ? openCustomNamespace : nil,
+                        onEnterCustomNamespace: (diagnostic.category == .forbidden && type.namespaced) ? openCustomNamespace : nil,
                         onSwitchContext: store.contexts.count > 1 ? openContextManager : nil,
                         onChooseKubeconfig: {
                             if let path = KubeconfigFilePicker.chooseFile() {
@@ -32,7 +32,15 @@ struct ResourceBrowserView: View {
                             }
                         },
                         onCheckAccess: { store.openAccessCheck(prefill: $0) },
-                        onRetry: { Task { await store.loadResources() } }
+                        onRetry: {
+                            Task {
+                                if diagnostic.category == .unauthorized {
+                                    await store.reloadKubeconfig()
+                                } else {
+                                    await store.loadResources()
+                                }
+                            }
+                        }
                     )
                     .navigationTitle(store.labelSelector == "owner=helm" && type.resource == "secrets" ? "Helm Releases" : type.kind)
                 } else if !store.resources.isEmpty && store.visibleResources.isEmpty && !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -137,14 +145,30 @@ struct ResourceBrowserView: View {
                             secondaryActionTitle: "Enter Namespace…",
                             onSecondaryAction: openCustomNamespace,
                             onCheckAccess: { store.openAccessCheck(prefill: $0) },
-                            onRetry: { Task { await store.loadNamespaces() } }
+                            onRetry: {
+                                Task {
+                                    if nsDiagnostic.category == .unauthorized {
+                                        await store.reloadKubeconfig()
+                                    } else {
+                                        await store.loadNamespaces()
+                                    }
+                                }
+                            }
                         )
                     }
                     if let watchDiagnostic = store.watchDiagnostic {
                         InlineRecoveryBanner(
                             diagnostic: watchDiagnostic,
                             onCheckAccess: { store.openAccessCheck(prefill: $0) },
-                            onRetry: { Task { await store.loadResources() } }
+                            onRetry: {
+                                Task {
+                                    if watchDiagnostic.category == .unauthorized {
+                                        await store.reloadKubeconfig()
+                                    } else {
+                                        await store.loadResources()
+                                    }
+                                }
+                            }
                         )
                     }
                 }

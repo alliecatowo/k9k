@@ -2462,5 +2462,72 @@ func TestServerClassifiesPermissionAndAuthErrorsWithStructuredDetails(t *testing
 	assertDetail("rollout", "forbidden", "list", "replicasets", "", "namespace")
 }
 
+func TestServerRolloutHistoryDistinguishesGetWorkloadFromListRevisions403(t *testing.T) {
+	t.Run("get deployment 403 emits verb get and target name", func(t *testing.T) {
+		client := &fakeCluster{
+			rolloutHistoryErr: &ResourceActionError{
+				Verb:      "get",
+				Group:     "apps",
+				Version:   "v1",
+				Resource:  "deployments",
+				Namespace: "team-a",
+				Name:      "web",
+				Err:       apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", errors.New("get deployment denied")),
+			},
+		}
+		responses := runRequests(t, client,
+			request("rollout-get", "rollout.history", map[string]any{
+				"group": "apps", "version": "v1", "resource": "deployments",
+				"namespace": "team-a", "name": "web", "expectedUID": "dep-uid",
+			}),
+		)
+		env := envelopeByID(t, responses, "rollout-get")
+		if env.Error == nil || env.Error.Code != "kubernetes_error" {
+			t.Fatalf("rollout-get error = %#v, want kubernetes_error", env.Error)
+		}
+		details, ok := env.Error.Details.(map[string]any)
+		if !ok {
+			t.Fatalf("rollout-get missing details: %#v", env.Error)
+		}
+		if details["category"] != "forbidden" || details["verb"] != "get" || details["resource"] != "deployments" || details["name"] != "web" || details["namespace"] != "team-a" {
+			t.Fatalf("rollout-get details = %#v, want forbidden/get/deployments/web/team-a", details)
+		}
+	})
+
+	t.Run("list replicasets 403 emits verb list and empty name", func(t *testing.T) {
+		client := &fakeCluster{
+			rolloutHistoryErr: &ResourceActionError{
+				Verb:      "list",
+				Group:     "apps",
+				Version:   "v1",
+				Resource:  "replicasets",
+				Namespace: "team-a",
+				Name:      "",
+				Err:       apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "", errors.New("list replicasets denied")),
+			},
+		}
+		responses := runRequests(t, client,
+			request("rollout-list", "rollout.history", map[string]any{
+				"group": "apps", "version": "v1", "resource": "deployments",
+				"namespace": "team-a", "name": "web", "expectedUID": "dep-uid",
+			}),
+		)
+		env := envelopeByID(t, responses, "rollout-list")
+		if env.Error == nil || env.Error.Code != "kubernetes_error" {
+			t.Fatalf("rollout-list error = %#v, want kubernetes_error", env.Error)
+		}
+		details, ok := env.Error.Details.(map[string]any)
+		if !ok {
+			t.Fatalf("rollout-list missing details: %#v", env.Error)
+		}
+		if details["category"] != "forbidden" || details["verb"] != "list" || details["resource"] != "replicasets" || details["namespace"] != "team-a" {
+			t.Fatalf("rollout-list details = %#v, want forbidden/list/replicasets/team-a", details)
+		}
+		if name, exists := details["name"]; exists && name != "" {
+			t.Fatalf("rollout-list details.name = %#v, want empty/omitted", name)
+		}
+	})
+}
+
 var _ ClusterClient = (*fakeCluster)(nil)
 var _ watch.Interface = (*contextWatch)(nil)
