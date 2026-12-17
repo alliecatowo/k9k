@@ -37,6 +37,8 @@ struct K9kRootView: View {
     @State private var effectiveRBACPresented = false
     @State private var navigationHelpPresented = false
     @State private var hostSSHPresented = false
+    @State private var customNamespacePresented = false
+    @State private var contextManagerPresented = false
 
     var body: some View {
         @Bindable var store = store
@@ -84,6 +86,9 @@ struct K9kRootView: View {
         .onChange(of: store.pulseDrilldownTarget) { _, target in
             if target != nil { pulsePresented = true }
         }
+        .onChange(of: store.accessCheckPrefill) { _, prefill in
+            if prefill != nil { accessCheckPresented = true }
+        }
         .modifier(rootPresentations(
             destructiveConfirmation: $destructiveConfirmation,
             restartConfirmation: $restartConfirmation,
@@ -124,6 +129,12 @@ struct K9kRootView: View {
         }
         .sheet(isPresented: $effectiveRBACPresented) {
             EffectiveRBACView(initialResource: store.resource(for: store.selectedResources.first))
+        }
+        .sheet(isPresented: $customNamespacePresented) {
+            CustomNamespaceSheet(isPresented: $customNamespacePresented)
+        }
+        .sheet(isPresented: $contextManagerPresented) {
+            KubeconfigContextManagerView(isPresented: $contextManagerPresented)
         }
     }
 
@@ -187,7 +198,9 @@ struct K9kRootView: View {
             ResourceBrowserView(
                 inspectorIsPresented: inspectorPresentation,
                 destructiveConfirmation: $destructiveConfirmation,
-                availableColumnWidth: availableBrowserWidth
+                availableColumnWidth: availableBrowserWidth,
+                openCustomNamespace: { customNamespacePresented = true },
+                openContextManager: { contextManagerPresented = true }
             )
         }
         .navigationSplitViewStyle(.balanced)
@@ -369,8 +382,12 @@ struct K9kRootView: View {
         .sheet(isPresented: $pulsePresented, onDismiss: { store.clearPulseDrilldown() }) {
             PulseView(isPresented: $pulsePresented, drilldownTarget: store.pulseDrilldownTarget)
         }
-        .sheet(isPresented: $accessCheckPresented) {
-            AccessCheckView(initialType: store.selectedResourceType, initialResource: store.resource(for: store.selectedResources.first))
+        .sheet(isPresented: $accessCheckPresented, onDismiss: { store.clearAccessCheckPrefill() }) {
+            AccessCheckView(
+                initialType: store.selectedResourceType,
+                initialResource: store.resource(for: store.selectedResources.first),
+                prefill: store.accessCheckPrefill
+            )
         }
         .sheet(isPresented: $navigationHelpPresented) { NavigationHelpView(isPresented: $navigationHelpPresented) }
         .sheet(isPresented: $hostSSHPresented) { HostSSHTerminalView() }
@@ -384,9 +401,13 @@ struct K9kRootView: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             Picker("Context", selection: Binding(get: { store.selectedContext?.id ?? "" }, set: { id in if let context = store.contexts.first(where: { $0.id == id }) { Task { await store.selectContext(context) } } })) {
+                if store.selectedContext == nil {
+                    Text(store.contexts.isEmpty ? "No Kubeconfig" : "Select Context…").tag("")
+                }
                 ForEach(store.contexts) { context in Text(context.name).tag(context.id) }
             }
             .frame(maxWidth: 220)
+            .disabled(store.contexts.isEmpty || store.isSelectingContext)
             .accessibilityLabel("Kubernetes context")
         }
         ToolbarItem(placement: .principal) {
@@ -396,6 +417,7 @@ struct K9kRootView: View {
                 }
             }
             .frame(maxWidth: 180)
+            .disabled(!store.connectionState.isConnected)
             .accessibilityLabel("Namespace scope")
         }
         ToolbarItemGroup(placement: .primaryAction) {
@@ -410,7 +432,12 @@ struct K9kRootView: View {
             Button { Task { await store.loadResources() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Refresh resource list")
             Menu("Namespace") {
+                Button("Enter Namespace…") { customNamespacePresented = true }
+                    .disabled(!store.connectionState.isConnected)
+                Button("Reload Namespaces") { Task { await store.loadNamespaces() } }
+                    .disabled(!store.connectionState.isConnected)
                 if store.selectedNamespace != "All Namespaces" {
+                    Divider()
                     Button(store.favoriteNamespaces.contains(store.selectedNamespace) ? "Remove Current Favourite" : "Favourite Current Namespace") {
                         store.toggleFavoriteNamespace(store.selectedNamespace)
                     }
@@ -530,7 +557,36 @@ struct SettingsView: View {
         @Bindable var store = store
         Form {
             Toggle("Read-only Mode", isOn: $store.isReadOnly)
-            LabeledContent("Kubeconfig") { Text(ProcessInfo.processInfo.environment["KUBECONFIG"] ?? "~/.kube/config") }
+            Section("Kubeconfig") {
+                LabeledContent("Source", value: store.kubeconfigStatus?.sourceDisplayName ?? "Default (~/.kube/config)")
+                LabeledContent("Path") {
+                    Text(store.kubeconfigStatus?.primaryPathDisplay ?? (ProcessInfo.processInfo.environment["KUBECONFIG"] ?? "~/.kube/config"))
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+                LabeledContent("Status", value: store.connectionState.sidebarStatusTitle)
+                if let error = store.kubeconfigStatus?.error, !error.isEmpty {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button("Choose Kubeconfig…") {
+                        if let path = KubeconfigFilePicker.chooseFile() {
+                            Task { await store.reloadKubeconfig(path: path) }
+                        }
+                    }
+                    Button("Reload Kubeconfig") {
+                        Task { await store.reloadKubeconfig() }
+                    }
+                    if store.explicitKubeconfigPath != nil {
+                        Button("Use Default") {
+                            Task { await store.reloadKubeconfig(useDefault: true) }
+                        }
+                    }
+                }
+            }
             Section("Active kubectl context") {
                 if let context = store.selectedContext {
                     LabeledContent("Context", value: context.name)
@@ -540,8 +596,12 @@ struct SettingsView: View {
                         ForEach(store.namespaces.filter { $0 != "All Namespaces" }, id: \.self) { Text($0).tag($0) }
                     }
                     Button("Save Default Namespace…") { namespaceConfirmation = true }
-                        .disabled(defaultNamespace == (context.namespace ?? ""))
+                        .disabled(defaultNamespace == (context.namespace ?? "") || store.isReadOnly)
                     Text("This writes only the selected context's default namespace to kubeconfig. Cluster endpoints and credentials are never displayed or modified.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No active Kubernetes context is connected. Choose a context below or reload kubeconfig.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

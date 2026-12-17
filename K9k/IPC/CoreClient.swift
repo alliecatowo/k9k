@@ -12,7 +12,14 @@ struct CoreEnvelope: Codable {
 struct CoreError: Codable, Error, LocalizedError {
     let code: String
     let message: String
+    let details: JSONValue?
     var errorDescription: String? { message }
+
+    init(code: String, message: String, details: JSONValue? = nil) {
+        self.code = code
+        self.message = message
+        self.details = details
+    }
 }
 
 @MainActor
@@ -30,6 +37,13 @@ final class CoreClient {
     // rather than trusting each feature view to remember a setup request.
     private static var applicationReadOnlyPolicy = UserDefaults.standard.bool(forKey: "k9k.readOnly")
     private static var applicationPolicyGeneration: UInt64 = 0
+    // Explicit kubeconfig override and active context are synchronized across
+    // primary, secondary, and relaunched helpers just like read-only policy, so
+    // secondary sheets never read from a stale or default user context.
+    private static var applicationKubeconfigPath: String?
+    private static var applicationKubeconfigGeneration: UInt64 = 0
+    private static var applicationSelectedContext: String?
+    private static var applicationContextGeneration: UInt64 = 0
 
     private var process: Process?
     private var input: FileHandle?
@@ -37,9 +51,11 @@ final class CoreClient {
     private var diagnostics: FileHandle?
     private var buffer = Data()
     private var continuations: [String: CheckedContinuation<CoreEnvelope, Error>] = [:]
-    // Reset with the transport: a relaunched helper starts writable even when
-    // the previous helper had already accepted this policy generation.
+    // Reset with the transport: a relaunched helper starts writable and at its
+    // process-startup kubeconfig/context state.
     private var appliedPolicyGeneration: UInt64?
+    private var appliedKubeconfigGeneration: UInt64 = 0
+    private var appliedContextGeneration: UInt64 = 0
     var onEvent: ((CoreEnvelope) -> Void)?
 
     /// Updates the desired policy synchronously on the main actor. Existing
@@ -50,6 +66,22 @@ final class CoreClient {
         guard applicationReadOnlyPolicy != enabled else { return }
         applicationReadOnlyPolicy = enabled
         applicationPolicyGeneration &+= 1
+    }
+
+    static func setApplicationKubeconfigPath(_ path: String?) {
+        let normalized = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (normalized?.isEmpty == false) ? normalized : nil
+        guard applicationKubeconfigPath != target else { return }
+        applicationKubeconfigPath = target
+        applicationKubeconfigGeneration &+= 1
+    }
+
+    static func setApplicationSelectedContext(_ contextName: String?) {
+        let normalized = contextName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (normalized?.isEmpty == false) ? normalized : nil
+        guard applicationSelectedContext != target else { return }
+        applicationSelectedContext = target
+        applicationContextGeneration &+= 1
     }
 
     func start() throws {
@@ -117,8 +149,39 @@ final class CoreClient {
             return response
         }
         try await synchronizeApplicationReadOnlyPolicy()
+        if operation == "kubeconfig.reload" {
+            let response = try await sendRequest(operation, parameters: parameters)
+            if let path = parameters.objectValue?["path"]?.stringValue, !path.isEmpty {
+                Self.setApplicationKubeconfigPath(path)
+            } else if parameters.objectValue?["useDefault"]?.boolValue == true {
+                Self.setApplicationKubeconfigPath(nil)
+            }
+            appliedKubeconfigGeneration = Self.applicationKubeconfigGeneration
+            appliedContextGeneration = 0
+            return response
+        }
+        try await synchronizeApplicationKubeconfig()
+        if operation == "context.select" {
+            let response = try await sendRequest(operation, parameters: parameters)
+            if let name = parameters.objectValue?["name"]?.stringValue, !name.isEmpty {
+                Self.setApplicationSelectedContext(name)
+                appliedContextGeneration = Self.applicationContextGeneration
+            }
+            return response
+        }
+        if !Self.contextIndependentOperations.contains(operation) {
+            try await synchronizeApplicationSelectedContext()
+        }
         return try await sendRequest(operation, parameters: parameters)
     }
+
+    private static let contextIndependentOperations: Set<String> = [
+        "health", "health.ping", "ping",
+        "kubeconfig.status", "kubeconfig.reload",
+        "context.list", "context.inspect",
+        "config.summary", "config.document", "config.write",
+        "helm.repository.inspect", "stream.cancel",
+    ]
 
     /// Explicit synchronization is useful after the Settings toggle changes,
     /// while `request` still calls this automatically for every non-policy
@@ -134,6 +197,39 @@ final class CoreClient {
             // the newer value before allowing an ordinary operation through.
             if generation == Self.applicationPolicyGeneration {
                 appliedPolicyGeneration = generation
+            }
+        }
+    }
+
+    private func synchronizeApplicationKubeconfig() async throws {
+        while appliedKubeconfigGeneration != Self.applicationKubeconfigGeneration {
+            let generation = Self.applicationKubeconfigGeneration
+            let path = Self.applicationKubeconfigPath
+            let params: JSONValue = if let path {
+                .object(["path": .string(path)])
+            } else {
+                .object(["useDefault": .bool(true)])
+            }
+            _ = try await sendRequest("kubeconfig.reload", parameters: params)
+            if generation == Self.applicationKubeconfigGeneration {
+                appliedKubeconfigGeneration = generation
+                // Reloading kubeconfig resets the helper's active context to
+                // the file's current-context; force context replay if needed.
+                appliedContextGeneration = 0
+            }
+        }
+    }
+
+    private func synchronizeApplicationSelectedContext() async throws {
+        while appliedContextGeneration != Self.applicationContextGeneration {
+            let generation = Self.applicationContextGeneration
+            guard let contextName = Self.applicationSelectedContext else {
+                appliedContextGeneration = generation
+                return
+            }
+            _ = try await sendRequest("context.select", parameters: .object(["name": .string(contextName)]))
+            if generation == Self.applicationContextGeneration {
+                appliedContextGeneration = generation
             }
         }
     }
@@ -231,6 +327,8 @@ final class CoreClient {
         process = nil
         buffer.removeAll(keepingCapacity: false)
         appliedPolicyGeneration = nil
+        appliedKubeconfigGeneration = 0
+        appliedContextGeneration = 0
     }
 
     private func helperURL() -> URL? {

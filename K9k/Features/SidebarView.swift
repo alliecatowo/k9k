@@ -8,11 +8,24 @@ struct SidebarView: View {
     var body: some View {
         List(selection: resourceSelection) {
             Section("Cluster") {
-                Label(store.selectedContext?.name ?? "Connecting…", systemImage: "server.rack")
+                Label(clusterHeadline, systemImage: "server.rack")
                     .font(.headline)
-                Label(store.isReadOnly ? "Read-only" : "Connected", systemImage: store.isReadOnly ? "lock.fill" : "checkmark.shield")
+                Label(statusTitle, systemImage: statusSymbol)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(statusColor)
+                if store.connectionState == .ready, store.namespaceDiagnostic != nil {
+                    Label("Scoped Namespace Access", systemImage: "hand.raised")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                if store.connectionState != .ready && store.connectionState != .connecting {
+                    Button {
+                        Task { await store.reloadKubeconfig() }
+                    } label: {
+                        Label("Reload Kubeconfig", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(store.isLoading || store.isSelectingContext)
+                }
                 resourceRows(["pods", "nodes", "namespaces", "events"])
             }
             Section("Workloads") {
@@ -68,6 +81,34 @@ struct SidebarView: View {
     private func preferredResource(named name: String) -> ResourceType? {
         let candidates = store.discoveredResources.filter { $0.resource == name }
         return candidates.first(where: { $0.group.isEmpty }) ?? candidates.first
+    }
+
+    private var clusterHeadline: String {
+        if let name = store.selectedContext?.name, !name.isEmpty { return name }
+        return store.connectionState == .connecting ? "Connecting…" : "No Cluster"
+    }
+
+    private var statusTitle: String {
+        if store.connectionState == .ready, store.isReadOnly {
+            return "Read-only"
+        }
+        return store.connectionState.sidebarStatusTitle
+    }
+
+    private var statusSymbol: String {
+        if store.connectionState == .ready, store.isReadOnly {
+            return "lock.fill"
+        }
+        return store.connectionState.sidebarStatusSymbol
+    }
+
+    private var statusColor: Color {
+        switch store.connectionState {
+        case .ready, .connecting: .secondary
+        case .needsKubeconfig, .needsContextSelection: .accentColor
+        case .invalidKubeconfig, .invalidContext, .authenticationFailed, .accessDenied: .orange
+        case .unreachable: .red
+        }
     }
 
     private func icon(for type: ResourceType) -> String {

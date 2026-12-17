@@ -1,17 +1,27 @@
 import SwiftUI
 
-/// A bounded native rollout history. It is intentionally metadata-only: the
-/// helper never transfers historical PodTemplates, and the only mutation path
-/// reuses the existing UID-checked inactive ReplicaSet rollback operation.
+/// A bounded native rollout history routed through ClusterStore's active
+/// context-synchronized helper. It is intentionally metadata-only: the helper
+/// never transfers historical PodTemplates, and the only mutation path reuses
+/// the existing UID-checked inactive ReplicaSet rollback operation.
 struct RolloutHistorySection: View {
+    @Environment(ClusterStore.self) private var store
     let resource: ResourceSummary
     let type: ResourceType
 
-    @State private var client = CoreClient()
-    @State private var history: RolloutHistory?
-    @State private var isLoading = false
-    @State private var errorMessage: String?
     @State private var selectedRevision: RolloutRevision?
+
+    private var history: RolloutHistory? {
+        store.rolloutHistoryResourceID == resource.id ? store.rolloutHistory : nil
+    }
+
+    private var diagnostic: OperationalDiagnostic? {
+        store.rolloutHistoryResourceID == resource.id ? store.rolloutDiagnostic : nil
+    }
+
+    private var isLoading: Bool {
+        store.rolloutHistoryResourceID == resource.id && store.isLoadingRolloutHistory
+    }
 
     var body: some View {
         Section("Revision History") {
@@ -56,55 +66,46 @@ struct RolloutHistorySection: View {
                 Text(history.workloadKind == "Deployment" ? "Only inactive ReplicaSets may offer a guarded rollback after an access review." : "Kubernetes exposes these controller revisions for review; K9k does not infer a template rollback for this workload kind.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if let errorMessage {
-                LabeledContent("History", value: "Unavailable")
-                Text(errorMessage).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                Button("Try Again") { Task { await load() } }
+                Button("Refresh Revision History") {
+                    Task { await store.loadRolloutHistory(for: resource, type: type) }
+                }
+                .disabled(isLoading)
+            } else if let diagnostic {
+                LabeledContent("History", value: diagnostic.category == .forbidden ? "Permission Denied" : "Unavailable")
+                Text(diagnostic.explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(diagnostic.recoveryHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !diagnostic.rawDetail.isEmpty {
+                    Text(diagnostic.rawDetail)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button("Try Again") {
+                        Task { await store.loadRolloutHistory(for: resource, type: type) }
+                    }
+                    if let prefill = diagnostic.accessCheckPrefill {
+                        Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                    }
+                }
             } else {
-                Button("Load Revision History") { Task { await load() } }
-                    .accessibilityHint("Checks access, then loads bounded Kubernetes revision metadata")
+                Button("Load Revision History") {
+                    Task { await store.loadRolloutHistory(for: resource, type: type) }
+                }
+                .accessibilityHint("Loads bounded Kubernetes revision metadata for the active context")
             }
         }
-        .onDisappear { client.stop() }
         .sheet(item: $selectedRevision) { revision in
             if let history {
                 RolloutRevisionInspectionView(history: history, revision: revision)
             }
-        }
-    }
-
-    private func load() async {
-        guard resource.namespace?.isEmpty == false else { return }
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-        do {
-            try await requireReadAccess()
-            let envelope = try await client.request("rollout.history", parameters: .object([
-                "group": .string(type.group), "version": .string(type.version), "resource": .string(type.resource),
-                "namespace": .string(resource.namespace!), "name": .string(resource.name), "expectedUID": .string(resource.uid),
-            ]))
-            guard let result = envelope.result else { throw CoreError(code: "emptyResponse", message: "The helper returned no rollout history.") }
-            history = try JSONDecoder.k9k.decode(RolloutHistory.self, from: JSONEncoder().encode(result))
-        } catch {
-            history = nil
-            errorMessage = "K9k could not load rollout history: \(error.localizedDescription)"
-        }
-    }
-
-    private func requireReadAccess() async throws {
-        let historyResource = type.resource == "deployments" || type.resource == "replicasets" ? "replicasets" : "controllerrevisions"
-        let checks: [(verb: String, gvr: String, name: String)] = [
-            ("get", type.gvr, resource.name),
-            ("list", "apps/v1/\(historyResource)", ""),
-        ]
-        for check in checks {
-            let envelope = try await client.request("rbac.check", parameters: .object([
-                "verb": .string(check.verb), "gvr": .string(check.gvr), "namespace": .string(resource.namespace ?? ""), "name": .string(check.name),
-            ]))
-            guard let result = envelope.result else { throw CoreError(code: "emptyResponse", message: "The helper returned no access review.") }
-            let access = try JSONDecoder.k9k.decode(AccessReview.self, from: JSONEncoder().encode(result))
-            guard access.allowed else { throw CoreError(code: "forbidden", message: access.reason ?? "The active Kubernetes identity cannot \(check.verb) \(check.gvr).") }
         }
     }
 
@@ -124,45 +125,90 @@ private struct RolloutRevisionInspectionView: View {
     let revision: RolloutRevision
     @State private var confirmationPresented = false
     @State private var isRollingBack = false
+    @State private var accessCheckPrefill: AccessCheckPrefill?
 
     private var canRollback: Bool {
         !store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && revision.rollbackEligible
     }
 
     var body: some View {
-        Form {
-            Section("Revision") {
-                LabeledContent("Workload", value: "\(history.workloadKind) \(history.workloadName)")
-                LabeledContent("Revision", value: revision.revision?.isEmpty == false ? revision.revision! : "Not annotated")
-                LabeledContent("Source", value: "\(revision.kind) \(revision.name)")
-                LabeledContent("Status", value: revision.status)
-                LabeledContent("Created", value: revision.createdAt.formatted(date: .abbreviated, time: .shortened))
-                LabeledContent("Age", value: revision.age)
-                LabeledContent("UID", value: revision.uid).textSelection(.enabled)
+        NavigationStack {
+            Form {
+                if let diagnostic = store.rolloutRollbackDiagnostic {
+                    Section("Rollback Recovery") {
+                        Label(diagnostic.title, systemImage: diagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .fontWeight(.medium)
+                        Text(diagnostic.explanation)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(diagnostic.recoveryHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !diagnostic.rawDetail.isEmpty {
+                            Text(diagnostic.rawDetail)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let prefill = diagnostic.accessCheckPrefill {
+                            Button("Check Update Access…") { accessCheckPrefill = prefill }
+                        }
+                    }
+                }
+                Section("Revision") {
+                    LabeledContent("Workload", value: "\(history.workloadKind) \(history.workloadName)")
+                    LabeledContent("Revision", value: revision.revision?.isEmpty == false ? revision.revision! : "Not annotated")
+                    LabeledContent("Source", value: "\(revision.kind) \(revision.name)")
+                    LabeledContent("Status", value: revision.status)
+                    LabeledContent("Created", value: revision.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("Age", value: revision.age)
+                    LabeledContent("UID", value: revision.uid).textSelection(.enabled)
+                }
+                Section("Safety") {
+                    if canRollback {
+                        Label("This inactive ReplicaSet can be reviewed for rollback.", systemImage: "checkmark.shield")
+                            .foregroundStyle(.green)
+                        Text("K9k will re-check Deployment update permission and the ReplicaSet UID, owner, and inactive status immediately before replacing the Deployment template.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if store.isReadOnly && history.workloadKind == "Deployment" && revision.rollbackEligible {
+                        Label("Read-only mode is enabled.", systemImage: "lock.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Disable Read-only Mode in Settings or Resource Actions before rolling back this Deployment.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(history.workloadKind == "Deployment" ? "Only inactive Deployment-owned ReplicaSets are rollback candidates." : "This Kubernetes workload history is read-only; K9k does not infer a template rollback for this resource kind.")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
-            Section("Safety") {
+            .formStyle(.grouped)
+            .navigationTitle(revision.revision?.isEmpty == false ? "Revision \(revision.revision!)" : revision.name)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .disabled(isRollingBack)
+                }
                 if canRollback {
-                    Label("This inactive ReplicaSet can be reviewed for rollback.", systemImage: "checkmark.shield")
-                        .foregroundStyle(.green)
-                    Text("K9k will re-check Deployment patch permission and the ReplicaSet UID, owner, and inactive status immediately before replacing the Deployment template.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(history.workloadKind == "Deployment" ? "Only inactive Deployment-owned ReplicaSets are rollback candidates." : "This Kubernetes workload history is read-only; K9k does not infer a template rollback for this resource kind.")
-                        .foregroundStyle(.secondary)
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Roll Back…", systemImage: "arrow.uturn.backward") { confirmationPresented = true }
+                            .disabled(isRollingBack)
+                    }
                 }
             }
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 460, minHeight: 330)
-        .navigationTitle(revision.revision?.isEmpty == false ? "Revision \(revision.revision!)" : revision.name)
-        .toolbar {
-            if canRollback {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Roll Back…", systemImage: "arrow.uturn.backward") { confirmationPresented = true }
-                        .disabled(isRollingBack)
-                }
-            }
+        .frame(minWidth: 480, idealWidth: 540, minHeight: 360, idealHeight: 420)
+        .onAppear { store.rolloutRollbackDiagnostic = nil }
+        .sheet(item: $accessCheckPrefill) { prefill in
+            AccessCheckView(initialType: store.selectedResourceType, initialResource: nil, prefill: prefill)
         }
         .confirmationDialog("Roll Back \(history.workloadName) to This Revision?", isPresented: $confirmationPresented, titleVisibility: .visible) {
             Button("Roll Back", role: .destructive) {

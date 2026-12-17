@@ -69,13 +69,13 @@ struct ResourceInspectorView: View {
                 return
             }
             isLoadingEvents = true
-            await store.loadEvents(for: resource)
+            var keepPolling = await store.loadEvents(for: resource)
             guard !Task.isCancelled else { return }
             isLoadingEvents = false
-            while !Task.isCancelled {
+            while keepPolling && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { return }
-                await store.loadEvents(for: resource)
+                keepPolling = await store.loadEvents(for: resource)
             }
         }
         .onChange(of: resource?.id, initial: true) { _, resourceID in
@@ -130,12 +130,26 @@ struct ResourceInspectorView: View {
     }
 
     @ViewBuilder private var eventList: some View {
-        if isLoadingEvents && events.isEmpty {
+        if isLoadingEvents && events.isEmpty && store.eventsDiagnostic == nil {
             ProgressView("Loading events…")
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 140, alignment: .top)
                 .padding(.top, 32)
                 .accessibilityLabel("Loading Kubernetes events")
+        } else if let diagnostic = store.eventsDiagnostic {
+            PermissionRecoveryEmptyView(
+                diagnostic: diagnostic,
+                onCheckAccess: { store.openAccessCheck(prefill: $0) },
+                onRetry: {
+                    guard let resource else { return }
+                    Task {
+                        isLoadingEvents = true
+                        _ = await store.loadEvents(for: resource)
+                        isLoadingEvents = false
+                    }
+                }
+            )
+            .padding(.top, 16)
         } else if events.isEmpty {
             ContentUnavailableView("No Events", systemImage: "bell.slash", description: Text("There are no Kubernetes events for this resource."))
                 .padding(.top, 48)
@@ -157,13 +171,55 @@ struct ResourceInspectorView: View {
     @ViewBuilder private func overview(_ resource: ResourceSummary) -> some View {
         Form {
             resourceSummary(resource)
+            if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
+                Section("Object Details") {
+                    Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .fontWeight(.medium)
+                    Text(hydrationDiagnostic.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(hydrationDiagnostic.recoveryHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !hydrationDiagnostic.rawDetail.isEmpty {
+                        Text(hydrationDiagnostic.rawDetail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
+                        if let prefill = hydrationDiagnostic.accessCheckPrefill {
+                            Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                    }
+                }
+            }
             if overviewDetailsResourceID == resource.id {
                 schemaFreeDetails(resource, type: type)
                 if let access = store.deleteAccess {
                     Section("Access") {
                         LabeledContent("Delete", value: access.allowed ? "Allowed" : "Not allowed")
                         if let reason = access.reason, !reason.isEmpty {
-                            Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let type {
+                            Button("Check Access…") {
+                                store.openAccessCheck(prefill: AccessCheckPrefill(
+                                    gvr: type.gvr, verb: "delete",
+                                    namespace: type.namespaced ? (resource.namespace ?? "") : "",
+                                    name: resource.name, subresource: "",
+                                    summary: "Check delete access for \(type.kind) \(resource.name)"
+                                ))
+                            }
                         }
                     }
                 } else if store.isCheckingDeleteAccess {
@@ -298,6 +354,30 @@ struct ResourceInspectorView: View {
             }
         } else if store.isLoadingMetrics, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") { LabeledContent("Usage") { ProgressView().controlSize(.small) } }
+        } else if let diagnostic = store.metricsDiagnostic, resource.kind == "Pod" || resource.kind == "Node" {
+            Section("Metrics") {
+                LabeledContent("Usage", value: diagnostic.category == .forbidden ? "Permission Denied" : "Unavailable")
+                Text(diagnostic.explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(diagnostic.recoveryHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !diagnostic.rawDetail.isEmpty {
+                    Text(diagnostic.rawDetail)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let prefill = diagnostic.accessCheckPrefill {
+                    Button("Check Metrics Access…") { store.openAccessCheck(prefill: prefill) }
+                }
+                Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
+                Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+            }
         } else if let message = store.metricsUnavailableMessage, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") {
                 LabeledContent("Usage", value: "Unavailable")
@@ -632,7 +712,22 @@ struct ResourceInspectorView: View {
                 LabeledContent("Created", value: resource.createdAt.formatted(date: .abbreviated, time: .shortened))
                 LabeledContent("Age", value: resource.age)
             }
-            if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
+            if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
+                Section("Annotations & Owners") {
+                    Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Text(hydrationDiagnostic.recoveryHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
+                        if let prefill = hydrationDiagnostic.accessCheckPrefill {
+                            Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                    }
+                }
+            } else if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
                 let annotations = metadata["annotations"]?.objectValue ?? [:]
                 if !annotations.isEmpty {
                     Section("Annotations") {
@@ -659,27 +754,36 @@ struct ResourceInspectorView: View {
     }
 
     @ViewBuilder private func rawJSON(_ resource: ResourceSummary) -> some View {
-        let source = prettyJSON(resource)
-        VStack(spacing: 0) {
-            HStack {
-                Text("Sorted, API-faithful object JSON")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Copy JSON") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(source, forType: .string)
+        if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
+            PermissionRecoveryEmptyView(
+                diagnostic: diagnostic,
+                onCheckAccess: { store.openAccessCheck(prefill: $0) },
+                onRetry: { Task { await store.retrySelectedResourceHydration() } }
+            )
+            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            let source = prettyJSON(resource)
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Sorted, API-faithful object JSON")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Copy JSON") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(source, forType: .string)
+                    }
+                    .help("Copy the full Kubernetes object as sorted JSON")
+                    .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
                 }
-                .help("Copy the full Kubernetes object as sorted JSON")
-                .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                Divider()
+                SyntaxHighlightedTextView(source: source, language: .json)
+                    .accessibilityLabel("Raw JSON for \(resource.kind) \(resource.name)")
             }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
-            Divider()
-            SyntaxHighlightedTextView(source: source, language: .json)
-                .accessibilityLabel("Raw JSON for \(resource.kind) \(resource.name)")
+            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func prettyJSON(_ resource: ResourceSummary) -> String {
