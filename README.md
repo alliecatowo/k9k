@@ -104,15 +104,16 @@ mise run run
 
 The Debug app is built at `DerivedData/Build/Products/Debug/K9k.app`. `mise run build` compiles and bundles `k9k-core` into the app.
 
-For an isolated Kind fixture cluster:
+For an isolated Kind fixture cluster (writes exclusively under `.local/kind-test/` and never modifies `~/.kube/config`):
 
 ```sh
 mise run cluster:create
 mise run cluster:seed
-mise run run
+mise run cluster:smoke
+KUBECONFIG="$PWD/.local/kind-test/kubeconfig-personas.yaml" open DerivedData/Build/Products/Debug/K9k.app
 ```
 
-These tasks use the disposable `kind-k9k-test` context. Switch back to your production context before opening K9k against a real environment.
+When finished, run `mise run cluster:destroy` to delete the disposable `k9k-test` cluster and remove `.local/kind-test/`. See [DISPOSABLE_KIND_TEST_PLAN.md](Docs/DISPOSABLE_KIND_TEST_PLAN.md) for the full onboarding and permission-recovery test plan.
 
 ## Safety model
 

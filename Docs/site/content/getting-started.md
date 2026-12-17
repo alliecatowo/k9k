@@ -7,7 +7,11 @@ K9k is a macOS Tahoe 26+ Kubernetes manager built with SwiftUI and a bundled Go 
 
 ## Install
 
-There is no packaged release yet: no signed or notarized build, no Homebrew cask, and no GitHub release. Today K9k is built from source. A Developer ID signed release is tracked in the repository's backlog.
+```sh
+brew install --cask alliecatowo/tap/k9k
+```
+
+Releases are Apple Silicon builds, ad-hoc signed and not yet notarized. The cask clears the quarantine flag on `K9k.app` so Gatekeeper does not block first launch; downloading the zip from the [GitHub Releases](https://github.com/alliecatowo/k9k/releases) page instead means right-click, Open. `checksums.txt` is attached to every release.
 
 ## Requirements
 
@@ -15,7 +19,7 @@ There is no packaged release yet: no signed or notarized build, no Homebrew cask
 - Xcode 26+
 - [mise](https://mise.jdx.dev/)
 
-## Build and run
+## Build from source
 
 ```sh
 git clone https://github.com/alliecatowo/k9k
@@ -30,12 +34,18 @@ mise run run
 
 The Debug app is built at `DerivedData/Build/Products/Debug/K9k.app`. `mise run build` compiles and bundles `k9k-core` into the app.
 
-## Try it on a disposable cluster
+## Try it on an isolated disposable cluster
+
+The disposable Kind tasks write exclusively to `.local/kind-test/` inside the checkout and never modify `~/.kube/config`:
 
 ```sh
 mise run cluster:create
 mise run cluster:seed
-mise run run
+KUBECONFIG="$PWD/.local/kind-test/kubeconfig-personas.yaml" open DerivedData/Build/Products/Debug/K9k.app
 ```
 
-These tasks use the disposable `kind-k9k-test` context. Switch back to your production context before opening K9k against a real environment.
+When finished, tear down the disposable cluster and isolated kubeconfig files with:
+
+```sh
+mise run cluster:destroy
+```

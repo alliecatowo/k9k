@@ -2,8 +2,13 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-temporary_directory=$(mktemp -d)
-trap 'rm -rf "$temporary_directory"' EXIT
+temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/k9k-workspace-geometry.XXXXXX")
+trap 'rm -rf "$temporary_directory"' EXIT HUP INT TERM
+
+mkdir -p "$temporary_directory/home/.config"
+export HOME="$temporary_directory/home"
+export XDG_CONFIG_HOME="$temporary_directory/home/.config"
+export KUBECONFIG="$temporary_directory/nonexistent-kubeconfig.yaml"
 
 xcrun swiftc \
   "$root/K9k/App/WorkspaceGeometry.swift" \

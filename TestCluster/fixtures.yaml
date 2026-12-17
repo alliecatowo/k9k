@@ -1,7 +1,10 @@
-# Apply after the Kind cluster is ready:
-#   kubectl apply -f TestCluster/fixtures.yaml
+# Seed safely into an isolated Kind cluster with:
+#   Scripts/kind-seed.sh
+# (or: kubectl --kubeconfig .local/kind-test/kubeconfig.yaml --context kind-k9k-test apply -f TestCluster/fixtures.yaml)
 # All objects intentionally live in the k9k-fixtures namespace and use
 # non-sensitive placeholder data, so they are safe to create and delete locally.
+# Custom resource instances live in TestCluster/fixtures-custom-resources.yaml
+# so they are applied only after the Widget CRD is Established.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -238,16 +241,3 @@ spec:
                   type: string
       subresources:
         status: {}
----
-apiVersion: k9k.example.com/v1alpha1
-kind: Widget
-metadata:
-  name: sample-widget
-  namespace: k9k-fixtures
-  labels:
-    app.kubernetes.io/part-of: k9k-fixtures
-spec:
-  message: K9k discovers custom resources
-  priority: 10
-status:
-  state: Ready
