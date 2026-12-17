@@ -15,18 +15,36 @@ struct OnboardingRecoveryTests {
             fatalError("K9K_TEST_SCRATCH is required")
         }
         let scratch = URL(fileURLWithPath: scratchPath, isDirectory: true)
-        try await runAll(serverURL: serverURL, scratch: scratch)
+        let unreachableURL = ProcessInfo.processInfo.environment["K9K_TEST_UNREACHABLE_URL"]
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "https://127.0.0.1:1"
+        try await runAll(serverURL: serverURL, unreachableURL: unreachableURL, scratch: scratch)
         print("OnboardingRecoveryTests passed")
     }
 
     @MainActor
-    private static func runAll(serverURL: String, scratch: URL) async throws {
+    private static func assertReadOnlyBlocked(_ client: CoreClient, operation: String, parameters: JSONValue) async throws {
+        do {
+            _ = try await client.request(operation, parameters: parameters)
+            fatalError("expected \(operation) to throw CoreError(code: \"read_only\") while read-only mode is active")
+        } catch let error as CoreError {
+            precondition(
+                error.code == "read_only",
+                "expected read_only error code for \(operation), got \(error.code): \(error.message)"
+            )
+        }
+    }
+
+    @MainActor
+    private static func runAll(serverURL: String, unreachableURL: String, scratch: URL) async throws {
         // Pure model unit assertions first.
         precondition(NamespaceValidator.isValidDNS1123Label("team-a"), "valid DNS-1123 label rejected")
         precondition(NamespaceValidator.isValidDNS1123Label("k9k-fixtures"), "valid DNS-1123 label rejected")
         precondition(!NamespaceValidator.isValidDNS1123Label("Team_A"), "uppercase/underscore namespace accepted")
         precondition(!NamespaceValidator.isValidDNS1123Label("-bad"), "leading hyphen namespace accepted")
         precondition(!NamespaceValidator.isValidDNS1123Label(""), "empty namespace accepted")
+
+        let emptyPath = scratch.appendingPathComponent("empty.yaml")
+        try "apiVersion: v1\nkind: Config\ncontexts: []\n".write(to: emptyPath, atomically: true, encoding: .utf8)
 
         let invalidPath = scratch.appendingPathComponent("invalid.yaml")
         try "apiVersion: v1\nclusters:\n  - [unterminated\n".write(to: invalidPath, atomically: true, encoding: .utf8)
@@ -52,6 +70,22 @@ struct OnboardingRecoveryTests {
         """
         try externalClusterYAML.write(to: externalClusterPath, atomically: true, encoding: .utf8)
 
+        let brokenCurrentPath = scratch.appendingPathComponent("broken-current.yaml")
+        let brokenCurrentYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: broken-ref
+        clusters: []
+        users: []
+        contexts:
+          - name: broken-ref
+            context:
+              cluster: missing-cluster
+              user: missing-user
+              namespace: team-a
+        """
+        try brokenCurrentYAML.write(to: brokenCurrentPath, atomically: true, encoding: .utf8)
+
         let multiPersonaPath = scratch.appendingPathComponent("multi-persona.yaml")
         let multiPersonaYAML = """
         apiVersion: v1
@@ -62,21 +96,36 @@ struct OnboardingRecoveryTests {
             cluster:
               server: \(serverURL)
               insecure-skip-tls-verify: true
+          - name: unreachable-cluster
+            cluster:
+              server: \(unreachableURL)
+              insecure-skip-tls-verify: true
         users:
           - name: restricted-user
             user:
               token: restricted-token
+          - name: rollout-get-denied-user
+            user:
+              token: rollout-get-denied-token
           - name: admin-user
             user:
               token: admin-token
           - name: expired-user
             user:
               token: expired-token
+          - name: flaky-user
+            user:
+              token: flaky-token-recovery
         contexts:
           - name: restricted
             context:
               cluster: local-fake
               user: restricted-user
+              namespace: team-a
+          - name: rollout-get-denied
+            context:
+              cluster: local-fake
+              user: rollout-get-denied-user
               namespace: team-a
           - name: admin
             context:
@@ -87,6 +136,16 @@ struct OnboardingRecoveryTests {
             context:
               cluster: local-fake
               user: expired-user
+              namespace: team-a
+          - name: unreachable
+            context:
+              cluster: unreachable-cluster
+              user: admin-user
+              namespace: team-a
+          - name: flaky
+            context:
+              cluster: local-fake
+              user: flaky-user
               namespace: team-a
           - name: broken-ref
             context:
@@ -118,11 +177,17 @@ struct OnboardingRecoveryTests {
         let store = ClusterStore(configuration: config)
         defer { store.shutdown() }
 
-        // 1. First-run missing kubeconfig (even though isolated HOME/.kube/config has a decoy!)
+        // 1. First-run missing kubeconfig (true from-empty disposable startup, even though isolated HOME/.kube/config has a decoy!)
         await store.connect()
         precondition(store.isDisposableOnly, "store must report disposable-only session")
         precondition(store.connectionState == .needsKubeconfig, "expected .needsKubeconfig, got \(store.connectionState)")
         precondition(store.kubeconfigStatus?.state == "missing", "expected missing kubeconfig status, got \(String(describing: store.kubeconfigStatus))")
+        precondition(store.kubeconfigStatus?.source == "disposable", "expected disposable source on empty KUBECONFIG, got \(String(describing: store.kubeconfigStatus?.source))")
+        precondition(store.kubeconfigStatus?.paths.isEmpty == true, "expected empty paths for initial disposable startup, got \(String(describing: store.kubeconfigStatus?.paths))")
+        precondition(
+            store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_kubeconfig_required" }) == true,
+            "expected disposable_kubeconfig_required diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
+        )
         precondition(store.selectedContext == nil, "missing kubeconfig must not set selectedContext")
         precondition(store.contexts.isEmpty, "missing explicit KUBECONFIG must never fall back to HOME/.kube/config")
         precondition(store.errorMessage == nil, "first-run missing kubeconfig must render inline, not modal alert: \(String(describing: store.errorMessage))")
@@ -136,6 +201,29 @@ struct OnboardingRecoveryTests {
         precondition(store.contextSelectionError != nil, "HOME/.kube/config must be rejected in disposable mode")
         await store.reloadKubeconfig(path: symlinkToDecoy.path)
         precondition(store.contextSelectionError != nil, "symlink to HOME/.kube/config must be rejected in disposable mode")
+
+        // Missing explicit kubeconfig path reports source="explicit" + kubeconfig_missing.
+        let missingExplicitPath = scratch.appendingPathComponent("missing-explicit.yaml")
+        await store.reloadKubeconfig(path: missingExplicitPath.path)
+        precondition(store.connectionState == .needsKubeconfig, "missing explicit kubeconfig must stay .needsKubeconfig, got \(store.connectionState)")
+        precondition(store.kubeconfigStatus?.state == "missing", "expected missing state for missing explicit kubeconfig")
+        precondition(store.kubeconfigStatus?.source == "explicit", "expected explicit source, got \(String(describing: store.kubeconfigStatus?.source))")
+        precondition(
+            store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "kubeconfig_missing" }) == true,
+            "expected kubeconfig_missing diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
+        )
+        precondition(store.selectedContext == nil && store.contexts.isEmpty && store.errorMessage == nil, "missing explicit kubeconfig must stay cleanly disconnected inline")
+
+        // Valid kubeconfig with zero contexts reports state="empty" + kubeconfig_empty.
+        await store.reloadKubeconfig(path: emptyPath.path)
+        precondition(store.connectionState == .needsKubeconfig, "empty kubeconfig must stay .needsKubeconfig, got \(store.connectionState)")
+        precondition(store.kubeconfigStatus?.state == "empty", "expected empty state, got \(String(describing: store.kubeconfigStatus?.state))")
+        precondition(store.contexts.isEmpty, "empty kubeconfig must list zero contexts")
+        precondition(
+            store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "kubeconfig_empty" }) == true,
+            "expected kubeconfig_empty diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
+        )
+        precondition(store.errorMessage == nil, "empty kubeconfig must render inline without modal alert")
 
         // 2. Malformed YAML kubeconfig
         await store.reloadKubeconfig(path: invalidPath.path)
@@ -153,6 +241,12 @@ struct OnboardingRecoveryTests {
             "blocked external cluster must emit disposable_policy_blocked diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
         )
         if let prodExternal = store.contexts.first(where: { $0.name == "prod-external" }) {
+            let externalInspection = await store.inspectKubeconfigContext(prodExternal)
+            precondition(externalInspection?.hasErrors == true, "inspectKubeconfigContext must report error for blocked external context")
+            precondition(
+                externalInspection?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true,
+                "inspectKubeconfigContext for blocked external context must emit disposable_policy_blocked, got \(String(describing: externalInspection?.diagnostics))"
+            )
             await store.selectContext(prodExternal)
             precondition(store.connectionState != .ready && store.selectedContext == nil, "explicitly selecting external context must stay disconnected")
             precondition(store.contextSelectionError != nil, "selecting external context must surface inline error")
@@ -160,18 +254,41 @@ struct OnboardingRecoveryTests {
             fatalError("expected prod-external context entry in parsed kubeconfig")
         }
 
+        // 2c. Broken current-context referencing missing cluster & user
+        await store.reloadKubeconfig(path: brokenCurrentPath.path)
+        precondition(store.connectionState == .invalidContext, "broken current-context must report .invalidContext, got \(store.connectionState)")
+        precondition(store.selectedContext == nil, "broken current-context must keep selectedContext nil")
+        guard let brokenCurrentRef = store.contexts.first(where: { $0.name == "broken-ref" }) else {
+            fatalError("expected broken-ref entry in broken-current.yaml")
+        }
+        let brokenInspection = await store.inspectKubeconfigContext(brokenCurrentRef)
+        precondition(brokenInspection?.cluster.exists == false, "broken-ref inspection must report missing cluster")
+        precondition(brokenInspection?.authInfo.exists == false, "broken-ref inspection must report missing user")
+        precondition(
+            brokenInspection?.diagnostics.contains(where: { $0.code == "cluster_reference_missing" }) == true,
+            "broken-ref inspection must include cluster_reference_missing"
+        )
+        precondition(
+            brokenInspection?.diagnostics.contains(where: { $0.code == "auth_reference_missing" }) == true,
+            "broken-ref inspection must include auth_reference_missing"
+        )
+        precondition(store.errorMessage == nil, "broken-current inspection must stay inline without modal alert")
+
         // 3. Unset current-context with selectable contexts
         await store.reloadKubeconfig(path: multiPersonaPath.path)
         precondition(store.connectionState == .needsContextSelection, "expected .needsContextSelection, got \(store.connectionState)")
-        precondition(store.contexts.count == 4, "expected 4 synthetic contexts, got \(store.contexts.count)")
+        precondition(store.contexts.count == 7, "expected 7 synthetic contexts, got \(store.contexts.count)")
         precondition(store.selectedContext == nil, "unset current-context must not falsely select contexts.first")
 
         // Attempting to connect to broken-ref from onboarding surfaces inline contextSelectionError (no modal alert!).
         guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
               let restricted = store.contexts.first(where: { $0.name == "restricted" }),
+              let rolloutGetDenied = store.contexts.first(where: { $0.name == "rollout-get-denied" }),
               let expired = store.contexts.first(where: { $0.name == "expired" }),
+              let unreachable = store.contexts.first(where: { $0.name == "unreachable" }),
+              let flaky = store.contexts.first(where: { $0.name == "flaky" }),
               let admin = store.contexts.first(where: { $0.name == "admin" }) else {
-            fatalError("expected broken-ref, restricted, expired, and admin contexts")
+            fatalError("expected broken-ref, restricted, rollout-get-denied, expired, unreachable, flaky, and admin contexts")
         }
         await store.selectContext(brokenRef)
         precondition(store.connectionState == .needsContextSelection, "broken-ref selection from onboarding must stay on onboarding, got \(store.connectionState)")
@@ -258,6 +375,103 @@ struct OnboardingRecoveryTests {
         precondition(store.customNamespaces.isEmpty, "context switch must clear customNamespaces")
         precondition(store.logDiagnostic == nil && store.rolloutDiagnostic == nil && store.eventsDiagnostic == nil, "context switch must clear old diagnostics")
 
+        // 7b. Rollout history GET deployments/web 403 attribution (distinct from list replicasets 403)
+        await store.selectContext(rolloutGetDenied)
+        precondition(store.connectionState == .ready, "rollout-get-denied context should connect, got \(store.connectionState)")
+        guard let rolloutDeploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
+            fatalError("expected apps/v1/deployments in rollout-get-denied discovery")
+        }
+        await store.selectResourceType(rolloutDeploymentsType)
+        await store.loadResources()
+        guard let rolloutDep = store.resources.first(where: { $0.name == "web" }) else {
+            fatalError("expected deployment web in team-a for rollout-get-denied")
+        }
+        await store.loadRolloutHistory(for: rolloutDep, type: rolloutDeploymentsType)
+        precondition(store.rolloutDiagnostic?.category == .forbidden, "expected forbidden rolloutDiagnostic for GET deployments/web 403")
+        precondition(store.rolloutDiagnostic?.accessCheckPrefill?.gvr == "apps/v1/deployments", "expected apps/v1/deployments prefill, got \(String(describing: store.rolloutDiagnostic?.accessCheckPrefill))")
+        precondition(store.rolloutDiagnostic?.accessCheckPrefill?.verb == "get", "expected get verb prefill, got \(String(describing: store.rolloutDiagnostic?.accessCheckPrefill))")
+        precondition(store.rolloutDiagnostic?.accessCheckPrefill?.name == "web", "expected web name prefill, got \(String(describing: store.rolloutDiagnostic?.accessCheckPrefill))")
+
+        // 8b. Unreachable ECONNREFUSED + full transient 503 retry recovery across every operational surface
+        await store.selectContext(unreachable)
+        precondition(store.connectionState == .unreachable, "expected .unreachable for refused loopback port, got \(store.connectionState)")
+        precondition(store.connectionDiagnostic?.category == .unreachable, "expected .unreachable category, got \(String(describing: store.connectionDiagnostic))")
+        precondition(store.connectionDiagnostic?.canRetry == true, "unreachable diagnostic must offer retry")
+        precondition(store.errorMessage == nil, "unreachable discovery failure must stay inline without modal alert")
+
+        await store.selectContext(flaky)
+        precondition(store.connectionState == .unreachable, "discovery 503 must map to .unreachable, got \(store.connectionState)")
+        precondition(store.connectionDiagnostic?.category == .unavailable, "discovery 503 must classify as .unavailable, got \(String(describing: store.connectionDiagnostic))")
+        precondition(store.selectedContext?.name == "flaky", "flaky context should stay selected across discovery 503")
+
+        // Retry discovery via reloadKubeconfig() -> recovers to .ready, then initial pods-list hits 503.
+        await store.reloadKubeconfig()
+        precondition(store.connectionState == .ready, "retry reloadKubeconfig must recover flaky discovery to .ready, got \(store.connectionState)")
+        precondition(store.connectionDiagnostic == nil, "connectionDiagnostic must clear after discovery recovery")
+        precondition(store.selectedContext?.name == "flaky", "selectedContext must stay flaky after reloadKubeconfig")
+        precondition(store.resourceListDiagnostic?.category == .unavailable, "initial pods-list 503 must classify as .unavailable, got \(String(describing: store.resourceListDiagnostic))")
+
+        // Retry list -> web-0 loads, then initial pods-watch hits 503.
+        await store.loadResources()
+        precondition(store.resourceListDiagnostic == nil, "resourceListDiagnostic must clear on retry")
+        precondition(store.resources.contains(where: { $0.name == "web-0" }), "expected web-0 after pods-list retry")
+        precondition(store.watchDiagnostic?.category == .unavailable, "initial pods-watch 503 must classify as .unavailable, got \(String(describing: store.watchDiagnostic))")
+
+        // Retry watch -> watchDiagnostic clears cleanly.
+        await store.loadResources()
+        precondition(store.watchDiagnostic == nil, "watchDiagnostic must clear after pods-watch retry")
+        guard let flakyPod = store.resources.first(where: { $0.name == "web-0" }) else {
+            fatalError("expected pod web-0 on flaky persona")
+        }
+
+        // Hydration 503 -> retrySelectedResourceHydration() recovers raw object.
+        store.selectedResources = [flakyPod.id]
+        await store.loadSelectedResourceSummary(for: flakyPod.id)
+        precondition(!store.isHydratingSelectedResource, "hydration must settle after 503")
+        precondition(store.selectedResourceHydrationDiagnostic?.category == .unavailable, "pod-get 503 must classify as .unavailable, got \(String(describing: store.selectedResourceHydrationDiagnostic))")
+        await store.retrySelectedResourceHydration()
+        precondition(store.selectedResourceHydrationDiagnostic == nil, "hydration diagnostic must clear on retry")
+        precondition(store.resource(for: flakyPod.id)?.raw != nil, "flaky pod raw object must be hydrated after retry")
+
+        // Events 503 preserves polling (returns true) -> retry succeeds with 1 event.
+        let flakyEventsPollOnError = await store.loadEvents(for: flakyPod)
+        precondition(flakyEventsPollOnError, "transient 503 events failure must keep polling enabled")
+        precondition(store.eventsDiagnostic?.category == .unavailable, "events 503 must classify as .unavailable, got \(String(describing: store.eventsDiagnostic))")
+        let flakyEventsPollOnRetry = await store.loadEvents(for: flakyPod)
+        precondition(flakyEventsPollOnRetry, "events retry must succeed and keep polling enabled")
+        precondition(store.eventsDiagnostic == nil && store.events.count == 1, "events retry must clear diagnostic and load 1 event")
+
+        // Logs 503 -> retry streams 2 lines cleanly.
+        await store.openLogs(for: flakyPod, container: "web", previous: false, timestamps: true, follow: false)
+        precondition(store.logDiagnostic?.category == .unavailable, "logs 503 must classify as .unavailable, got \(String(describing: store.logDiagnostic))")
+        await store.openLogs(for: flakyPod, container: "web", previous: false, timestamps: true, follow: false)
+        for _ in 0..<40 where store.logLines.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        precondition(store.logDiagnostic == nil, "logs retry must clear logDiagnostic")
+        precondition(store.logLines.count == 2, "expected 2 streamed log lines after retry, got \(store.logLines)")
+        await store.closeLogs()
+
+        // Rollout history 503 -> retry loads 2 revisions (1 active + 1 inactive rollback-eligible).
+        guard let flakyDeploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
+            fatalError("expected apps/v1/deployments on flaky persona")
+        }
+        await store.selectResourceType(flakyDeploymentsType)
+        await store.loadResources()
+        guard let flakyDep = store.resources.first(where: { $0.name == "web" }) else {
+            fatalError("expected deployment web on flaky persona")
+        }
+        await store.loadRolloutHistory(for: flakyDep, type: flakyDeploymentsType)
+        precondition(store.rolloutDiagnostic?.category == .unavailable, "rollout replicasets 503 must classify as .unavailable, got \(String(describing: store.rolloutDiagnostic))")
+        await store.loadRolloutHistory(for: flakyDep, type: flakyDeploymentsType)
+        precondition(store.rolloutDiagnostic == nil, "rollout retry must clear rolloutDiagnostic")
+        guard let flakyHistory = store.rolloutHistory,
+              flakyHistory.revisions.count == 2,
+              flakyHistory.revisions.filter(\.active).count == 1,
+              flakyHistory.revisions.filter({ !$0.active && $0.rollbackEligible }).count == 1 else {
+            fatalError("expected 2 revisions (1 active + 1 inactive rollback-eligible) after flaky retry, got \(String(describing: store.rolloutHistory))")
+        }
+
         // 9. Switch to admin persona while still in Read-Only mode -> full recovery!
         await store.selectContext(admin)
         precondition(store.connectionState == .ready, "admin context should connect")
@@ -317,24 +531,60 @@ struct OnboardingRecoveryTests {
         }
         await store.loadRolloutHistory(for: adminDep, type: deploymentsType)
         precondition(store.rolloutDiagnostic == nil, "admin rollout history must succeed")
-        guard let history = store.rolloutHistory, let rev = history.revisions.first else {
-            fatalError("expected rollout revision")
+        guard let history = store.rolloutHistory,
+              history.revisions.count == 2,
+              history.revisions.contains(where: \.active),
+              let rev = history.revisions.first(where: { !$0.active && $0.rollbackEligible }) else {
+            fatalError("expected 2 rollout revisions with an active revision and an inactive rollback-eligible candidate, got \(String(describing: store.rolloutHistory))")
         }
+        precondition(store.isReadOnly, "expected Read-only Mode to still be active on admin before rollback & secondary CoreClient guard checks")
         let roRollback = await store.rollbackDeploymentRevision(rev, history: history)
         precondition(!roRollback && store.rolloutRollbackDiagnostic?.category == .readOnly, "read-only mode must block rollback")
+
+        // 10. Secondary CoreClient automatically synchronizes explicit kubeconfig + selected context + disposable boundary + authoritative read_only guard!
+        do {
+            let secondary = CoreClient()
+            defer { secondary.stop() }
+            let nsEnvelope = try await secondary.request("namespace.list")
+            let secondaryNamespaces = nsEnvelope.result?.arrayValue?.compactMap(\.stringValue) ?? []
+            precondition(secondaryNamespaces.contains("team-a"), "secondary CoreClient must inherit explicit kubeconfig + admin context, got \(secondaryNamespaces)")
+
+            try await assertReadOnlyBlocked(
+                secondary,
+                operation: "resource.delete",
+                parameters: .object([
+                    "gvr": .string("v1/pods"),
+                    "namespace": .string("team-a"),
+                    "name": .string("k9k-nonexistent-readonly-guard"),
+                    "confirm": .bool(true),
+                ])
+            )
+            try await assertReadOnlyBlocked(
+                secondary,
+                operation: "context.update",
+                parameters: .object([
+                    "name": .string("admin"),
+                    "namespace": .string("team-a"),
+                    "confirm": .bool(true),
+                ])
+            )
+            try await assertReadOnlyBlocked(
+                secondary,
+                operation: "deployment.rollback",
+                parameters: .object([
+                    "namespace": .string("team-a"),
+                    "name": .string("k9k-nonexistent-readonly-guard"),
+                    "revision": .number(1),
+                    "confirm": .bool(true),
+                ])
+            )
+        }
 
         store.isReadOnly = false
         let deniedRollback = await store.rollbackDeploymentRevision(rev, history: history)
         precondition(!deniedRollback, "synthetic policy denies deployments update")
         precondition(store.rolloutRollbackDiagnostic?.category == .forbidden, "expected forbidden rollback diagnostic, got \(String(describing: store.rolloutRollbackDiagnostic))")
         precondition(store.rolloutRollbackDiagnostic?.accessCheckPrefill?.verb == "update", "rollback check must use update verb")
-
-        // 10. Secondary CoreClient automatically synchronizes explicit kubeconfig + selected context + disposable boundary!
-        let secondary = CoreClient()
-        defer { secondary.stop() }
-        let nsEnvelope = try await secondary.request("namespace.list")
-        let secondaryNamespaces = nsEnvelope.result?.arrayValue?.compactMap(\.stringValue) ?? []
-        precondition(secondaryNamespaces.contains("team-a"), "secondary CoreClient must inherit explicit kubeconfig + admin context, got \(secondaryNamespaces)")
 
         // 11. Verify disposable-only mode never mutated personal UserDefaults.standard (including ImageScanPreferences)!
         ImageScanPreferences.save(ImageScanConfiguration(executablePath: "/usr/bin/true", argumentTemplate: "{{image}}", reportFormat: .raw))

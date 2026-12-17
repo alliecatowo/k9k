@@ -12,6 +12,7 @@ export KUBECONFIG="$scratch/nonexistent-kubeconfig.yaml"
 
 arch=$(uname -m)
 xcrun swiftc \
+  -swift-version 6 \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
   -target "${arch}-apple-macos26.0" \
   "$root/K9k/App/AppRuntimeConfiguration.swift" \

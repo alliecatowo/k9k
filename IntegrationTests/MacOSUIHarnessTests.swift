@@ -22,7 +22,9 @@ struct MacOSUIHarnessTests {
             fatalError("K9K_TEST_SCRATCH is required")
         }
         let scratch = URL(fileURLWithPath: scratchPath, isDirectory: true)
-        try await runAll(serverURL: serverURL, scratch: scratch)
+        let unreachableURL = ProcessInfo.processInfo.environment["K9K_TEST_UNREACHABLE_URL"]
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "https://127.0.0.1:1"
+        try await runAll(serverURL: serverURL, unreachableURL: unreachableURL, scratch: scratch)
         print("MacOSUIHarnessTests passed")
     }
 
@@ -37,7 +39,7 @@ struct MacOSUIHarnessTests {
     }
 
     @MainActor
-    private static func runAll(serverURL: String, scratch: URL) async throws {
+    private static func runAll(serverURL: String, unreachableURL: String, scratch: URL) async throws {
         // Initialize AppKit headlessly with prohibited activation policy so no
         // Dock icon, menu bar takeover, or visible window can ever appear.
         let app = NSApplication.shared
@@ -159,8 +161,32 @@ struct MacOSUIHarnessTests {
         )
 
         // 4. Live offline store + real k9k-core + real SwiftUI view layout verification.
+        let emptyPath = scratch.appendingPathComponent("empty.yaml")
+        try "apiVersion: v1\nkind: Config\ncontexts: []\n".write(to: emptyPath, atomically: true, encoding: .utf8)
+
         let invalidPath = scratch.appendingPathComponent("invalid.yaml")
         try "apiVersion: v1\nclusters:\n  - [unterminated\n".write(to: invalidPath, atomically: true, encoding: .utf8)
+
+        let externalClusterPath = scratch.appendingPathComponent("external-prod.yaml")
+        let externalClusterYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: prod-external
+        clusters:
+          - name: prod-external
+            cluster:
+              server: https://api.prod.example.com:6443
+        users:
+          - name: prod-user
+            user:
+              token: synthetic-token
+        contexts:
+          - name: prod-external
+            context:
+              cluster: prod-external
+              user: prod-user
+        """
+        try externalClusterYAML.write(to: externalClusterPath, atomically: true, encoding: .utf8)
 
         let multiPersonaPath = scratch.appendingPathComponent("multi-persona.yaml")
         let multiPersonaYAML = """
@@ -172,6 +198,10 @@ struct MacOSUIHarnessTests {
             cluster:
               server: \(serverURL)
               insecure-skip-tls-verify: true
+          - name: unreachable-cluster
+            cluster:
+              server: \(unreachableURL)
+              insecure-skip-tls-verify: true
         users:
           - name: restricted-user
             user:
@@ -179,6 +209,12 @@ struct MacOSUIHarnessTests {
           - name: admin-user
             user:
               token: admin-token
+          - name: expired-user
+            user:
+              token: expired-token
+          - name: flaky-user
+            user:
+              token: flaky-token-ui
         contexts:
           - name: restricted
             context:
@@ -189,6 +225,21 @@ struct MacOSUIHarnessTests {
             context:
               cluster: local-fake
               user: admin-user
+              namespace: team-a
+          - name: expired
+            context:
+              cluster: local-fake
+              user: expired-user
+              namespace: team-a
+          - name: unreachable
+            context:
+              cluster: unreachable-cluster
+              user: admin-user
+              namespace: team-a
+          - name: flaky
+            context:
+              cluster: local-fake
+              user: flaky-user
               namespace: team-a
           - name: broken-ref
             context:
@@ -206,6 +257,7 @@ struct MacOSUIHarnessTests {
         // State A: First-run missing kubeconfig in disposable-only mode
         await store.connect()
         precondition(store.connectionState == .needsKubeconfig && store.isDisposableOnly && store.isReadOnly, "disposable missing initial state mismatch")
+        precondition(store.kubeconfigStatus?.source == "disposable", "expected disposable source on empty KUBECONFIG, got \(String(describing: store.kubeconfigStatus?.source))")
         verifyOffscreenLayout(
             OnboardingRecoveryView(openContextManager: {}).environment(store),
             label: "OnboardingRecoveryView (missing/disposable)"
@@ -221,6 +273,14 @@ struct MacOSUIHarnessTests {
             label: "SidebarView (missing/disposable)"
         )
 
+        // State A2: Empty kubeconfig (0 contexts)
+        await store.reloadKubeconfig(path: emptyPath.path)
+        precondition(store.connectionState == .needsKubeconfig && store.kubeconfigStatus?.state == "empty", "expected empty kubeconfig state")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (empty kubeconfig)"
+        )
+
         // State B: Malformed YAML kubeconfig
         await store.reloadKubeconfig(path: invalidPath.path)
         precondition(store.connectionState == .invalidKubeconfig, "expected invalidKubeconfig")
@@ -229,11 +289,26 @@ struct MacOSUIHarnessTests {
             label: "OnboardingRecoveryView (invalid YAML)"
         )
 
+        // State B2: External (non-loopback) cluster blocked by disposable-only policy
+        await store.reloadKubeconfig(path: externalClusterPath.path)
+        precondition(store.connectionState == .invalidContext, "expected invalidContext for blocked external cluster")
+        precondition(
+            store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true,
+            "expected disposable_policy_blocked diagnostic"
+        )
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (disposable_policy_blocked)"
+        )
+
         // State C: Unset current-context & broken-ref selection recovery
         await store.reloadKubeconfig(path: multiPersonaPath.path)
         precondition(store.connectionState == .needsContextSelection, "expected needsContextSelection")
         guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
               let restricted = store.contexts.first(where: { $0.name == "restricted" }),
+              let expired = store.contexts.first(where: { $0.name == "expired" }),
+              let unreachable = store.contexts.first(where: { $0.name == "unreachable" }),
+              let flaky = store.contexts.first(where: { $0.name == "flaky" }),
               let admin = store.contexts.first(where: { $0.name == "admin" }) else {
             fatalError("expected synthetic contexts")
         }
@@ -247,6 +322,66 @@ struct MacOSUIHarnessTests {
             KubeconfigContextManagerView(isPresented: .constant(true)).environment(store),
             width: 780, height: 540,
             label: "KubeconfigContextManagerView"
+        )
+
+        // State C2: Authentication failed (401 Unauthorized)
+        await store.selectContext(expired)
+        precondition(store.connectionState == .authenticationFailed, "expected .authenticationFailed for expired token")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (authenticationFailed)"
+        )
+
+        // State C3: Cluster unreachable (ECONNREFUSED)
+        await store.selectContext(unreachable)
+        precondition(store.connectionState == .unreachable && store.connectionDiagnostic?.category == .unreachable, "expected .unreachable for closed loopback port")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (unreachable ECONNREFUSED)"
+        )
+
+        // State C4: Transient 503 discovery -> retry reloadKubeconfig -> transient 503 list -> retry loadResources -> recovered browser + ready Read-only sidebar
+        await store.selectContext(flaky)
+        precondition(store.connectionState == .unreachable && store.connectionDiagnostic?.category == .unavailable, "expected transient 503 discovery unavailable state")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (transient 503)"
+        )
+
+        await store.reloadKubeconfig()
+        precondition(store.connectionState == .ready && store.connectionDiagnostic == nil, "reloadKubeconfig must recover flaky from .unreachable to .ready")
+        precondition(store.selectedContext?.name == "flaky", "flaky context must remain selected after retry recovery")
+        precondition(store.resourceListDiagnostic?.category == .unavailable, "expected transient 503 resourceListDiagnostic")
+        verifyOffscreenLayout(
+            ResourceBrowserView(
+                inspectorIsPresented: .constant(true),
+                destructiveConfirmation: .constant(false),
+                availableColumnWidth: 640
+            ).environment(store),
+            label: "ResourceBrowserView (transient 503 list diagnostic)"
+        )
+
+        await store.loadResources()
+        precondition(store.resourceListDiagnostic == nil, "retry loadResources must clear transient 503 resourceListDiagnostic")
+        precondition(store.resources.contains(where: { $0.name == "web-0" }), "expected web-0 after transient 503 list recovery")
+        precondition(store.connectionState == .ready && store.isReadOnly, "expected .ready state with Read-only active")
+        verifyOffscreenLayout(
+            ResourceBrowserView(
+                inspectorIsPresented: .constant(true),
+                destructiveConfirmation: .constant(false),
+                availableColumnWidth: 640
+            ).environment(store),
+            label: "ResourceBrowserView (recovered after 503 retry)"
+        )
+        verifyOffscreenLayout(
+            SidebarView(selectedResourceType: .constant(store.selectedResourceType), browseResources: {}).environment(store),
+            width: 220, height: 760,
+            label: "SidebarView (ready + read-only narrow)"
+        )
+        verifyOffscreenLayout(
+            SidebarView(selectedResourceType: .constant(store.selectedResourceType), browseResources: {}).environment(store),
+            width: 260, height: 760,
+            label: "SidebarView (ready + read-only)"
         )
 
         // State D: Restricted least-privilege persona in Read-only mode

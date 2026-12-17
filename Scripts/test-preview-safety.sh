@@ -121,11 +121,20 @@ if [ ! -f "$doc" ]; then
 else
   pass_test "Docs/LOCAL_PREVIEW_DEMO.md exists"
 
-  if grep -Eq 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable' "$doc"; then
-    fail_test "Docs/LOCAL_PREVIEW_DEMO.md contains NO quarantine/Gatekeeper bypass advice (xattr / com.apple.quarantine / spctl --master-disable)"
-  else
-    pass_test "Docs/LOCAL_PREVIEW_DEMO.md contains NO quarantine/Gatekeeper bypass advice"
-  fi
+  for hygiene_doc in \
+    "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
+    "$root/Docs/DISPOSABLE_KIND_TEST_PLAN.md" \
+    "$root/README.md" \
+    "$root/packaging/homebrew/k9k.rb.tmpl" \
+    "$root/.github/workflows/release.yml"
+  do
+    rel_doc="${hygiene_doc#"$root"/}"
+    if grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_doc"; then
+      fail_test "$rel_doc contains NO quarantine/Gatekeeper bypass advice"
+    else
+      pass_test "$rel_doc contains NO quarantine/Gatekeeper bypass advice"
+    fi
+  done
 
   # Check that Scripts/kind-down.sh does not appear as an unconditional setup step
   # before Scripts/kind-up.sh (teardown in the final cleanup section is allowed).
@@ -206,6 +215,9 @@ fi
 fresh_release="$scratch/fresh-preview-release"
 assert_ok "package-preview.sh --dry-run --configuration Release succeeds on fresh unique temp dir" \
   "$pkg" --dry-run --configuration Release "$fresh_release"
+
+assert_ok "package-preview.sh --dry-run --allow-dirty --configuration Release succeeds on fresh unique temp dir" \
+  "$pkg" --dry-run --allow-dirty --configuration Release "$scratch/fresh-preview-release-dirty"
 
 # =============================================================================
 # 3. Negative outdir / overwrite safety guards (--dry-run and non-dry-run)
@@ -299,6 +311,19 @@ check_pkg_contains "Signature=adhoc truthfulness check" 'Signature=adhoc'
 check_pkg_contains "Mach-O architecture consistency check" 'Mach-O.*expected_arch|app_arch.*arm64|helper_arch.*arm64'
 check_pkg_contains "clean zip unpack verification (ditto -x -k)" 'ditto -x -k'
 check_pkg_contains "archive sha256 verification (shasum -a 256 -c)" 'shasum -a 256 -c'
+check_pkg_contains "trap cleanup for temporary preview directories" 'trap[[:space:]]+cleanup_preview_tmp[[:space:]]+EXIT'
+
+if grep -Eq 'if[[:space:]]+!.*verify_app_bundle' "$pkg"; then
+  fail_test "package-preview.sh does NOT call verify_app_bundle inside 'if !' (would suppress set -e)"
+else
+  pass_test "package-preview.sh does NOT call verify_app_bundle inside 'if !' (preserves set -e)"
+fi
+
+if grep -q 'MACOSX_DEPLOYMENT_TARGET' "$root/Scripts/build-core.sh"; then
+  pass_test "Scripts/build-core.sh sets MACOSX_DEPLOYMENT_TARGET"
+else
+  fail_test "Scripts/build-core.sh sets MACOSX_DEPLOYMENT_TARGET"
+fi
 
 if grep -q -- '--verify-archive' "$pkg"; then
   assert_rejected "package-preview.sh --verify-archive rejects missing zip" \
@@ -313,6 +338,115 @@ if grep -q -- '--verify-archive' "$pkg"; then
   ditto -c -k "$scratch/empty-payload" "$scratch/no-app.zip"
   assert_rejected "package-preview.sh --verify-archive rejects zip missing K9k.app" \
     "$pkg" --verify-archive "$scratch/no-app.zip"
+
+  # Bad .sha256 digest
+  cp "$scratch/no-app.zip" "$scratch/bad-sha.zip"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  bad-sha.zip\n' > "$scratch/bad-sha.zip.sha256"
+  assert_rejected "package-preview.sh --verify-archive rejects mismatched .sha256 digest" \
+    "$pkg" --verify-archive "$scratch/bad-sha.zip"
+
+  # Mismatched filename in .sha256
+  cp "$scratch/no-app.zip" "$scratch/wrong-name.zip"
+  wrong_sha=$(shasum -a 256 "$scratch/wrong-name.zip" | awk '{print $1}')
+  printf '%s  other-archive.zip\n' "$wrong_sha" > "$scratch/wrong-name.zip.sha256"
+  assert_rejected "package-preview.sh --verify-archive rejects .sha256 with mismatched filename column" \
+    "$pkg" --verify-archive "$scratch/wrong-name.zip"
+
+  # Symlinked .sha256
+  cp "$scratch/no-app.zip" "$scratch/sym-sha.zip"
+  sym_sha=$(shasum -a 256 "$scratch/sym-sha.zip" | awk '{print $1}')
+  printf '%s  sym-sha.zip\n' "$sym_sha" > "$scratch/real-target.sha256"
+  ln -s "$scratch/real-target.sha256" "$scratch/sym-sha.zip.sha256"
+  assert_rejected "package-preview.sh --verify-archive rejects symlinked .sha256" \
+    "$pkg" --verify-archive "$scratch/sym-sha.zip"
+
+  # Tampered zip archive with invalid Info.plist (proves plutil -lint aborts under set -e)
+  bad_plist_stage="$scratch/tampered-bad-plist/K9k.app"
+  mkdir -p "$bad_plist_stage/Contents/MacOS" "$bad_plist_stage/Contents/Resources"
+  cp /usr/bin/true "$bad_plist_stage/Contents/MacOS/K9k"
+  cp /usr/bin/true "$bad_plist_stage/Contents/Resources/k9k-core"
+  chmod 755 "$bad_plist_stage/Contents/MacOS/K9k" "$bad_plist_stage/Contents/Resources/k9k-core"
+  printf 'not-a-valid-plist<<<\n' > "$bad_plist_stage/Contents/Info.plist"
+  ditto -c -k --keepParent --norsrc --noextattr "$bad_plist_stage" "$scratch/tampered-bad-plist.zip"
+  assert_rejected "package-preview.sh --verify-archive rejects tampered zip with invalid Info.plist" \
+    "$pkg" --verify-archive "$scratch/tampered-bad-plist.zip"
+
+  # Tampered zip archive with valid Info.plist but unsigned Mach-O binaries (proves codesign --verify aborts under set -e)
+  unsigned_stage="$scratch/tampered-unsigned/K9k.app"
+  mkdir -p "$unsigned_stage/Contents/MacOS" "$unsigned_stage/Contents/Resources"
+  cp /usr/bin/true "$unsigned_stage/Contents/MacOS/K9k"
+  cp /usr/bin/true "$unsigned_stage/Contents/Resources/k9k-core"
+  chmod 755 "$unsigned_stage/Contents/MacOS/K9k" "$unsigned_stage/Contents/Resources/k9k-core"
+  codesign --remove-signature "$unsigned_stage/Contents/MacOS/K9k" 2>/dev/null || true
+  codesign --remove-signature "$unsigned_stage/Contents/Resources/k9k-core" 2>/dev/null || true
+  cat > "$unsigned_stage/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.k9k.app</string>
+  <key>CFBundleExecutable</key><string>K9k</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+</dict>
+</plist>
+EOF
+  ditto -c -k --keepParent --norsrc --noextattr "$unsigned_stage" "$scratch/tampered-unsigned.zip"
+  assert_rejected "package-preview.sh --verify-archive rejects tampered zip with unsigned binaries" \
+    "$pkg" --verify-archive "$scratch/tampered-unsigned.zip"
+fi
+
+# =============================================================================
+# 5. Scripts/qualify-preview-archive.sh syntax, dry-run, and negative path guards
+# =============================================================================
+qual="$root/Scripts/qualify-preview-archive.sh"
+if [ -f "$qual" ] && sh -n "$qual"; then
+  pass_test "Scripts/qualify-preview-archive.sh passes POSIX sh -n syntax check"
+else
+  fail_test "Scripts/qualify-preview-archive.sh passes POSIX sh -n syntax check"
+fi
+
+assert_ok "qualify-preview-archive.sh --dry-run succeeds on synthetic archive path" \
+  sh "$qual" --dry-run "$scratch/sample-preview.zip"
+if grep -Fq '1. SHA-256' "$scratch/last.out" \
+  && grep -Fq '7. Full Swift' "$scratch/last.out" \
+  && grep -qi 'ad-hoc' "$scratch/last.out"; then
+  pass_test "qualify-preview-archive.sh --dry-run prints 7-gate plan and ad-hoc signing disclosure"
+else
+  fail_test "qualify-preview-archive.sh --dry-run prints 7-gate plan and ad-hoc signing disclosure"
+fi
+
+assert_ok "qualify-preview-archive.sh --dry-run accepts all optional qualification flags" \
+  sh "$qual" --dry-run --expect-arch arm64 --expect-vcs-rev deadbeef --require-clean-vcs --skip-swift-harnesses --allow-missing-sha256 "$scratch/sample-preview.zip"
+
+assert_rejected "qualify-preview-archive.sh --dry-run rejects missing archive argument" \
+  sh "$qual" --dry-run
+
+assert_rejected "qualify-preview-archive.sh --dry-run rejects explicit empty archive argument" \
+  sh "$qual" --dry-run ""
+
+assert_rejected "qualify-preview-archive.sh --dry-run rejects invalid --expect-arch" \
+  sh "$qual" --dry-run --expect-arch ppc64 "$scratch/sample-preview.zip"
+
+printf 'dummy-zip-target\n' > "$scratch/qual-target.zip"
+ln -s "$scratch/qual-target.zip" "$scratch/qual-sym.zip"
+assert_rejected "qualify-preview-archive.sh --dry-run rejects symlinked zip path" \
+  sh "$qual" --dry-run "$scratch/qual-sym.zip"
+
+printf '0000000000000000000000000000000000000000000000000000000000000000  qual-target.zip\n' > "$scratch/qual-real.sha256"
+ln -s "$scratch/qual-real.sha256" "$scratch/qual-target.zip.sha256"
+assert_rejected "qualify-preview-archive.sh --dry-run rejects symlinked .sha256 sidecar" \
+  sh "$qual" --dry-run "$scratch/qual-target.zip"
+
+assert_rejected "qualify-preview-archive.sh --dry-run rejects ~/.kube archive path" \
+  sh "$qual" --dry-run "$HOME/.kube/preview.zip"
+
+if grep -Eq 'if[[:space:]]+!.*gate_' "$qual"; then
+  fail_test "qualify-preview-archive.sh does NOT call gate functions inside 'if !' (would suppress set -e)"
+else
+  pass_test "qualify-preview-archive.sh does NOT call gate functions inside 'if !' (preserves set -e)"
 fi
 
 printf '\nPreview safety QA summary: %d passed, %d failed\n' "$passed" "$failed"
