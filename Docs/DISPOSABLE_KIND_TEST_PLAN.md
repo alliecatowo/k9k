@@ -35,6 +35,8 @@ Scripts/kind-down.sh --dry-run
 
 ## 3. Create & Seed Fresh Disposable Cluster
 
+On a shared Mac, override `K9K_KIND_CLUSTER` (unique `k9k-*` name), `K9K_KIND_DIR` (unique `.local/kind-*` dir), and `K9K_KIND_CONFIG` stored **outside** `$K9K_KIND_DIR` (so `Scripts/kind-down.sh`'s strict directory allowlist passes), and clear any proxy/`KUBERNETES_*`/`KUBECTL_*` variables before running:
+
 ```sh
 Scripts/kind-up.sh
 Scripts/kind-seed.sh
@@ -85,51 +87,59 @@ Scripts/kind-smoke.sh
 
 ## 5. Manual Native macOS GUI Checklist
 
-Launch the built Debug app inside a fresh isolated `HOME` with explicit disposable-only isolation:
+Launch the built Debug app inside a fresh isolated `HOME` with explicit disposable-only isolation. Invoke the bundle executable directly so macOS LaunchServices does not drop prefix environment variables:
 
 ```sh
 iso=$(mktemp -d "${TMPDIR:-/tmp}/k9k-gui-home.XXXXXX")
 mkdir -p "$iso/.config"
 
 # First-run onboarding check (no initial kubeconfig):
-HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
-  open -W -n DerivedData/Build/Products/Debug/K9k.app --args --disposable-only --read-only
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \
+  HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  DerivedData/Build/Products/Debug/K9k.app/Contents/MacOS/K9k --disposable-only --read-only
 
 # Or launch directly against the disposable personas kubeconfig:
-# HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
-#   open -W -n DerivedData/Build/Products/Debug/K9k.app \
-#   --args --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
+# env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+#   -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \
+#   HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+#   DerivedData/Build/Products/Debug/K9k.app/Contents/MacOS/K9k \
+#   --disposable-only --read-only --kubeconfig "${K9K_KIND_PERSONAS_KUBECONFIG:-$PWD/.local/kind-test/kubeconfig-personas.yaml}"
 ```
+
+*(If LaunchServices `open` activation is required, pass each variable via explicit `--env` flags — e.g. `open -W -n --env HOME="$iso" --env XDG_CONFIG_HOME="$iso/.config" --env KUBECONFIG="" --env K9K_DISPOSABLE_ONLY=1 DerivedData/Build/Products/Debug/K9k.app --args --disposable-only --read-only` — because plain shell prefix variables on `open` are not forwarded to `K9k.app`.)*
 
 Verify each workflow:
 
-1. **First-run missing kubeconfig**:
-   - Sidebar shows `No Cluster` / `Setup Required` and the **Disposable Session** badge (never `Connecting…` + `Connected`, and **Use Default Kubeconfig** is hidden).
-   - Workspace renders `OnboardingRecoveryView` with zero fallback to `~/.kube/config`.
-   - Press `⇧⌘O` or click **Choose Kubeconfig…** and select `.local/kind-test/kubeconfig-personas.yaml`.
+1. **First-run missing, malformed & blocked kubeconfig onboarding**:
+   - Sidebar shows `No Cluster` / `Setup Required` and the **Disposable Session** badge (never `Connecting…` + `Connected`).
+   - Workspace renders `OnboardingRecoveryView` with **Connect a Kubernetes Cluster**, the **Disposable-Only Session** banner, **Reload Kubeconfig**, and **Choose Kubeconfig…** (**Use Default Kubeconfig** is hidden and `~/.kube/config` is never read).
+   - Optionally load synthetic malformed YAML (`$iso/invalid.yaml` -> **Kubeconfig Could Not Be Loaded**, parse diagnostics inside collapsed **Technical Details**) and external-cluster YAML (`$iso/external.yaml` -> **Context Blocked by Disposable-Only Policy**), then press `⇧⌘O` (**Cluster → Choose Kubeconfig…**) and select `"${K9K_KIND_PERSONAS_KUBECONFIG:-.local/kind-test/kubeconfig-personas.yaml}"`.
 2. **Invalid context recovery (`⇧⌘C` Manage Contexts)**:
-   - Press `⇧⌘C` (**Manage Contexts…**), inspect `k9k-broken-ref` (or edit a temp copy inside `$iso/` to set `current-context: k9k-broken-ref`), and verify diagnostics show missing cluster/user reference names without endpoints/tokens while sibling contexts remain one-click selectable.
+   - Press `⇧⌘C` (**Cluster → Manage Contexts…**), inspect `k9k-broken-ref` (or edit a temp copy inside `$iso/` to set `current-context: k9k-broken-ref`), and verify diagnostics show missing cluster/user reference names without endpoints/tokens while sibling contexts remain one-click selectable.
 3. **Read-only context switching & namespace-scoped 403 recovery**:
-   - Enable **Read-only Mode** in toolbar Actions / Settings.
+   - Confirm **Read-only Mode** is active from `--read-only` (toggleable via **Cluster → Read-only Mode** `⌥⌘L`, toolbar **Resource Actions**, or Settings).
    - Switch to `k9k-ns-scoped` — switching succeeds while Read-only remains active.
-   - Inline banner explains cluster `list namespaces` was denied; K9k automatically scopes to `k9k-fixtures` and lists `web-*` Pods; inline banner notes `watch` permission denied.
-   - Switch namespace picker to `All Namespaces` -> inline `Permission Denied for Pod` view offers **Use Namespace “k9k-fixtures”**, **Enter Namespace…**, **Check Access…**, and **Retry**.
-   - Recover with one click back to `k9k-fixtures` (and test **Namespace → Enter Namespace…**).
+   - Inline banners explain cluster `list namespaces` was denied (**Cluster Namespace Listing Denied**; K9k automatically scopes to `k9k-fixtures` and lists `web-*` Pods) and live watch was denied (**Live Watch Permission Denied**).
+   - Switch namespace picker to `All Namespaces` -> inline `Permission Denied for Pod` view offers **Use Namespace “k9k-fixtures”**, **Enter Namespace…**, **Check Access…**, **Switch Context…**, and **Retry**.
+   - Recover with one click back to `k9k-fixtures` (and test toolbar **Namespace → Enter Namespace…** or menu bar **Cluster → Enter Namespace…** `⌥⌘N`).
 4. **Inspector recovery (`k9k-ns-scoped`)**:
-   - Click a `web-*` Pod -> Overview shows inline **Full Object Read Denied** (`get` pods) with **Check Access…** and **Retry Details** (no modal popup).
-   - Switch to **Events** tab -> shows **Events Access Denied** (never falsely says "No Events"), pauses polling, and **Check Access…** pre-fills `list v1/events` in `k9k-fixtures`.
-   - Switch to **Raw JSON** and **Metadata** tabs -> show clear inline recovery instead of empty placeholders.
+   - Click a `web-*` Pod -> Overview (`⌘1`) shows inline **Full Object Read Denied** (`get` pods) with **Retry Details**, **Check Access…**, and **Switch Context…** (no modal popup, raw error inside collapsed **Technical Details**).
+   - Switch to **Events** tab (`⌘2`) -> shows **Events Access Denied** (never falsely says "No Events"), pauses polling, and **Check Access…** pre-fills `list v1/events` in `k9k-fixtures`.
+   - Switch to **Raw JSON** (`⌘3`) and **Metadata** (`⌘4`) tabs -> show clear inline recovery instead of empty placeholders.
 5. **Logs recovery (`k9k-logs-denied` vs `k9k-rollout-readonly`)**:
-   - Switch to `k9k-logs-denied`, open **View Logs** on a `web-*` Pod -> inline **Pod Logs Access Denied** inside the log sheet with **Check Access…** pre-filled for `get v1/pods` subresource `log`.
-   - Switch to `k9k-rollout-readonly`, open **View Logs** -> toggle **Previous** (triggers **View Current Container Logs** recovery), then confirm live nginx logs stream cleanly.
-6. **Rollout history & rollback recovery (`k9k-ns-scoped` → `k9k-rollout-readonly` → `kind-k9k-test`)**:
-   - On `k9k-ns-scoped`, inspect `Deployment/web` -> **Load Revision History** shows inline `apps/v1` permission denial with **Check Access…**.
-   - On `k9k-rollout-readonly`, **Load Revision History** loads revision 2 (Active) and revision 1 (Inactive). Open revision 1 -> shows Read-only Mode notice; temporarily disable Read-only -> click **Roll Back…** and confirm the rollback confirmation dialog -> shows inline **Rollback Permission Denied** (`update` on `apps/v1/deployments`) with **Check Update Access…** and **Close**.
+   - Switch to `k9k-logs-denied` (e.g. via `⌘K` Command Palette), press `⌘L` (**Navigate → View Pod Logs**) or click toolbar **Resource Actions → View Logs** on a `web-*` Pod -> inline **Pod Logs Access Denied** inside the log sheet with **Check Access…** pre-filled for `get v1/pods` subresource `log`.
+   - Switch to `k9k-rollout-readonly`, open **View Pod Logs** (`⌘L`) -> toggle **Previous** (triggers **View Current Container Logs** recovery), confirm live nginx logs stream cleanly, filter lines via **Filter log lines** (click the field directly if macOS menu `⌘F` targets the background browser), and press `Esc` to clear/unfocus/close.
+6. **Rollout history & rollback recovery (`k9k-ns-scoped` → `k9k-rollout-readonly`)**:
+   - On `k9k-ns-scoped`, inspect `Deployment/web` -> **Load Revision History** shows inline `History: Permission Denied` with **Check Access…** (and `get apps/v1/deployments` inside collapsed **Technical Details** and the **Check Access…** prefill).
+   - On `k9k-rollout-readonly`, **Load Revision History** loads Revision 2 (`Active`) and Revision 1 (`Inactive`). Open **Revision 1** -> shows Read-only Mode notice; press `⌥⌘L` (**Cluster → Read-only Mode**) to temporarily disable Read-only -> click **Roll Back…** and confirm the rollback confirmation dialog -> shows inline **Rollback Permission Denied** (`update` on `apps/v1/deployments`) with **Check Update Access…** and collapsed **Technical Details** -> press `⌥⌘L` to re-enable Read-only Mode.
    - Verify switching between `Deployment/web` and `StatefulSet/database` resets revision history cleanly with no stale rows.
+7. **Back/forward navigation & Help (`⌘[` / `⌘]` / `⌘?`)**:
+   - Navigate between resource types in the current context (e.g., `Deployment` → `Service` → `Pod`), press `⌘[` (**Navigate → Go Back**) and `⌘]` (**Navigate → Go Forward**) to verify current-context history, then press `⌘?` (**Help → K9k Keyboard & Navigation Help**, sheet header **Navigation & Commands**) and `Esc` to close.
 
 ## 6. Teardown
 
-Remove your temporary isolated `HOME` directory when finished. If you created and own the disposable `k9k-test` cluster for this validation run and no longer need it, retire the cluster and isolated kubeconfig state with `Scripts/kind-down.sh`:
+Remove your temporary isolated `HOME` directory when finished. If you created and own the disposable cluster for this validation run and no longer need it, retire the cluster and isolated kubeconfig state with `Scripts/kind-down.sh` (using the same `K9K_KIND_CLUSTER`, `K9K_KIND_DIR`, `PATH`, and `DOCKER_HOST`, then remove any external `K9K_KIND_CONFIG` temp directory):
 
 ```sh
 rm -rf "$iso"

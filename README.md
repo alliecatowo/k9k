@@ -112,9 +112,11 @@ mise run cluster:seed
 mise run cluster:smoke
 iso=$(mktemp -d "${TMPDIR:-/tmp}/k9k-kind-home.XXXXXX")
 mkdir -p "$iso/.config"
-HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
-  open -W -n DerivedData/Build/Products/Debug/K9k.app \
-  --args --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \
+  HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  DerivedData/Build/Products/Debug/K9k.app/Contents/MacOS/K9k \
+  --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
 ```
 
 When finished, remove `"$iso"` and, if you created the disposable `k9k-test` cluster for this session, run `mise run cluster:destroy` to delete it and remove `.local/kind-test/`. See [DISPOSABLE_KIND_TEST_PLAN.md](Docs/DISPOSABLE_KIND_TEST_PLAN.md) for the full onboarding and permission-recovery test plan.
