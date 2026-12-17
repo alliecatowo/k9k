@@ -1,7 +1,8 @@
 #!/bin/sh
-# End-to-end isolated smoke suite for the next pass against a live disposable
-# Kind cluster. Drives k9k-core inside a fresh isolated HOME without ever
-# reading ~/.kube/config.
+# End-to-end isolated smoke suite against a disposable local Kind cluster.
+# Drives k9k-core sequentially with strict request-id matching and timeouts
+# inside a fresh isolated HOME (containing a decoy ~/.kube/config) without ever
+# reading real user kubeconfigs or printing secrets.
 # Usage: Scripts/kind-smoke.sh [--dry-run]
 set -eu
 
@@ -19,20 +20,42 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 k9k_assert_safe_kind_env
 
 helper="${K9K_CORE_PATH:-$root/Backend/bin/k9k-core}"
+driver="$root/Scripts/kind-smoke-driver.rb"
+timeout_sec="${K9K_SMOKE_TIMEOUT:-20}"
+
+case "$timeout_sec" in
+  ""|*[!0-9]*)
+    echo "K9K_SMOKE_TIMEOUT must be a positive integer number of seconds (got '$timeout_sec')." >&2
+    exit 1
+    ;;
+esac
+if [ "$timeout_sec" -le 0 ]; then
+  echo "K9K_SMOKE_TIMEOUT must be greater than zero." >&2
+  exit 1
+fi
+
+k9k_assert_regular_non_symlink "$driver" "kind-smoke driver"
+
+# Validate personas kubeconfig immediately if present, even in --dry-run, so
+# symlinked, remote, proxy, exec-auth, or ambiguous configs are rejected early.
+if [ -e "$K9K_KIND_PERSONAS_KUBECONFIG" ] || [ -L "$K9K_KIND_PERSONAS_KUBECONFIG" ]; then
+  k9k_validate_kubeconfig personas "$K9K_KIND_PERSONAS_KUBECONFIG"
+fi
 
 if [ "$dry_run" = "true" ]; then
-  echo "[dry-run] Would run isolated Kind smoke suite:"
-  echo "  helper:             $helper"
+  echo "[dry-run] Would run sequential isolated Kind smoke suite (timeout=${timeout_sec}s per request):"
+  echo "  helper:              $helper"
+  echo "  driver:              $driver"
   echo "  personas kubeconfig: $K9K_KIND_PERSONAS_KUBECONFIG"
   echo "  scenarios:"
-  echo "    1. First-run missing kubeconfig -> kubeconfig.status state=missing"
-  echo "    2. Malformed YAML kubeconfig -> kubeconfig.status state=invalid"
-  echo "    3. Reload to personas kubeconfig in Read-Only mode"
-  echo "    4. k9k-broken-ref -> context.inspect reports cluster/auth reference diagnostics"
-  echo "    5. k9k-ns-scoped -> namespace.list forbidden, cluster pods forbidden, k9k-fixtures pods OK, get/events/logs/rollout forbidden"
-  echo "    6. k9k-logs-denied -> pod get/events/rollout OK, pods/log forbidden"
-  echo "    7. k9k-rollout-readonly -> logs OK, rollout.history OK, rbac.check deployments update denied"
-  echo "    8. $K9K_KIND_CONTEXT -> discovery includes widgets.k9k.example.com, read-only blocks mutations"
+  echo "    1. First-run missing kubeconfig (with decoy isolated ~/.kube/config) -> state=missing, empty context.list"
+  echo "    2. Malformed YAML kubeconfig -> kubeconfig.reload state=invalid with diagnostics"
+  echo "    3. Enable Read-Only mode & reload disposable personas kubeconfig (5 contexts, zero secret output)"
+  echo "    4. k9k-broken-ref -> context.inspect reports cluster_reference_missing & auth_reference_missing"
+  echo "    5. k9k-ns-scoped -> namespace/cluster-pods/get/events/logs/rollout forbidden; k9k-fixtures pods & deployments OK"
+  echo "    6. k9k-logs-denied -> inspector resource.get/events & rollout.history OK; pods/log forbidden"
+  echo "    7. k9k-rollout-readonly -> actual pod logs stream OK, rollout.history OK, rbac.check deployments update denied"
+  echo "    8. $K9K_KIND_CONTEXT -> Widget CRD discovery/list OK; read-only blocks mutations on nonexistent sentinel targets"
   exit 0
 fi
 
@@ -40,64 +63,55 @@ if [ ! -f "$K9K_KIND_PERSONAS_KUBECONFIG" ]; then
   echo "Personas kubeconfig not found at $K9K_KIND_PERSONAS_KUBECONFIG. Run Scripts/kind-up.sh and Scripts/kind-seed.sh first." >&2
   exit 1
 fi
+k9k_validate_kubeconfig personas "$K9K_KIND_PERSONAS_KUBECONFIG"
+
+k9k_assert_regular_non_symlink "$helper" "k9k-core helper"
 if [ ! -x "$helper" ]; then
-  echo "Building k9k-core helper..."
-  "$root/Scripts/build-core.sh"
+  echo "k9k-core helper is not executable at $helper. Build it first with Scripts/build-core.sh (or set K9K_CORE_PATH)." >&2
+  exit 1
 fi
 
+umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-kind-smoke.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 
-mkdir -p "$scratch/home/.config"
+mkdir -p "$scratch/home/.config" "$scratch/home/.kube"
+
+# Synthetic decoy ~/.kube/config inside the isolated temporary HOME to prove
+# k9k-core never falls back to default user config when explicit KUBECONFIG is missing.
+cat > "$scratch/home/.kube/config" <<'EOF'
+apiVersion: v1
+kind: Config
+current-context: decoy-do-not-read
+clusters:
+  - name: decoy-cluster
+    cluster:
+      server: https://198.51.100.99:6443
+      certificate-authority-data: ZGVjb3ktY2EtZGF0YS1kby1ub3QtbGVhaw==
+users:
+  - name: decoy-user
+    user:
+      token: k9k-decoy-canary-token-do-not-read
+contexts:
+  - name: decoy-do-not-read
+    context:
+      cluster: decoy-cluster
+      user: decoy-user
+EOF
+chmod 600 "$scratch/home/.kube/config"
+
 cat > "$scratch/invalid.yaml" <<'EOF'
 apiVersion: v1
 clusters:
   - [unterminated
 EOF
+chmod 600 "$scratch/invalid.yaml"
 
-run_helper() {
-  kube_path="$1"
-  shift
-  printf '%s\n' "$@" \
-    | env HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" KUBECONFIG="$kube_path" \
-        "$helper" serve
-}
-
-# 1. Missing kubeconfig
-out_missing=$(run_helper "$scratch/missing.yaml" \
-  '{"version":1,"id":"s1","operation":"kubeconfig.status"}')
-printf '%s\n' "$out_missing" | grep -q '"state":"missing"'
-
-# 2. Invalid YAML kubeconfig
-out_invalid=$(run_helper "$scratch/invalid.yaml" \
-  '{"version":1,"id":"s2","operation":"kubeconfig.status"}')
-printf '%s\n' "$out_invalid" | grep -q '"state":"invalid"'
-
-# 3. Inspect broken reference context
-out_broken=$(run_helper "$K9K_KIND_PERSONAS_KUBECONFIG" \
-  '{"version":1,"id":"ro","operation":"policy.readOnly","params":{"enabled":true}}' \
-  '{"version":1,"id":"insp","operation":"context.inspect","params":{"name":"k9k-broken-ref"}}')
-printf '%s\n' "$out_broken" | grep -q '"cluster_reference_missing"'
-printf '%s\n' "$out_broken" | grep -q '"auth_reference_missing"'
-
-# 4. Namespace-scoped least-privilege persona (in read-only mode)
-out_ns=$(run_helper "$K9K_KIND_PERSONAS_KUBECONFIG" \
-  '{"version":1,"id":"ro","operation":"policy.readOnly","params":{"enabled":true}}' \
-  '{"version":1,"id":"sel","operation":"context.select","params":{"name":"k9k-ns-scoped"}}' \
-  '{"version":1,"id":"ns","operation":"namespace.list"}' \
-  '{"version":1,"id":"allpods","operation":"resource.listPage","params":{"gvr":"v1/pods","namespaced":true,"namespace":""}}' \
-  '{"version":1,"id":"nspods","operation":"resource.listPage","params":{"gvr":"v1/pods","namespaced":true,"namespace":"k9k-fixtures"}}')
-printf '%s\n' "$out_ns" | grep '"id":"ns"' | grep -q '"category":"forbidden"'
-printf '%s\n' "$out_ns" | grep '"id":"allpods"' | grep -q '"category":"forbidden"'
-printf '%s\n' "$out_ns" | grep '"id":"nspods"' | grep -q '"items":'
-
-# 5. Admin persona discovery + CRD + read-only mutation guard
-out_admin=$(run_helper "$K9K_KIND_PERSONAS_KUBECONFIG" \
-  '{"version":1,"id":"ro","operation":"policy.readOnly","params":{"enabled":true}}' \
-  "{\"version\":1,\"id\":\"sel\",\"operation\":\"context.select\",\"params\":{\"name\":\"$K9K_KIND_CONTEXT\"}}" \
-  '{"version":1,"id":"disc","operation":"discovery.list"}' \
-  '{"version":1,"id":"del","operation":"resource.delete","params":{"gvr":"v1/configmaps","namespaced":true,"namespace":"k9k-fixtures","name":"application-settings","confirm":true}}')
-printf '%s\n' "$out_admin" | grep '"id":"disc"' | grep -q '"resource":"widgets"'
-printf '%s\n' "$out_admin" | grep '"id":"del"' | grep -q '"code":"read_only"'
-
-echo "Disposable Kind smoke checks passed."
+ruby "$driver" \
+  --helper "$helper" \
+  --personas-kubeconfig "$K9K_KIND_PERSONAS_KUBECONFIG" \
+  --missing-kubeconfig "$scratch/missing.yaml" \
+  --invalid-kubeconfig "$scratch/invalid.yaml" \
+  --isolated-home "$scratch/home" \
+  --admin-context "$K9K_KIND_CONTEXT" \
+  --timeout "$timeout_sec"

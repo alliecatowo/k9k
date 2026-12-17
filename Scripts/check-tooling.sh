@@ -12,9 +12,12 @@ export HOME="$scratch/home"
 export XDG_CONFIG_HOME="$scratch/home/.config"
 export KUBECONFIG="$scratch/nonexistent-kubeconfig.yaml"
 
-# 1. POSIX shell syntax check for every script in Scripts/.
+# 1. POSIX shell and Ruby syntax checks for scripts in Scripts/.
 for script in "$root"/Scripts/*.sh; do
   sh -n "$script"
+done
+for rb_script in "$root"/Scripts/kind-*.rb; do
+  ruby -c "$rb_script" >/dev/null
 done
 
 # 2. Validate Homebrew cask template tokens, bundle identifier, and quarantine handling.
@@ -44,21 +47,15 @@ fi
 grep -q '^kind: Widget$' "$root/TestCluster/fixtures-custom-resources.yaml"
 
 # 5. Exercise dry-run mode of every disposable Kind script (zero cluster calls).
-"$root/Scripts/kind-up.sh" --dry-run >/dev/null
-"$root/Scripts/kind-seed.sh" --dry-run >/dev/null
-"$root/Scripts/kind-smoke.sh" --dry-run >/dev/null
-"$root/Scripts/kind-down.sh" --dry-run >/dev/null
+for kind_script in kind-up.sh kind-seed.sh kind-smoke.sh kind-down.sh; do
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u DOCKER_HOST \
+    K9K_KIND_DIR="$scratch/kind-dry-run" \
+    "$root/Scripts/$kind_script" --dry-run >/dev/null
+done
 
-# 6. Negative safety guards: kind scripts must REFUSE to target ~/.kube/config
-#    or any non-k9k cluster name.
-if K9K_KIND_KUBECONFIG="$HOME/.kube/config" "$root/Scripts/kind-up.sh" --dry-run >/dev/null 2>&1; then
-  echo "kind-up.sh failed to reject HOME/.kube/config" >&2
-  exit 1
-fi
-if K9K_KIND_CLUSTER="production" "$root/Scripts/kind-seed.sh" --dry-run >/dev/null 2>&1; then
-  echo "kind-seed.sh failed to reject non-k9k cluster name" >&2
-  exit 1
-fi
+# 6. Comprehensive offline disposable Kind negative-guard & smoke driver tests.
+"$root/Scripts/kind-tooling-test.sh" >/dev/null
 
 # 7. Release packager must reject malformed versions before starting any build.
 if "$root/Scripts/package-release.sh" "not-a-version" "$scratch/dist" >/dev/null 2>&1; then
