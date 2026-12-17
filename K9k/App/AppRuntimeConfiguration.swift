@@ -75,6 +75,18 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         )
     }
 
+    @MainActor private static var activePreferencesOverride: UserDefaults?
+
+    @MainActor
+    static func setActivePreferences(_ defaults: UserDefaults?) {
+        activePreferencesOverride = defaults
+    }
+
+    @MainActor
+    static var activePreferences: UserDefaults {
+        activePreferencesOverride ?? .standard
+    }
+
     func makeUserDefaults() -> UserDefaults {
         if let suite = ephemeralDefaultsSuiteName, let isolated = UserDefaults(suiteName: suite) {
             return isolated
@@ -89,28 +101,48 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
 
     /// Returns `true` when `rawPath` is safe to open under this configuration.
     /// Disposable-only mode rejects colon-delimited path lists and any path
-    /// that lexically or via symlink resolution falls inside `$HOME/.kube`.
-    func isPathPermitted(_ rawPath: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
+    /// that lexically or via symlink resolution falls inside either the
+    /// environment's `$HOME/.kube` or the real user account's `NSHomeDirectory()/.kube`.
+    func isPathPermitted(_ rawPath: String, homeDirectory: String? = nil) -> Bool {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(":") else { return false }
         guard isDisposableOnly else { return true }
         return !Self.isPathInsideUserKubeDirectory(trimmed, homeDirectory: homeDirectory)
     }
 
-    static func isPathInsideUserKubeDirectory(_ rawPath: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
-        let trimmedHome = homeDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHome.isEmpty else { return false }
+    static func isPathInsideUserKubeDirectory(_ rawPath: String, homeDirectory: String? = nil) -> Bool {
+        var resolvedHomes: [String] = []
+        if let explicit = homeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            resolvedHomes.append(explicit)
+        }
+        if let envHome = ProcessInfo.processInfo.environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
+            resolvedHomes.append(envHome)
+        }
+        let realHome = NSHomeDirectory().trimmingCharacters(in: .whitespacesAndNewlines)
 
         let expandedCandidate = (rawPath as NSString).expandingTildeInPath
         let lexicalCandidate = URL(fileURLWithPath: expandedCandidate).standardizedFileURL.path
         let canonicalCandidate = canonicalPath(for: expandedCandidate)
 
-        let lexicalUserKube = URL(fileURLWithPath: trimmedHome).appendingPathComponent(".kube").standardizedFileURL.path
-        let canonicalUserKube = canonicalPath(for: lexicalUserKube)
-
-        return isWithin(lexicalCandidate, directory: lexicalUserKube)
-            || isWithin(canonicalCandidate, directory: lexicalUserKube)
-            || isWithin(canonicalCandidate, directory: canonicalUserKube)
+        for home in Set(resolvedHomes) {
+            let lexicalUserKube = URL(fileURLWithPath: home).appendingPathComponent(".kube").standardizedFileURL.path
+            let canonicalUserKube = canonicalPath(for: lexicalUserKube)
+            if isWithin(lexicalCandidate, directory: lexicalUserKube)
+                || isWithin(canonicalCandidate, directory: lexicalUserKube)
+                || isWithin(canonicalCandidate, directory: canonicalUserKube) {
+                return true
+            }
+        }
+        // Also reject lexical/resolved paths targeting the account's real home ~/.kube
+        // without ever stat'ing or reading the real home directory on disk.
+        if !realHome.isEmpty {
+            let lexicalRealKube = URL(fileURLWithPath: realHome).appendingPathComponent(".kube").standardizedFileURL.path
+            if isWithin(lexicalCandidate, directory: lexicalRealKube)
+                || isWithin(canonicalCandidate, directory: lexicalRealKube) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isWithin(_ candidate: String, directory: String) -> Bool {

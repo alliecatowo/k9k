@@ -43,6 +43,7 @@ final class ClusterStore {
     private var terminationObserver: NSObjectProtocol?
 
     var isDisposableOnly: Bool { runtimeConfiguration.isDisposableOnly }
+    var preferencesStore: UserDefaults { defaults }
     var contexts: [KubeContext] = []
     var kubeconfigStatus: KubeconfigStatus?
     var explicitKubeconfigPath: String?
@@ -210,8 +211,10 @@ final class ClusterStore {
         self.isReadOnly = configuration.initialReadOnlyOverride ?? defaults.bool(forKey: "k9k.readOnly")
         self.isInitializing = false
 
-        // Publish disposable-only and initial read-only policies before any of
-        // this store's or a secondary sheet's CoreClient can launch.
+        // Publish disposable-only, isolated preferences, and initial read-only
+        // policies before any of this store's or a secondary sheet's CoreClient
+        // or preference helper can launch.
+        AppRuntimeConfiguration.setActivePreferences(defaults)
         CoreClient.setApplicationDisposableOnly(configuration.isDisposableOnly)
         CoreClient.setApplicationReadOnlyPolicy(isReadOnly)
         client.onEvent = { [weak self] envelope in self?.apply(event: envelope) }

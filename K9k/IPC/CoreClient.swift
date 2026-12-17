@@ -35,9 +35,13 @@ final class CoreClient {
     // same policy as the main ClusterStore client before it can do anything
     // else. Keep the desired value in this app-wide actor-isolated state,
     // rather than trusting each feature view to remember a setup request.
-    private static var applicationReadOnlyPolicy = UserDefaults.standard.bool(forKey: "k9k.readOnly")
+    private static var applicationReadOnlyPolicy: Bool = {
+        let config = AppRuntimeConfiguration.fromProcess()
+        if let override = config.initialReadOnlyOverride { return override }
+        return config.isDisposableOnly ? false : UserDefaults.standard.bool(forKey: "k9k.readOnly")
+    }()
     private static var applicationPolicyGeneration: UInt64 = 0
-    private static var applicationDisposableOnly = false
+    private static var applicationDisposableOnly = AppRuntimeConfiguration.fromProcess().isDisposableOnly
     // Explicit kubeconfig override and active context are synchronized across
     // primary, secondary, and relaunched helpers just like read-only policy, so
     // secondary sheets never read from a stale or default user context.
@@ -115,15 +119,21 @@ final class CoreClient {
         if Self.applicationDisposableOnly {
             var environment = ProcessInfo.processInfo.environment
             environment["K9K_DISPOSABLE_ONLY"] = "1"
+            for blocked in [
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy",
+                "KUBERNETES_MASTER", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT",
+                "K9S_CONFIG_DIR",
+            ] {
+                environment.removeValue(forKey: blocked)
+            }
+            for key in Array(environment.keys) where key.lowercased().hasPrefix("kubectl_") {
+                environment.removeValue(forKey: key)
+            }
             if let envKubeconfig = environment["KUBECONFIG"], !envKubeconfig.isEmpty {
-                let allowedEntries = envKubeconfig
-                    .split(separator: ":")
-                    .map(String.init)
-                    .filter { !AppRuntimeConfiguration.isPathInsideUserKubeDirectory($0) }
-                if allowedEntries.isEmpty {
+                let disposableBoundary = AppRuntimeConfiguration.disposable()
+                if !disposableBoundary.isPathPermitted(envKubeconfig) {
                     environment.removeValue(forKey: "KUBECONFIG")
-                } else {
-                    environment["KUBECONFIG"] = allowedEntries.joined(separator: ":")
                 }
             }
             newProcess.environment = environment

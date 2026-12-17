@@ -3,12 +3,15 @@ package kube
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/k9k-app/k9k/backend/internal/api"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -96,6 +99,74 @@ func validateDisposableRules(rules *clientcmd.ClientConfigLoadingRules) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// validateDisposableClientConfig ensures disposable-only mode can never open a
+// network connection to an external cluster, invoke an exec credential plugin,
+// read external credential/CA files, impersonate another identity, or route
+// traffic through a proxy. Only explicit loopback HTTPS endpoints (127.0.0.1
+// or ::1) are permitted.
+func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string, restConfig *rest.Config) error {
+	if !isDisposableOnlyMode() {
+		return nil
+	}
+	effectiveContext := strings.TrimSpace(contextName)
+	if effectiveContext == "" && raw != nil {
+		effectiveContext = strings.TrimSpace(raw.CurrentContext)
+	}
+	if raw != nil && effectiveContext != "" {
+		ctxEntry, exists := raw.Contexts[effectiveContext]
+		if !exists || ctxEntry == nil {
+			return fmt.Errorf("%w: disposable-only context %q is not defined", api.ErrContextInvalid, effectiveContext)
+		}
+		clusterEntry, hasCluster := raw.Clusters[ctxEntry.Cluster]
+		if !hasCluster || clusterEntry == nil {
+			return fmt.Errorf("%w: disposable-only context %q references missing cluster %q", api.ErrContextInvalid, effectiveContext, ctxEntry.Cluster)
+		}
+		if strings.TrimSpace(clusterEntry.ProxyURL) != "" {
+			return fmt.Errorf("%w: disposable-only mode prohibits cluster proxy-url overrides", api.ErrContextInvalid)
+		}
+		if strings.TrimSpace(clusterEntry.CertificateAuthority) != "" {
+			return fmt.Errorf("%w: disposable-only mode prohibits external certificate-authority file paths", api.ErrContextInvalid)
+		}
+		if ctxEntry.AuthInfo != "" {
+			authInfo, hasAuth := raw.AuthInfos[ctxEntry.AuthInfo]
+			if !hasAuth || authInfo == nil {
+				return fmt.Errorf("%w: disposable-only context %q references missing user %q", api.ErrContextInvalid, effectiveContext, ctxEntry.AuthInfo)
+			}
+			if authInfo.Exec != nil {
+				return fmt.Errorf("%w: disposable-only mode prohibits exec authentication plugins", api.ErrContextInvalid)
+			}
+			if authInfo.AuthProvider != nil {
+				return fmt.Errorf("%w: disposable-only mode prohibits auth-provider plugins", api.ErrContextInvalid)
+			}
+			if strings.TrimSpace(authInfo.Impersonate) != "" || strings.TrimSpace(authInfo.ImpersonateUID) != "" || len(authInfo.ImpersonateGroups) > 0 || len(authInfo.ImpersonateUserExtra) > 0 {
+				return fmt.Errorf("%w: disposable-only mode prohibits user impersonation", api.ErrContextInvalid)
+			}
+			if strings.TrimSpace(authInfo.TokenFile) != "" || strings.TrimSpace(authInfo.ClientCertificate) != "" || strings.TrimSpace(authInfo.ClientKey) != "" {
+				return fmt.Errorf("%w: disposable-only mode prohibits external credential file paths", api.ErrContextInvalid)
+			}
+		}
+	}
+
+	if restConfig == nil {
+		return fmt.Errorf("%w: disposable-only mode requires a valid loopback cluster endpoint", api.ErrContextInvalid)
+	}
+	parsed, err := url.Parse(strings.TrimSpace(restConfig.Host))
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return fmt.Errorf("%w: disposable-only mode only permits explicit loopback HTTPS endpoints (127.0.0.1 or ::1)", api.ErrContextInvalid)
+	}
+	host := parsed.Hostname()
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%w: disposable-only mode refuses non-loopback cluster endpoint; only explicit 127.0.0.1 or ::1 HTTPS endpoints are permitted", api.ErrContextInvalid)
+	}
+	if parsed.Port() == "" {
+		return fmt.Errorf("%w: disposable-only mode requires an explicit loopback port", api.ErrContextInvalid)
+	}
+	// Never route disposable loopback requests through environment proxies.
+	restConfig.Proxy = nil
 	return nil
 }
 
@@ -340,6 +411,18 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 	status.State = "invalid_current_context"
 	status.Error = fmt.Sprintf("Current context %q could not be loaded.", raw.CurrentContext)
 	status.Diagnostics = append(status.Diagnostics, contextStructuralDiagnostics(&raw, raw.CurrentContext)...)
+	if isDisposableOnlyMode() && len(status.Diagnostics) == 0 {
+		if config != nil {
+			if restConfig, err := config.ClientConfig(); err == nil {
+				if dispErr := validateDisposableClientConfig(&raw, raw.CurrentContext, restConfig); dispErr != nil {
+					status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
+						"disposable_policy_blocked", "error",
+						dispErr.Error(),
+					))
+				}
+			}
+		}
+	}
 	if len(status.Diagnostics) == 0 {
 		status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
 			"client_config_invalid", "error",

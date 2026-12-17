@@ -20,6 +20,7 @@ struct K9kApp: App {
             K9kRootView()
                 .environment(store)
                 .environment(commandRouter)
+                .defaultAppStorage(store.preferencesStore)
                 .background(WindowSizeConfigurator(preferredMinimumSize: Self.preferredWorkspaceSize))
         }
         .defaultSize(width: WorkspaceGeometry.defaultWindowWidth, height: 800)
@@ -30,6 +31,7 @@ struct K9kApp: App {
         Settings {
             SettingsView()
                 .environment(store)
+                .defaultAppStorage(store.preferencesStore)
         }
     }
 }

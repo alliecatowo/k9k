@@ -84,6 +84,21 @@ func (c *Cluster) reload(selected string) error {
 		}
 		return err
 	}
+	if isDisposableOnlyMode() {
+		raw, rawErr := config.RawConfig()
+		if rawErr != nil {
+			if c.config == nil {
+				c.config, c.context = config, ""
+			}
+			return fmt.Errorf("%w: %v", api.ErrContextInvalid, rawErr)
+		}
+		if dispErr := validateDisposableClientConfig(&raw, selected, restConfig); dispErr != nil {
+			if c.config == nil {
+				c.config, c.context = config, ""
+			}
+			return dispErr
+		}
+	}
 	dyn, err := dynamic.NewForConfig(restConfig)
 	if err != nil {
 		return err

@@ -31,6 +31,27 @@ struct OnboardingRecoveryTests {
         let invalidPath = scratch.appendingPathComponent("invalid.yaml")
         try "apiVersion: v1\nclusters:\n  - [unterminated\n".write(to: invalidPath, atomically: true, encoding: .utf8)
 
+        let externalClusterPath = scratch.appendingPathComponent("external-prod.yaml")
+        let externalClusterYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: prod-external
+        clusters:
+          - name: prod-external
+            cluster:
+              server: https://api.prod.example.com:6443
+        users:
+          - name: prod-user
+            user:
+              token: synthetic-token
+        contexts:
+          - name: prod-external
+            context:
+              cluster: prod-external
+              user: prod-user
+        """
+        try externalClusterYAML.write(to: externalClusterPath, atomically: true, encoding: .utf8)
+
         let multiPersonaPath = scratch.appendingPathComponent("multi-persona.yaml")
         let multiPersonaYAML = """
         apiVersion: v1
@@ -85,7 +106,9 @@ struct OnboardingRecoveryTests {
 
         // Record UserDefaults.standard baseline so we verify disposable mode never writes to it.
         let sentinelKey = "k9k.selectedNamespace"
+        let scanPrefKey = "k9k.imageScanConfiguration.v1"
         let standardBefore = UserDefaults.standard.object(forKey: sentinelKey) as? String
+        let standardScanBefore = UserDefaults.standard.data(forKey: scanPrefKey)
 
         let config = AppRuntimeConfiguration.disposable(initialReadOnly: false)
         precondition(!config.isPathPermitted(decoyUserKubePath, homeDirectory: isoHome), "disposable config must reject HOME/.kube/config")
@@ -120,6 +143,22 @@ struct OnboardingRecoveryTests {
         precondition(store.kubeconfigStatus?.state == "invalid", "expected invalid status")
         precondition(store.kubeconfigStatus?.diagnostics.isEmpty == false, "invalid kubeconfig must carry diagnostics")
         precondition(store.selectedContext == nil, "invalid kubeconfig must keep selectedContext nil")
+
+        // 2b. External (non-loopback) cluster must be blocked before any connection attempt in disposable-only mode
+        await store.reloadKubeconfig(path: externalClusterPath.path)
+        precondition(store.connectionState == .invalidContext, "external cluster in disposable mode must be blocked as .invalidContext, got \(store.connectionState)")
+        precondition(store.selectedContext == nil, "blocked external cluster must not select a context")
+        precondition(
+            store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true,
+            "blocked external cluster must emit disposable_policy_blocked diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
+        )
+        if let prodExternal = store.contexts.first(where: { $0.name == "prod-external" }) {
+            await store.selectContext(prodExternal)
+            precondition(store.connectionState != .ready && store.selectedContext == nil, "explicitly selecting external context must stay disconnected")
+            precondition(store.contextSelectionError != nil, "selecting external context must surface inline error")
+        } else {
+            fatalError("expected prod-external context entry in parsed kubeconfig")
+        }
 
         // 3. Unset current-context with selectable contexts
         await store.reloadKubeconfig(path: multiPersonaPath.path)
@@ -297,8 +336,12 @@ struct OnboardingRecoveryTests {
         let secondaryNamespaces = nsEnvelope.result?.arrayValue?.compactMap(\.stringValue) ?? []
         precondition(secondaryNamespaces.contains("team-a"), "secondary CoreClient must inherit explicit kubeconfig + admin context, got \(secondaryNamespaces)")
 
-        // 11. Verify disposable-only mode never mutated personal UserDefaults.standard!
+        // 11. Verify disposable-only mode never mutated personal UserDefaults.standard (including ImageScanPreferences)!
+        ImageScanPreferences.save(ImageScanConfiguration(executablePath: "/usr/bin/true", argumentTemplate: "{{image}}", reportFormat: .raw))
+        precondition(ImageScanPreferences.load().executablePath == "/usr/bin/true", "disposable ImageScanPreferences must round-trip in ephemeral suite")
         let standardAfter = UserDefaults.standard.object(forKey: sentinelKey) as? String
+        let standardScanAfter = UserDefaults.standard.data(forKey: scanPrefKey)
         precondition(standardBefore == standardAfter, "disposable-only session mutated UserDefaults.standard!")
+        precondition(standardScanBefore == standardScanAfter, "disposable-only ImageScanPreferences mutated UserDefaults.standard!")
     }
 }

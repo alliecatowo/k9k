@@ -78,6 +78,7 @@ xcrun swiftc \
   "$root/K9k/Models/EffectiveRBACModels.swift" \
   "$root/K9k/Models/SavedResourceQuery.swift" \
   "$root/K9k/Models/K9sViewColumns.swift" \
+  "$root/K9k/Models/ImageScanConfiguration.swift" \
   "$root/K9k/IPC/CoreClient.swift" \
   "$root/K9k/Services/ClusterStore.swift" \
   "$root/IntegrationTests/OnboardingRecoveryTests.swift" \

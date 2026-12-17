@@ -274,6 +274,120 @@ func TestDisposableOnlyModeRefusesDefaultAndUserKubePaths(t *testing.T) {
 	if ready.State != "ready" || ready.ActiveContext != "kind-k9k-test" {
 		t.Fatalf("disposable ready status = %#v", ready)
 	}
+
+	// Verify disposable-only mode refuses external/non-loopback endpoints,
+	// proxy-url, exec auth, auth-provider, impersonation, and external cert/token files.
+	disallowedCases := []struct {
+		name string
+		cfg  clientcmdapi.Config
+	}{
+		{
+			name: "remote-dns",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "ext",
+				Contexts:       map[string]*clientcmdapi.Context{"ext": {Cluster: "ext", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"ext": {Server: "https://api.prod.example.com:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok"}},
+			},
+		},
+		{
+			name: "lan-ip",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "lan",
+				Contexts:       map[string]*clientcmdapi.Context{"lan": {Cluster: "lan", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"lan": {Server: "https://10.0.0.15:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok"}},
+			},
+		},
+		{
+			name: "localhost-hostname",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "lh",
+				Contexts:       map[string]*clientcmdapi.Context{"lh": {Cluster: "lh", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"lh": {Server: "https://localhost:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok"}},
+			},
+		},
+		{
+			name: "http-loopback",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "http",
+				Contexts:       map[string]*clientcmdapi.Context{"http": {Cluster: "http", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"http": {Server: "http://127.0.0.1:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok"}},
+			},
+		},
+		{
+			name: "proxy-url",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "prx",
+				Contexts:       map[string]*clientcmdapi.Context{"prx": {Cluster: "prx", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"prx": {Server: "https://127.0.0.1:6443", ProxyURL: "http://127.0.0.1:8888"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok"}},
+			},
+		},
+		{
+			name: "exec-auth",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "exec",
+				Contexts:       map[string]*clientcmdapi.Context{"exec": {Cluster: "c", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"c": {Server: "https://127.0.0.1:6443"}},
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"u": {Exec: &clientcmdapi.ExecConfig{APIVersion: "client.authentication.k8s.io/v1beta1", Command: "/bin/echo"}},
+				},
+			},
+		},
+		{
+			name: "impersonate",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "imp",
+				Contexts:       map[string]*clientcmdapi.Context{"imp": {Cluster: "c", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"c": {Server: "https://127.0.0.1:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {Token: "tok", Impersonate: "system:admin"}},
+			},
+		},
+		{
+			name: "external-token-file",
+			cfg: clientcmdapi.Config{
+				CurrentContext: "tf",
+				Contexts:       map[string]*clientcmdapi.Context{"tf": {Cluster: "c", AuthInfo: "u"}},
+				Clusters:       map[string]*clientcmdapi.Cluster{"c": {Server: "https://127.0.0.1:6443"}},
+				AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u": {TokenFile: "/tmp/external-token"}},
+			},
+		},
+	}
+
+	for _, tc := range disallowedCases {
+		badPath := filepath.Join(t.TempDir(), tc.name+".yaml")
+		if err := clientcmd.WriteToFile(tc.cfg, badPath); err != nil {
+			t.Fatal(err)
+		}
+		badStatus, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: badPath})
+		if err != nil {
+			t.Fatalf("%s: ReloadKubeconfig error = %v", tc.name, err)
+		}
+		if badStatus.State != "invalid_current_context" || badStatus.ActiveContext != "" {
+			t.Fatalf("%s: expected invalid_current_context with no active client, got %#v", tc.name, badStatus)
+		}
+		if err := cluster.SelectContext(tc.cfg.CurrentContext); err == nil {
+			t.Fatalf("%s: SelectContext unexpectedly succeeded in disposable-only mode", tc.name)
+		}
+	}
+
+	// Explicit IPv6 loopback HTTPS remains allowed in disposable-only mode.
+	ipv6Path := filepath.Join(t.TempDir(), "ipv6-disposable.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "kind-k9k-ipv6",
+		Contexts:       map[string]*clientcmdapi.Context{"kind-k9k-ipv6": {Cluster: "c6", AuthInfo: "u6"}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"c6": {Server: "https://[::1]:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u6": {Token: "tok6"}},
+	}, ipv6Path); err != nil {
+		t.Fatal(err)
+	}
+	ipv6Status, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: ipv6Path})
+	if err != nil || ipv6Status.State != "ready" || ipv6Status.ActiveContext != "kind-k9k-ipv6" {
+		t.Fatalf("ipv6 loopback disposable status = %#v err=%v, want ready", ipv6Status, err)
+	}
 }
 
 func TestContextMutationsWorkWhenConfigIsNilAfterUnsetReload(t *testing.T) {
