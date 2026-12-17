@@ -48,6 +48,10 @@ run = "Scripts/test-core-client-policy.sh"
 description = "Test first-run kubeconfig onboarding and permission-error recovery"
 run = "Scripts/test-onboarding-recovery.sh"
 
+[tasks.test-macos-ui-harness]
+description = "Test headless macOS SwiftUI views, keyboard palette, and disposable-only isolation"
+run = "Scripts/test-macos-ui-harness.sh"
+
 [tasks.test-workspace-geometry]
 description = "Test native three-column workspace geometry"
 run = "Scripts/check-workspace-geometry.sh"
@@ -58,7 +62,7 @@ run = "Scripts/check-tooling.sh"
 
 [tasks.test]
 description = "Run K9k unit tests"
-run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-onboarding-recovery && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
+run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
 
 [tasks.format]
 description = "Format Go sources"

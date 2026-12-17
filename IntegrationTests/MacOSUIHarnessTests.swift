@@ -1,0 +1,341 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+/// Real macOS headless SwiftUI + AppKit integration harness exercising K9k's
+/// actual views, `WorkspaceCommandRouter`, `CommandPaletteMatcher`,
+/// `AppRuntimeConfiguration`, `ClusterStore`, and real `k9k-core` against a
+/// local loopback TLS fake Kubernetes API server inside an isolated HOME.
+///
+/// Safety guarantees:
+/// - Runs with `NSApplication.shared.setActivationPolicy(.prohibited)` and
+///   asserts zero windows are ever created or shown.
+/// - Uses explicit disposable-only configuration (`AppRuntimeConfiguration.disposable`)
+///   so `UserDefaults.standard` and `$HOME/.kube/config` are never read or modified.
+@main
+struct MacOSUIHarnessTests {
+    static func main() async throws {
+        guard let serverURL = ProcessInfo.processInfo.environment["K9K_TEST_SERVER_URL"], !serverURL.isEmpty else {
+            fatalError("K9K_TEST_SERVER_URL is required")
+        }
+        guard let scratchPath = ProcessInfo.processInfo.environment["K9K_TEST_SCRATCH"], !scratchPath.isEmpty else {
+            fatalError("K9K_TEST_SCRATCH is required")
+        }
+        let scratch = URL(fileURLWithPath: scratchPath, isDirectory: true)
+        try await runAll(serverURL: serverURL, scratch: scratch)
+        print("MacOSUIHarnessTests passed")
+    }
+
+    @MainActor
+    private static func verifyOffscreenLayout<V: View>(_ view: V, width: CGFloat = 1100, height: CGFloat = 760, label: String) {
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        precondition(size.width.isFinite && size.height.isFinite, "\(label): non-finite fittingSize \(size)")
+        precondition(NSApplication.shared.windows.isEmpty, "\(label): harness unexpectedly opened a window")
+    }
+
+    @MainActor
+    private static func runAll(serverURL: String, scratch: URL) async throws {
+        // Initialize AppKit headlessly with prohibited activation policy so no
+        // Dock icon, menu bar takeover, or visible window can ever appear.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        precondition(app.windows.isEmpty, "expected zero windows at harness start")
+
+        // 1. Test explicit disposable-only runtime configuration parsing & path guards.
+        let isoHome = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let parsedCLI = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--disposable-only", "--kubeconfig", "/tmp/k9k-preview.yaml", "--read-only"]
+        )
+        precondition(parsedCLI.isDisposableOnly, "--disposable-only flag not parsed")
+        precondition(parsedCLI.initialKubeconfigPath == "/tmp/k9k-preview.yaml", "--kubeconfig flag not parsed")
+        precondition(parsedCLI.initialReadOnlyOverride == true, "--read-only flag not parsed")
+        precondition(parsedCLI.ephemeralDefaultsSuiteName != nil, "disposable config must allocate ephemeral defaults suite")
+        parsedCLI.cleanupEphemeralDefaults()
+
+        let parsedEnv = AppRuntimeConfiguration.fromProcess(
+            environment: [
+                "K9K_DISPOSABLE_ONLY": "1",
+                "K9K_DISPOSABLE_KUBECONFIG": "/tmp/env-preview.yaml",
+                "K9K_INITIAL_READ_ONLY": "0",
+            ],
+            arguments: ["K9k"]
+        )
+        precondition(parsedEnv.isDisposableOnly && parsedEnv.initialKubeconfigPath == "/tmp/env-preview.yaml" && parsedEnv.initialReadOnlyOverride == false, "env disposable config parsing failed")
+        precondition(!parsedEnv.isPathPermitted("\(isoHome)/.kube/config", homeDirectory: isoHome), "must reject HOME/.kube/config")
+        precondition(!parsedEnv.isPathPermitted("\(isoHome)/.config/../.kube/config", homeDirectory: isoHome), "must reject .. traversal into HOME/.kube")
+        precondition(!parsedEnv.isPathPermitted("/tmp/a.yaml:/tmp/b.yaml", homeDirectory: isoHome), "must reject colon-delimited path list")
+        parsedEnv.cleanupEphemeralDefaults()
+
+        // 2. Test WorkspaceCommandRouter command dispatch & single-consumption semantics.
+        let router = WorkspaceCommandRouter()
+        precondition(router.pendingCommand == nil && router.dispatchCount == 0, "router should start empty")
+        router.send(.selectInspectorSection(.events))
+        precondition(router.dispatchCount == 1 && router.consume() == .selectInspectorSection(.events), "router command mismatch")
+        precondition(router.consume() == nil, "consumed command must clear")
+        router.send(.openLogs)
+        precondition(router.dispatchCount == 2 && router.consume() == .openLogs, "second command mismatch")
+
+        // 3. Test CommandPaletteMatcher keyboard search across contexts, namespaces, actions, and resources.
+        let samplePods = ResourceType(group: "", version: "v1", resource: "pods", kind: "Pod", namespaced: true, shortNames: ["po"])
+        let sampleDeploys = ResourceType(group: "apps", version: "v1", resource: "deployments", kind: "Deployment", namespaced: true, shortNames: ["deploy"])
+        let sampleContexts = [
+            KubeContext(name: "restricted", cluster: "local-fake", user: "restricted-user", namespace: "team-a", active: true),
+            KubeContext(name: "admin", cluster: "local-fake", user: "admin-user", namespace: "team-a", active: false),
+        ]
+        let defaultMatches = CommandPaletteMatcher.matches(
+            query: "", contexts: sampleContexts, activeContextID: "restricted", isConnected: true,
+            namespaces: ["All Namespaces", "team-a"], selectedNamespace: "team-a",
+            isReadOnly: true, isPodSelected: true, canNavigateBack: true, canNavigateForward: false,
+            recentNavigation: [], discoveredResources: [samplePods, sampleDeploys], k9sAliases: [], resolveAlias: { _ in nil }
+        )
+        precondition(Set(defaultMatches.map(\.id)).count == defaultMatches.count, "command palette IDs must be unique")
+        precondition(defaultMatches.contains(where: { $0.destination == .viewLogs }), "pod selection must surface View Pod Logs in palette")
+        precondition(defaultMatches.contains(where: { $0.destination == .toggleReadOnly && $0.title == "Disable Read-only Mode" }), "read-only toggle label must reflect current state")
+
+        let ctxMatches = CommandPaletteMatcher.matches(
+            query: "admin", contexts: sampleContexts, activeContextID: "restricted", isConnected: true,
+            namespaces: ["All Namespaces", "team-a"], selectedNamespace: "team-a",
+            isReadOnly: true, isPodSelected: false, canNavigateBack: false, canNavigateForward: false,
+            recentNavigation: [], discoveredResources: [samplePods], k9sAliases: [], resolveAlias: { _ in nil }
+        )
+        precondition(ctxMatches.contains(where: { $0.id == "ctx:admin" }), "query 'admin' must surface Context: admin")
+
+        let nsMatches = CommandPaletteMatcher.matches(
+            query: "team-a", contexts: sampleContexts, activeContextID: "restricted", isConnected: true,
+            namespaces: ["All Namespaces", "team-a"], selectedNamespace: "All Namespaces",
+            isReadOnly: false, isPodSelected: false, canNavigateBack: false, canNavigateForward: false,
+            recentNavigation: [], discoveredResources: [samplePods], k9sAliases: [], resolveAlias: { _ in nil }
+        )
+        precondition(nsMatches.contains(where: { $0.destination == .namespace("team-a") }), "query 'team-a' must surface Namespace: team-a")
+
+        // 4. Live offline store + real k9k-core + real SwiftUI view layout verification.
+        let invalidPath = scratch.appendingPathComponent("invalid.yaml")
+        try "apiVersion: v1\nclusters:\n  - [unterminated\n".write(to: invalidPath, atomically: true, encoding: .utf8)
+
+        let multiPersonaPath = scratch.appendingPathComponent("multi-persona.yaml")
+        let multiPersonaYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: ""
+        clusters:
+          - name: local-fake
+            cluster:
+              server: \(serverURL)
+              insecure-skip-tls-verify: true
+        users:
+          - name: restricted-user
+            user:
+              token: restricted-token
+          - name: admin-user
+            user:
+              token: admin-token
+        contexts:
+          - name: restricted
+            context:
+              cluster: local-fake
+              user: restricted-user
+              namespace: team-a
+          - name: admin
+            context:
+              cluster: local-fake
+              user: admin-user
+              namespace: team-a
+          - name: broken-ref
+            context:
+              cluster: missing-cluster
+              user: missing-user
+              namespace: team-a
+        """
+        try multiPersonaYAML.write(to: multiPersonaPath, atomically: true, encoding: .utf8)
+
+        let standardReadOnlyBefore = UserDefaults.standard.object(forKey: "k9k.readOnly") as? Bool
+        let config = AppRuntimeConfiguration.disposable(initialReadOnly: true)
+        let store = ClusterStore(configuration: config)
+        defer { store.shutdown() }
+
+        // State A: First-run missing kubeconfig in disposable-only mode
+        await store.connect()
+        precondition(store.connectionState == .needsKubeconfig && store.isDisposableOnly && store.isReadOnly, "disposable missing initial state mismatch")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (missing/disposable)"
+        )
+        verifyOffscreenLayout(
+            SidebarView(selectedResourceType: .constant(store.selectedResourceType), browseResources: {}).environment(store),
+            width: 260, height: 760,
+            label: "SidebarView (missing/disposable)"
+        )
+
+        // State B: Malformed YAML kubeconfig
+        await store.reloadKubeconfig(path: invalidPath.path)
+        precondition(store.connectionState == .invalidKubeconfig, "expected invalidKubeconfig")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (invalid YAML)"
+        )
+
+        // State C: Unset current-context & broken-ref selection recovery
+        await store.reloadKubeconfig(path: multiPersonaPath.path)
+        precondition(store.connectionState == .needsContextSelection, "expected needsContextSelection")
+        guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
+              let restricted = store.contexts.first(where: { $0.name == "restricted" }),
+              let admin = store.contexts.first(where: { $0.name == "admin" }) else {
+            fatalError("expected synthetic contexts")
+        }
+        await store.selectContext(brokenRef)
+        precondition(store.contextSelectionError != nil, "expected inline contextSelectionError")
+        verifyOffscreenLayout(
+            OnboardingRecoveryView(openContextManager: {}).environment(store),
+            label: "OnboardingRecoveryView (broken-ref inline notice)"
+        )
+        verifyOffscreenLayout(
+            KubeconfigContextManagerView(isPresented: .constant(true)).environment(store),
+            width: 780, height: 540,
+            label: "KubeconfigContextManagerView"
+        )
+
+        // State D: Restricted least-privilege persona in Read-only mode
+        await store.selectContext(restricted)
+        precondition(store.connectionState == .ready, "restricted should connect")
+        store.selectedNamespace = "All Namespaces"
+        await store.loadResources()
+        precondition(store.resourceListDiagnostic?.category == .forbidden, "expected forbidden cluster pods diagnostic")
+        verifyOffscreenLayout(
+            ResourceBrowserView(
+                inspectorIsPresented: .constant(true),
+                destructiveConfirmation: .constant(false),
+                availableColumnWidth: 640
+            ).environment(store),
+            label: "ResourceBrowserView (403 cluster pods recovery)"
+        )
+
+        _ = store.addCustomNamespace("team-a")
+        await store.loadResources()
+        guard let restrictedPod = store.resources.first(where: { $0.name == "web-0" }) else {
+            fatalError("expected pod web-0")
+        }
+        store.selectedResources = [restrictedPod.id]
+        await store.loadSelectedResourceSummary(for: restrictedPod.id)
+        _ = await store.loadEvents(for: restrictedPod)
+        await store.openLogs(for: restrictedPod, container: "web", previous: false, timestamps: true, follow: false)
+
+        for section in ResourceInspectorView.InspectorSection.allCases {
+            verifyOffscreenLayout(
+                ResourceInspectorView(
+                    resource: restrictedPod,
+                    type: store.selectedResourceType,
+                    events: store.events,
+                    isPresented: true,
+                    presentationGeneration: 1,
+                    section: .constant(section)
+                ).environment(store),
+                width: 420, height: 760,
+                label: "ResourceInspectorView (restricted/\(section.rawValue))"
+            )
+        }
+        verifyOffscreenLayout(
+            LogStreamView(resource: restrictedPod).environment(store),
+            width: 820, height: 500,
+            label: "LogStreamView (403 pods/log recovery)"
+        )
+        verifyOffscreenLayout(
+            AccessCheckView(
+                initialType: store.selectedResourceType,
+                initialResource: restrictedPod,
+                prefill: store.logDiagnostic?.accessCheckPrefill
+            ).environment(store),
+            width: 700, height: 520,
+            label: "AccessCheckView (prefilled pods/log)"
+        )
+        verifyOffscreenLayout(
+            CommandPaletteView(isPresented: .constant(true))
+                .environment(store)
+                .environment(router),
+            width: 580, height: 420,
+            label: "CommandPaletteView"
+        )
+        verifyOffscreenLayout(
+            CustomNamespaceSheet(isPresented: .constant(true)).environment(store),
+            width: 460, height: 280,
+            label: "CustomNamespaceSheet"
+        )
+        verifyOffscreenLayout(
+            NavigationHelpView(isPresented: .constant(true)).environment(store),
+            width: 660, height: 700,
+            label: "NavigationHelpView"
+        )
+        verifyOffscreenLayout(
+            ResourceSelectorsView(isPresented: .constant(true)).environment(store),
+            width: 560, height: 460,
+            label: "ResourceSelectorsView"
+        )
+
+        // State E: Admin persona hydrated inspector, live logs, rollout history, and filter empty state
+        await store.selectContext(admin)
+        guard let podsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }),
+              let deploysType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
+            fatalError("expected pods and deployments")
+        }
+        await store.selectResourceType(podsType)
+        await store.loadResources()
+        guard let adminPod = store.resources.first(where: { $0.name == "web-0" }) else {
+            fatalError("expected admin pod web-0")
+        }
+        store.selectedResources = [adminPod.id]
+        await store.loadSelectedResourceSummary(for: adminPod.id)
+        _ = await store.loadEvents(for: adminPod)
+        await store.openLogs(for: adminPod, container: "web", previous: false, timestamps: true, follow: false)
+        for _ in 0..<40 where store.logLines.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        verifyOffscreenLayout(
+            LogStreamView(resource: store.resource(for: adminPod.id) ?? adminPod).environment(store),
+            width: 820, height: 500,
+            label: "LogStreamView (streamed lines)"
+        )
+        await store.closeLogs()
+
+        // Non-matching browser search filter empty state
+        store.searchText = "no-such-pod-name"
+        verifyOffscreenLayout(
+            ResourceBrowserView(
+                inspectorIsPresented: .constant(true),
+                destructiveConfirmation: .constant(false),
+                availableColumnWidth: 640
+            ).environment(store),
+            label: "ResourceBrowserView (no matching filter state)"
+        )
+        store.searchText = ""
+
+        // Deployment inspector with RolloutHistorySection
+        await store.selectResourceType(deploysType)
+        await store.loadResources()
+        guard let adminDep = store.resources.first(where: { $0.name == "web" }) else {
+            fatalError("expected deployment web")
+        }
+        store.selectedResources = [adminDep.id]
+        await store.loadSelectedResourceSummary(for: adminDep.id)
+        await store.loadRolloutHistory(for: adminDep, type: deploysType)
+        verifyOffscreenLayout(
+            ResourceInspectorView(
+                resource: store.resource(for: adminDep.id) ?? adminDep,
+                type: deploysType,
+                events: store.events,
+                isPresented: true,
+                presentationGeneration: 2,
+                section: .constant(.overview)
+            ).environment(store),
+            width: 420, height: 760,
+            label: "ResourceInspectorView (Deployment + RolloutHistorySection)"
+        )
+
+        // Final invariants: zero windows opened, personal UserDefaults untouched.
+        precondition(app.windows.isEmpty, "harness must never open any visible window")
+        let standardReadOnlyAfter = UserDefaults.standard.object(forKey: "k9k.readOnly") as? Bool
+        precondition(standardReadOnlyBefore == standardReadOnlyAfter, "disposable harness mutated UserDefaults.standard!")
+    }
+}

@@ -14,6 +14,7 @@ arch=$(uname -m)
 xcrun swiftc \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
   -target "${arch}-apple-macos26.0" \
+  "$root/K9k/App/AppRuntimeConfiguration.swift" \
   "$root/K9k/Models/ClusterModels.swift" \
   "$root/K9k/IPC/CoreClient.swift" \
   "$root/IntegrationTests/CoreClientPolicyTests.swift" \

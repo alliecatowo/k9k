@@ -2,7 +2,9 @@ import Foundation
 
 /// End-to-end Swift behavioral suite exercising real `ClusterStore` +
 /// `CoreClient` + real `k9k-core` against synthetic kubeconfigs and a local
-/// loopback TLS fake Kubernetes API server inside an isolated HOME.
+/// loopback TLS fake Kubernetes API server inside an isolated HOME under
+/// explicit disposable-only configuration (never touching `UserDefaults.standard`
+/// or `$HOME/.kube/config`).
 @main
 struct OnboardingRecoveryTests {
     static func main() async throws {
@@ -65,19 +67,52 @@ struct OnboardingRecoveryTests {
               cluster: local-fake
               user: expired-user
               namespace: team-a
+          - name: broken-ref
+            context:
+              cluster: missing-cluster
+              user: missing-user
+              namespace: team-a
         """
         try multiPersonaYAML.write(to: multiPersonaPath, atomically: true, encoding: .utf8)
 
-        let store = ClusterStore()
+        // Create a symlink outside ~/.kube pointing into isolated HOME/.kube/config
+        // to prove disposable-only mode rejects symlink aliasing too.
+        let isoHome = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let decoyUserKubePath = URL(fileURLWithPath: isoHome).appendingPathComponent(".kube/config").path
+        let symlinkToDecoy = scratch.appendingPathComponent("aliased-decoy.yaml")
+        try? FileManager.default.removeItem(at: symlinkToDecoy)
+        try FileManager.default.createSymbolicLink(atPath: symlinkToDecoy.path, withDestinationPath: decoyUserKubePath)
+
+        // Record UserDefaults.standard baseline so we verify disposable mode never writes to it.
+        let sentinelKey = "k9k.selectedNamespace"
+        let standardBefore = UserDefaults.standard.object(forKey: sentinelKey) as? String
+
+        let config = AppRuntimeConfiguration.disposable(initialReadOnly: false)
+        precondition(!config.isPathPermitted(decoyUserKubePath, homeDirectory: isoHome), "disposable config must reject HOME/.kube/config")
+        precondition(!config.isPathPermitted(symlinkToDecoy.path, homeDirectory: isoHome), "disposable config must reject symlink into HOME/.kube")
+        precondition(config.isPathPermitted(multiPersonaPath.path, homeDirectory: isoHome), "disposable config must permit scratch path")
+
+        let store = ClusterStore(configuration: config)
         defer { store.shutdown() }
 
         // 1. First-run missing kubeconfig (even though isolated HOME/.kube/config has a decoy!)
         await store.connect()
+        precondition(store.isDisposableOnly, "store must report disposable-only session")
         precondition(store.connectionState == .needsKubeconfig, "expected .needsKubeconfig, got \(store.connectionState)")
         precondition(store.kubeconfigStatus?.state == "missing", "expected missing kubeconfig status, got \(String(describing: store.kubeconfigStatus))")
         precondition(store.selectedContext == nil, "missing kubeconfig must not set selectedContext")
         precondition(store.contexts.isEmpty, "missing explicit KUBECONFIG must never fall back to HOME/.kube/config")
         precondition(store.errorMessage == nil, "first-run missing kubeconfig must render inline, not modal alert: \(String(describing: store.errorMessage))")
+
+        // Disposable-only guard must refuse useDefault and ~/.kube paths cleanly inline.
+        await store.reloadKubeconfig(useDefault: true)
+        precondition(store.contextSelectionError != nil, "useDefault in disposable mode must produce inline notice")
+        precondition(store.connectionState == .needsKubeconfig, "rejected useDefault must keep disconnected state")
+
+        await store.reloadKubeconfig(path: decoyUserKubePath)
+        precondition(store.contextSelectionError != nil, "HOME/.kube/config must be rejected in disposable mode")
+        await store.reloadKubeconfig(path: symlinkToDecoy.path)
+        precondition(store.contextSelectionError != nil, "symlink to HOME/.kube/config must be rejected in disposable mode")
 
         // 2. Malformed YAML kubeconfig
         await store.reloadKubeconfig(path: invalidPath.path)
@@ -89,19 +124,26 @@ struct OnboardingRecoveryTests {
         // 3. Unset current-context with selectable contexts
         await store.reloadKubeconfig(path: multiPersonaPath.path)
         precondition(store.connectionState == .needsContextSelection, "expected .needsContextSelection, got \(store.connectionState)")
-        precondition(store.contexts.count == 3, "expected 3 synthetic contexts, got \(store.contexts.count)")
+        precondition(store.contexts.count == 4, "expected 4 synthetic contexts, got \(store.contexts.count)")
         precondition(store.selectedContext == nil, "unset current-context must not falsely select contexts.first")
+
+        // Attempting to connect to broken-ref from onboarding surfaces inline contextSelectionError (no modal alert!).
+        guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
+              let restricted = store.contexts.first(where: { $0.name == "restricted" }),
+              let expired = store.contexts.first(where: { $0.name == "expired" }),
+              let admin = store.contexts.first(where: { $0.name == "admin" }) else {
+            fatalError("expected broken-ref, restricted, expired, and admin contexts")
+        }
+        await store.selectContext(brokenRef)
+        precondition(store.connectionState == .needsContextSelection, "broken-ref selection from onboarding must stay on onboarding, got \(store.connectionState)")
+        precondition(store.contextSelectionError != nil, "broken-ref failure must populate inline contextSelectionError")
+        precondition(store.errorMessage == nil, "broken-ref failure on onboarding must not raise modal errorMessage")
 
         // 4. Enable Read-Only mode BEFORE selecting restricted context (must remain allowed!)
         store.isReadOnly = true
-        guard let restricted = store.contexts.first(where: { $0.name == "restricted" }),
-              let expired = store.contexts.first(where: { $0.name == "expired" }),
-              let admin = store.contexts.first(where: { $0.name == "admin" }) else {
-            fatalError("expected restricted, expired, and admin contexts")
-        }
-
         await store.selectContext(restricted)
         precondition(store.connectionState == .ready, "restricted context should connect in read-only mode, got \(store.connectionState)")
+        precondition(store.contextSelectionError == nil, "successful context selection must clear contextSelectionError")
         precondition(store.selectedContext?.name == "restricted", "active context mismatch")
         precondition(store.namespaceDiagnostic?.category == .forbidden, "expected forbidden namespaceDiagnostic")
         precondition(store.errorMessage == nil, "namespace list 403 must be inline, not modal: \(String(describing: store.errorMessage))")
@@ -127,9 +169,18 @@ struct OnboardingRecoveryTests {
             fatalError("expected pod web-0 in team-a")
         }
 
+        // Plant context-local filter/selector/custom-namespace state to verify context switch clears them!
+        store.searchText = "web"
+        store.labelSelector = "app=web"
+        store.fieldSelector = "status.phase=Running"
+        _ = store.addCustomNamespace("extra-ns")
+        store.selectedNamespace = "team-a"
+        await store.loadResources()
+
         // 5. Inspector permission recovery (get, events, metrics)
         store.selectedResources = [pod.id]
         await store.loadSelectedResourceSummary(for: pod.id)
+        precondition(!store.isHydratingSelectedResource, "hydration loading state must settle after failure")
         precondition(store.selectedResourceHydrationDiagnostic?.category == .forbidden, "expected forbidden hydration diagnostic")
         precondition(store.selectedResourceHydrationDiagnostic?.accessCheckPrefill?.verb == "get", "expected get prefill")
         precondition(store.metricsDiagnostic?.category == .forbidden, "expected forbidden metrics diagnostic")
@@ -163,12 +214,22 @@ struct OnboardingRecoveryTests {
         await store.selectContext(expired)
         precondition(store.connectionState == .authenticationFailed, "expected .authenticationFailed for expired token, got \(store.connectionState)")
         precondition(store.connectionDiagnostic?.category == .unauthorized, "expected unauthorized connectionDiagnostic")
+        // Verify context switch cleared stale per-context filters, custom namespaces, and diagnostics!
+        precondition(store.searchText.isEmpty && store.labelSelector.isEmpty && store.fieldSelector.isEmpty, "context switch must clear search and selectors")
+        precondition(store.customNamespaces.isEmpty, "context switch must clear customNamespaces")
+        precondition(store.logDiagnostic == nil && store.rolloutDiagnostic == nil && store.eventsDiagnostic == nil, "context switch must clear old diagnostics")
 
         // 9. Switch to admin persona while still in Read-Only mode -> full recovery!
         await store.selectContext(admin)
         precondition(store.connectionState == .ready, "admin context should connect")
         precondition(store.namespaceDiagnostic == nil, "admin should list namespaces cleanly")
         precondition(store.namespaces.contains("team-a") && store.namespaces.contains("default"), "expected admin namespaces")
+
+        // Attempting to switch from connected admin to broken-ref must keep admin connected!
+        await store.selectContext(brokenRef)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "admin", "failed context switch must preserve connected admin context")
+        precondition(store.errorMessage != nil, "failed switch while connected must explain error")
+        store.errorMessage = nil
 
         guard let podsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }) else {
             fatalError("expected v1/pods")
@@ -180,6 +241,7 @@ struct OnboardingRecoveryTests {
         }
         store.selectedResources = [adminPod.id]
         await store.loadSelectedResourceSummary(for: adminPod.id)
+        precondition(!store.isHydratingSelectedResource, "hydration loading must settle on success")
         precondition(store.selectedResourceHydrationDiagnostic == nil, "admin hydration must succeed")
         precondition(store.resource(for: adminPod.id)?.raw != nil, "admin pod must be hydrated")
         precondition(store.metricsDiagnostic?.category == .metricsUnavailable, "404 metrics must classify as .metricsUnavailable, got \(String(describing: store.metricsDiagnostic))")
@@ -188,18 +250,25 @@ struct OnboardingRecoveryTests {
         precondition(adminEventsPoll, "admin events should allow continued polling")
         precondition(store.eventsDiagnostic == nil && store.events.count == 1, "expected 1 event on admin")
 
+        // evaluateAccess returns inline Result without triggering modal errorMessage.
+        let accessResult = await store.evaluateAccess(verb: "update", type: deploymentsType, namespace: "team-a", name: "web", subresource: "")
+        guard case let .success(review) = accessResult, !review.allowed else {
+            fatalError("expected evaluateAccess update denial, got \(accessResult)")
+        }
+        precondition(store.errorMessage == nil, "evaluateAccess must not raise modal errorMessage")
+
         // Previous logs missing -> offers current-logs recovery; current logs stream cleanly.
         await store.openLogs(for: adminPod, container: "web", previous: true, timestamps: true, follow: false)
         precondition(store.logDiagnostic?.canSwitchToCurrentLogs == true, "missing previous container must offer current-logs recovery")
 
         await store.openLogs(for: adminPod, container: "web", previous: false, timestamps: true, follow: false)
-        // Wait briefly for the 2 streamed log lines from the local loopback server.
         for _ in 0..<40 where store.logLines.count < 2 {
             try await Task.sleep(for: .milliseconds(25))
         }
         precondition(store.logDiagnostic == nil, "current logs should succeed without diagnostic")
         precondition(store.logLines.count == 2, "expected 2 streamed log lines, got \(store.logLines)")
         await store.closeLogs()
+        precondition(store.activeLogStreamID == nil && !store.isLoadingLogs && store.logDiagnostic == nil, "closeLogs must cleanly reset log state")
 
         // Rollout history succeeds on admin and rollback checks read-only + `update` verb!
         await store.selectResourceType(deploymentsType)
@@ -221,11 +290,15 @@ struct OnboardingRecoveryTests {
         precondition(store.rolloutRollbackDiagnostic?.category == .forbidden, "expected forbidden rollback diagnostic, got \(String(describing: store.rolloutRollbackDiagnostic))")
         precondition(store.rolloutRollbackDiagnostic?.accessCheckPrefill?.verb == "update", "rollback check must use update verb")
 
-        // 10. Secondary CoreClient automatically synchronizes explicit kubeconfig + selected context!
+        // 10. Secondary CoreClient automatically synchronizes explicit kubeconfig + selected context + disposable boundary!
         let secondary = CoreClient()
         defer { secondary.stop() }
         let nsEnvelope = try await secondary.request("namespace.list")
         let secondaryNamespaces = nsEnvelope.result?.arrayValue?.compactMap(\.stringValue) ?? []
         precondition(secondaryNamespaces.contains("team-a"), "secondary CoreClient must inherit explicit kubeconfig + admin context, got \(secondaryNamespaces)")
+
+        // 11. Verify disposable-only mode never mutated personal UserDefaults.standard!
+        let standardAfter = UserDefaults.standard.object(forKey: sentinelKey) as? String
+        precondition(standardBefore == standardAfter, "disposable-only session mutated UserDefaults.standard!")
     }
 }

@@ -57,9 +57,14 @@ done
 # 6. Comprehensive offline disposable Kind negative-guard & smoke driver tests.
 "$root/Scripts/kind-tooling-test.sh" >/dev/null
 
-# 7. Release packager must reject malformed versions before starting any build.
+# 7. Release packager and local preview packager dry-run / validation guards.
 if "$root/Scripts/package-release.sh" "not-a-version" "$scratch/dist" >/dev/null 2>&1; then
   echo "package-release.sh failed to reject invalid version" >&2
+  exit 1
+fi
+"$root/Scripts/package-preview.sh" --dry-run "$scratch/preview" >/dev/null
+if "$root/Scripts/package-preview.sh" --configuration Invalid "$scratch/preview" >/dev/null 2>&1; then
+  echo "package-preview.sh failed to reject invalid configuration" >&2
   exit 1
 fi
 
