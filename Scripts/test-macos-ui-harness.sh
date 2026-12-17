@@ -149,6 +149,7 @@ xcrun swiftc \
   "$root/K9k/Features/HelmRepositorySourcesView.swift" \
   "$root/K9k/Features/LogStreamView.swift" \
   "$root/K9k/Features/AccessCheckView.swift" \
+  "$root/K9k/Features/EffectiveRBACView.swift" \
   "$root/K9k/Features/CommandPaletteView.swift" \
   "$root/K9k/Features/KubeconfigContextManagerView.swift" \
   "$root/K9k/Features/NavigationHelpView.swift" \

@@ -48,6 +48,10 @@ run = "Scripts/test-core-client-policy.sh"
 description = "Test Retry Now reconciliation of in-flight port-forward reconnects"
 run = "sh Scripts/test-port-forward-retry.sh"
 
+[tasks.test-disposable-quit-cleanup]
+description = "Test synchronous disposable quit cleanup and post-shutdown preference isolation"
+run = "Scripts/test-disposable-quit-cleanup.sh"
+
 [tasks.test-onboarding-recovery]
 description = "Test first-run kubeconfig onboarding and permission-error recovery"
 run = "Scripts/test-onboarding-recovery.sh"
@@ -66,7 +70,7 @@ run = "Scripts/check-tooling.sh"
 
 [tasks.test]
 description = "Run K9k unit tests"
-run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
+run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-disposable-quit-cleanup && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
 
 [tasks.format]
 description = "Format Go sources"
