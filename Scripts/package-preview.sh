@@ -729,8 +729,12 @@ Bundled Helper Offline Isolation Check (Post-Unpack):
 Safe Disposable Launch Example (Coordinator):
   iso=\$(mktemp -d "\${TMPDIR:-/tmp}/k9k-preview-home.XXXXXX")
   mkdir -p "\$iso/.config"
-  HOME="\$iso" XDG_CONFIG_HOME="\$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \\
-    open -W -n "$manifest_app_path" --args --disposable-only --read-only
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \\
+    -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \\
+    HOME="\$iso" XDG_CONFIG_HOME="\$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \\
+    "$manifest_app_path/Contents/MacOS/K9k" --disposable-only --read-only
+  # (If LaunchServices open activation is required, pass explicit --env flags:
+  #  open -W -n --env HOME="\$iso" --env XDG_CONFIG_HOME="\$iso/.config" --env KUBECONFIG="" --env K9K_DISPOSABLE_ONLY=1 "$manifest_app_path" --args --disposable-only --read-only)
 EOF
 
 echo "Verified locally ad-hoc signed preview ready:"

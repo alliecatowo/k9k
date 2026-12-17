@@ -70,14 +70,18 @@ codesign --verify --deep --strict "$install_dir/K9k.app"
 - **Loopback HTTPS endpoints only**: restricts cluster connections strictly to explicit `https://127.0.0.1:<port>` or `https://[::1]:<port>` endpoints; refuses `cluster.proxy-url`, `exec` auth plugins, `auth-provider`, user impersonation, and external certificate/key/token file paths; and strips proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), `KUBERNETES_*`, `KUBECTL_*`, and `K9S_CONFIG_DIR` environment variables before spawning `k9k-core`.
 - **Read-only protection (`--read-only`)**: blocks all Kubernetes mutations, `exec`, `attach`, port-forwards, and kubeconfig/K9s config writes inside `k9k-core` before any API call, while keeping kubeconfig status/reload (`kubeconfig.status`, `kubeconfig.reload`), context inspection (`context.inspect`), and in-memory context switching (`context.select`) working.
 
-Launch the unpacked app inside a fresh temporary `HOME` and `XDG_CONFIG_HOME` with empty `KUBECONFIG` to experience the isolated first-run onboarding flow:
+Launch the unpacked app inside a fresh temporary `HOME` and `XDG_CONFIG_HOME` with empty `KUBECONFIG` to experience the isolated first-run onboarding flow. Launch the bundle executable directly so macOS LaunchServices does not drop prefix environment variables:
 
 ```sh
 iso=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-home.XXXXXX")
 mkdir -p "$iso/.config"
-HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
-  open -W -n "$install_dir/K9k.app" --args --disposable-only --read-only
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \
+  HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  "$install_dir/K9k.app/Contents/MacOS/K9k" --disposable-only --read-only
 ```
+
+*(If LaunchServices `open` activation is required, pass each variable explicitly via `open -W -n --env HOME="$iso" --env XDG_CONFIG_HOME="$iso/.config" --env KUBECONFIG="" --env K9K_DISPOSABLE_ONLY=1 "$install_dir/K9k.app" --args --disposable-only --read-only`; plain shell prefix variables on `open` are not forwarded to the app.)*
 
 ## Option 3: Optional Disposable Kind Cluster & Personas Walkthrough
 
@@ -96,9 +100,11 @@ K9K_CORE_PATH="$install_dir/K9k.app/Contents/Resources/k9k-core" Scripts/kind-sm
 Launch K9k in isolated disposable-only, read-only mode pointing directly at the seeded multi-persona kubeconfig:
 
 ```sh
-HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
-  open -W -n "$install_dir/K9k.app" \
-  --args --disposable-only --read-only --kubeconfig "$PWD/.local/kind-test/kubeconfig-personas.yaml"
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  -u KUBERNETES_MASTER -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT -u K9S_CONFIG_DIR \
+  HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="" K9K_DISPOSABLE_ONLY=1 \
+  "$install_dir/K9k.app/Contents/MacOS/K9k" \
+  --disposable-only --read-only --kubeconfig "${K9K_KIND_PERSONAS_KUBECONFIG:-$PWD/.local/kind-test/kubeconfig-personas.yaml}"
 ```
 
 ### Seeded test personas

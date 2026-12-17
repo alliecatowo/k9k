@@ -124,12 +124,15 @@ else
   for hygiene_doc in \
     "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
     "$root/Docs/DISPOSABLE_KIND_TEST_PLAN.md" \
+    "$root/Docs/site/content/getting-started.md" \
     "$root/README.md" \
     "$root/packaging/homebrew/k9k.rb.tmpl" \
     "$root/.github/workflows/release.yml"
   do
     rel_doc="${hygiene_doc#"$root"/}"
-    if grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_doc"; then
+    if [ ! -f "$hygiene_doc" ]; then
+      fail_test "$rel_doc exists for quarantine/Gatekeeper hygiene check"
+    elif grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_doc"; then
       fail_test "$rel_doc contains NO quarantine/Gatekeeper bypass advice"
     else
       pass_test "$rel_doc contains NO quarantine/Gatekeeper bypass advice"
@@ -160,15 +163,66 @@ else
     fail_test "Docs/LOCAL_PREVIEW_DEMO.md truthfully discloses ad-hoc local signing (no Developer ID / not notarized)"
   fi
 
-  if grep -q 'HOME=' "$doc" \
-    && grep -q 'XDG_CONFIG_HOME=' "$doc" \
-    && grep -q 'KUBECONFIG=""' "$doc" \
-    && grep -q 'K9K_DISPOSABLE_ONLY=1' "$doc" \
-    && grep -q -- '--disposable-only' "$doc"; then
-    pass_test "Docs/LOCAL_PREVIEW_DEMO.md specifies explicit isolated launch (HOME, XDG_CONFIG_HOME, KUBECONFIG=\"\", K9K_DISPOSABLE_ONLY=1, --disposable-only)"
-  else
-    fail_test "Docs/LOCAL_PREVIEW_DEMO.md specifies explicit isolated launch (HOME, XDG_CONFIG_HOME, KUBECONFIG=\"\", K9K_DISPOSABLE_ONLY=1, --disposable-only)"
-  fi
+  for launch_open_doc in \
+    "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
+    "$root/Docs/DISPOSABLE_KIND_TEST_PLAN.md" \
+    "$root/Docs/site/content/getting-started.md" \
+    "$root/README.md" \
+    "$root/Scripts/package-preview.sh"
+  do
+    rel_doc="${launch_open_doc#"$root"/}"
+    if [ ! -f "$launch_open_doc" ]; then
+      fail_test "$rel_doc exists for LaunchServices open --env check"
+    elif ruby -e '
+      File.foreach(ARGV[0]).with_index(1) do |line, lineno|
+        if line.match?(/\bopen\s+(?:-W\s+-n|-n\s+-W)\b(?!.*--env\b)/)
+          warn "#{ARGV[0]}:#{lineno}: bare LaunchServices open without --env: #{line.strip}"
+          exit 1
+        end
+      end
+    ' "$launch_open_doc"; then
+      pass_test "$rel_doc does NOT use bare LaunchServices open -W -n without --env"
+    else
+      fail_test "$rel_doc does NOT use bare LaunchServices open -W -n without --env"
+    fi
+  done
+
+  for launch_iso_doc in \
+    "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
+    "$root/Docs/site/content/getting-started.md" \
+    "$root/Scripts/package-preview.sh"
+  do
+    rel_doc="${launch_iso_doc#"$root"/}"
+    if [ ! -f "$launch_iso_doc" ]; then
+      fail_test "$rel_doc exists for direct-executable isolated launch check"
+    elif ruby -e '
+      path = ARGV[0]
+      text = File.read(path)
+      if path.end_with?("Scripts/package-preview.sh")
+        m = text.match(/Safe Disposable Launch Example.*?\nEOF\b/m)
+        abort("Missing Safe Disposable Launch Example heredoc block in #{path}") unless m
+        text = m[0]
+      end
+      required = [
+        "Contents/MacOS/K9k",
+        "env -u",
+        "HOME=",
+        "XDG_CONFIG_HOME=",
+        "KUBECONFIG=\"\"",
+        "K9K_DISPOSABLE_ONLY=1",
+        "--disposable-only --read-only"
+      ]
+      missing = required.reject { |tok| text.include?(tok) }
+      unless missing.empty?
+        warn "#{path} missing isolated launch tokens: #{missing.join(", ")}"
+        exit 1
+      end
+    ' "$launch_iso_doc"; then
+      pass_test "$rel_doc specifies direct-executable isolated launch (Contents/MacOS/K9k, env -u, HOME, XDG_CONFIG_HOME, KUBECONFIG=\"\", K9K_DISPOSABLE_ONLY=1, --disposable-only --read-only)"
+    else
+      fail_test "$rel_doc specifies direct-executable isolated launch (Contents/MacOS/K9k, env -u, HOME, XDG_CONFIG_HOME, KUBECONFIG=\"\", K9K_DISPOSABLE_ONLY=1, --disposable-only --read-only)"
+    fi
+  done
 fi
 
 # =============================================================================
