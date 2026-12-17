@@ -16,6 +16,8 @@ struct ResourceInspectorView: View {
     @State private var overviewPreparationTask: Task<Void, Never>?
     @State private var handledPresentationGeneration = 0
     @State private var contextManagerPresented = false
+    @State private var didCopyJSON = false
+    @State private var copiedJSONTask: Task<Void, Never>?
 
     /// The raw-object viewer can be revisited many times while a watch is
     /// updating the resource list. Keep the expensive JSON serialization out
@@ -38,16 +40,18 @@ struct ResourceInspectorView: View {
                     Picker("Inspector section", selection: $section) { ForEach(InspectorSection.allCases) { Text($0.rawValue).tag($0) } }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .help("Switch inspector section (⌘1 Overview, ⌘2 Events, ⌘3 Raw JSON, ⌘4 Metadata)")
                         .accessibilityLabel("Inspector section")
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .accessibilityHint("Use Command-1 through Command-4 to switch sections")
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
                     Divider()
                     Group {
                         switch section {
                         case .overview:
                             overview(resource)
                         case .events:
-                            ScrollView { eventList }
+                            eventList
                         case .raw:
                             rawJSON(resource)
                         case .metadata:
@@ -59,9 +63,18 @@ struct ResourceInspectorView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .navigationTitle(resource.name)
             } else {
-                ContentUnavailableView("No Selection", systemImage: "sidebar.right", description: Text("Select a \(type?.kind ?? "resource") to inspect its status, metadata, and raw Kubernetes object."))
+                ContentUnavailableView(
+                    "No Selection",
+                    systemImage: "sidebar.right",
+                    description: Text("Select a \(type?.kind ?? "resource") to inspect its status, metadata, and raw Kubernetes object.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        // Keep dense inspector content flat and opaque rather than letting
+        // translucent backing material reduce contrast on grouped forms,
+        // events, or syntax-highlighted JSON (K9K-UI-026).
+        .background(WindowBackgroundShapeStyle.windowBackground)
         .task(id: "\(store.selectedContext?.id ?? "")-\(isPresented)-\(resource?.id ?? "")-\(section.rawValue)-\(eventsReloadNonce)") {
             // Event polling is valuable while reading the timeline but wastes
             // API capacity (and triggers needless view updates) on Overview,
@@ -83,6 +96,9 @@ struct ResourceInspectorView: View {
             }
         }
         .onChange(of: resource?.id, initial: true) { _, resourceID in
+            copiedJSONTask?.cancel()
+            copiedJSONTask = nil
+            didCopyJSON = false
             prepareOverviewForSelection(resourceID)
         }
         .onChange(of: presentationGeneration, initial: true) { _, generation in
@@ -103,6 +119,9 @@ struct ResourceInspectorView: View {
         .onDisappear {
             overviewPreparationTask?.cancel()
             overviewPreparationTask = nil
+            copiedJSONTask?.cancel()
+            copiedJSONTask = nil
+            didCopyJSON = false
         }
         .sheet(isPresented: $contextManagerPresented) {
             KubeconfigContextManagerView(isPresented: $contextManagerPresented)
@@ -141,6 +160,7 @@ struct ResourceInspectorView: View {
                     .font(.headline)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .textSelection(.enabled)
                     .help(resource.name)
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(subtitle)
@@ -150,19 +170,15 @@ struct ResourceInspectorView: View {
                         .truncationMode(.middle)
                         .help(subtitle)
                     Spacer(minLength: 8)
-                    Text(resource.status)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(statusColor(resource.status))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 160, alignment: .trailing)
+                    statusIndicator(resource.status, font: .caption.weight(.medium))
+                        .frame(maxWidth: 140, alignment: .trailing)
                         .layoutPriority(1)
                         .help(resource.status)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(resource.kind) \(resource.name), \(resource.namespace?.isEmpty == false ? "namespace \(resource.namespace!)" : "cluster-scoped"), status \(resource.status)")
@@ -172,8 +188,7 @@ struct ResourceInspectorView: View {
         if isLoadingEvents && events.isEmpty && store.eventsDiagnostic == nil {
             ProgressView("Loading events…")
                 .controlSize(.small)
-                .frame(maxWidth: .infinity, minHeight: 140, alignment: .top)
-                .padding(.top, 32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityLabel("Loading Kubernetes events")
         } else if let diagnostic = store.eventsDiagnostic {
             PermissionRecoveryEmptyView(
@@ -194,20 +209,56 @@ struct ResourceInspectorView: View {
                     }
                 }
             )
-            .padding(.top, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else if events.isEmpty {
-            ContentUnavailableView("No Events", systemImage: "bell.slash", description: Text("There are no Kubernetes events for this resource."))
-                .padding(.top, 48)
+            ContentUnavailableView(
+                "No Events",
+                systemImage: "bell.slash",
+                description: Text("There are no Kubernetes events for this resource.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(events) { event in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack { Text(event.type).font(.caption).fontWeight(.semibold).foregroundStyle(event.type == "Warning" ? .orange : .secondary); Text(event.reason).fontWeight(.medium); Spacer(); Text(event.lastSeen.formatted(date: .omitted, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
-                        Text(event.message).font(.callout).textSelection(.enabled)
-                        if event.count > 1 { Text("Count: \(event.count)").font(.caption).foregroundStyle(.secondary) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(events) { event in
+                        let isWarning = event.type == "Warning"
+                        let footerParts = eventFooterParts(for: event)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Label(event.type, systemImage: isWarning ? "exclamationmark.triangle.fill" : "info.circle")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isWarning ? Color.orange : Color.secondary)
+                                    .fixedSize()
+                                Text(event.reason)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .help(event.reason)
+                                Spacer(minLength: 6)
+                                Text(event.lastSeen.formatted(date: .omitted, time: .shortened))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                            Text(event.message)
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                            if !footerParts.isEmpty {
+                                Text(footerParts.joined(separator: " · "))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        Divider()
                     }
-                    .padding()
-                    Divider()
                 }
             }
         }
@@ -256,7 +307,14 @@ struct ResourceInspectorView: View {
                 schemaFreeDetails(resource, type: type)
                 if let access = store.deleteAccess {
                     Section("Access") {
-                        LabeledContent("Delete", value: access.allowed ? "Allowed" : "Not allowed")
+                        LabeledContent("Delete") {
+                            Label(
+                                access.allowed ? "Allowed" : "Not allowed",
+                                systemImage: access.allowed ? "checkmark.circle" : "lock.fill"
+                            )
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(access.allowed ? Color.primary : Color.secondary)
+                        }
                         if let reason = access.reason, !reason.isEmpty {
                             Text(reason)
                                 .font(.caption)
@@ -273,6 +331,7 @@ struct ResourceInspectorView: View {
                                     summary: "Check delete access for \(type.kind) \(resource.name)"
                                 ))
                             }
+                            .controlSize(.small)
                         }
                     }
                 } else if store.isCheckingDeleteAccess {
@@ -292,7 +351,11 @@ struct ResourceInspectorView: View {
                     HelmReleaseHistorySection(release: release, namespace: namespace)
                 }
                 if let labels = resource.labels, !labels.isEmpty {
-                    Section("Labels") { ForEach(labels.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in LabeledContent(key, value: value).textSelection(.enabled) } }
+                    Section("Labels") {
+                        ForEach(labels.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
+                            metadataEntryRow(key: key, value: value)
+                        }
+                    }
                 }
             } else {
                 Section("Details") {
@@ -314,18 +377,82 @@ struct ResourceInspectorView: View {
             detailRow("Kind", value: resource.kind)
             detailRow("Name", value: resource.name)
             detailRow("Namespace", value: resource.namespace ?? "Cluster-scoped")
-            detailRow("Status", value: resource.status)
-            LabeledContent("Age", value: resource.age)
+            LabeledContent("Status") {
+                statusIndicator(resource.status, font: .callout.weight(.medium))
+            }
+            detailRow("Age", value: resource.age, monospacedDigits: true)
         }
     }
 
-    private func detailRow(_ label: String, value: String) -> some View {
+    private func detailRow(
+        _ label: String,
+        value: String,
+        monospaced: Bool = false,
+        monospacedDigits: Bool = false
+    ) -> some View {
         LabeledContent(label) {
-            Text(value)
-                .multilineTextAlignment(.trailing)
+            Group {
+                if monospaced {
+                    Text(value).font(.callout.monospaced())
+                } else if monospacedDigits {
+                    Text(value).monospacedDigit()
+                } else {
+                    Text(value)
+                }
+            }
+            .foregroundStyle(.primary)
+            .multilineTextAlignment(.trailing)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        }
+    }
+
+    /// Presents Kubernetes label/annotation pairs in a vertical stack so long
+    /// DNS-prefixed keys and values never collide or clip at 340–420pt widths.
+    private func metadataEntryRow(key: String, value: String, collapseLongValue: Bool = false) -> some View {
+        let isLongBlob = collapseLongValue && value.count > 280
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(key)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+            if isLongBlob {
+                Text(value)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(6)
+                    .truncationMode(.tail)
+                    .textSelection(.enabled)
+                Text("Full value available in Raw JSON (⌘3)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(value)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(key): \(value)")
+    }
+
+    private func statusIndicator(_ status: String, font: Font) -> some View {
+        HStack(spacing: 4) {
+            if let symbol = statusSymbol(for: status) {
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+            }
+            Text(status)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .font(font)
+        .foregroundStyle(statusColor(status))
     }
 
     private func setOverviewDetailsResourceID(_ value: ResourceSummary.ID?) {
@@ -401,18 +528,25 @@ struct ResourceInspectorView: View {
     @ViewBuilder private func metrics(_ resource: ResourceSummary) -> some View {
         if let metrics = store.resourceMetrics, metrics.name == resource.name, metrics.namespace == resource.namespace {
             Section("Metrics") {
-                LabeledContent("CPU", value: metrics.usage["cpu"] ?? "—")
-                LabeledContent("Memory", value: metrics.usage["memory"] ?? "—")
-                LabeledContent("Sample", value: metrics.timestamp.formatted(date: .omitted, time: .standard))
-                if !metrics.window.isEmpty { LabeledContent("Window", value: metrics.window) }
+                detailRow("CPU", value: metrics.usage["cpu"] ?? "—", monospacedDigits: true)
+                detailRow("Memory", value: metrics.usage["memory"] ?? "—", monospacedDigits: true)
+                detailRow("Sample", value: metrics.timestamp.formatted(date: .omitted, time: .standard), monospacedDigits: true)
+                if !metrics.window.isEmpty { detailRow("Window", value: metrics.window, monospacedDigits: true) }
                 if !metrics.containers.isEmpty {
                     ForEach(metrics.containers) { container in
-                        LabeledContent(container.name, value: "CPU \(container.usage["cpu"] ?? "—") · Memory \(container.usage["memory"] ?? "—")")
+                        detailRow(
+                            container.name,
+                            value: "CPU \(container.usage["cpu"] ?? "—") · Memory \(container.usage["memory"] ?? "—")",
+                            monospacedDigits: true
+                        )
                     }
                 }
-                Button("Open in Pulse…") { store.openPulseDrilldown(for: resource) }
-                    .accessibilityHint("Shows this \(resource.kind)'s metrics in the bounded cluster Pulse view")
-                Button("Refresh Usage") { Task { await store.loadMetrics(for: resource) } }
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    Button("Open in Pulse…") { store.openPulseDrilldown(for: resource) }
+                        .accessibilityHint("Shows this \(resource.kind)'s metrics in the bounded cluster Pulse view")
+                    Button("Refresh Usage") { Task { await store.loadMetrics(for: resource) } }
+                }
+                .controlSize(.small)
             }
         } else if store.isLoadingMetrics, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") { LabeledContent("Usage") { ProgressView().controlSize(.small) } }
@@ -464,13 +598,13 @@ struct ResourceInspectorView: View {
         let spec = raw["spec"]?.objectValue ?? [:]
         let status = raw["status"]?.objectValue ?? [:]
         Section("Resource Identity") {
-            if let type { LabeledContent("Resource", value: type.gvr) }
-            LabeledContent("API Version", value: resource.apiVersion)
-            LabeledContent("Scope", value: resource.namespace?.isEmpty == false ? "Namespaced" : "Cluster-scoped")
-            if let generation = metadata["generation"]?.intValue { LabeledContent("Generation", value: "\(generation)") }
-            if let observed = status["observedGeneration"]?.intValue { LabeledContent("Observed generation", value: "\(observed)") }
-            if !spec.isEmpty { LabeledContent("Spec fields", value: "\(spec.count)") }
-            if !status.isEmpty { LabeledContent("Status fields", value: "\(status.count)") }
+            if let type { detailRow("Resource", value: type.gvr, monospaced: true) }
+            detailRow("API Version", value: resource.apiVersion)
+            detailRow("Scope", value: resource.namespace?.isEmpty == false ? "Namespaced" : "Cluster-scoped")
+            if let generation = metadata["generation"]?.intValue { detailRow("Generation", value: "\(generation)", monospacedDigits: true) }
+            if let observed = status["observedGeneration"]?.intValue { detailRow("Observed generation", value: "\(observed)", monospacedDigits: true) }
+            if !spec.isEmpty { detailRow("Spec fields", value: "\(spec.count)", monospacedDigits: true) }
+            if !status.isEmpty { detailRow("Status fields", value: "\(status.count)", monospacedDigits: true) }
         }
         let conditions = status["conditions"]?.arrayValue ?? []
         if !conditions.isEmpty {
@@ -479,9 +613,26 @@ struct ResourceInspectorView: View {
                     if let value = condition.objectValue, let conditionType = value["type"]?.stringValue {
                         VStack(alignment: .leading, spacing: 2) {
                             LabeledContent(conditionType, value: value["status"]?.stringValue ?? "Unknown")
-                            if let reason = value["reason"]?.stringValue, !reason.isEmpty { Text(reason).font(.caption).foregroundStyle(.secondary) }
-                            if let message = value["message"]?.stringValue, !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                            if let transition = value["lastTransitionTime"]?.stringValue, !transition.isEmpty { Text("Last transition: \(transition)").font(.caption2).foregroundStyle(.tertiary) }
+                            if let reason = value["reason"]?.stringValue, !reason.isEmpty {
+                                Text(reason)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let message = value["message"]?.stringValue, !message.isEmpty {
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            if let transition = value["lastTransitionTime"]?.stringValue, !transition.isEmpty {
+                                Text("Last transition: \(transition)")
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }
@@ -497,10 +648,10 @@ struct ResourceInspectorView: View {
         Section("Pod") {
             if let node = spec["nodeName"]?.stringValue { detailRow("Node", value: node) }
             if let serviceAccount = spec["serviceAccountName"]?.stringValue { detailRow("Service account", value: serviceAccount) }
-            if let podIP = status["podIP"]?.stringValue { detailRow("Pod IP", value: podIP) }
-            if let hostIP = status["hostIP"]?.stringValue { detailRow("Host IP", value: hostIP) }
-            if let qos = status["qosClass"]?.stringValue { LabeledContent("QoS class", value: qos) }
-            if let policy = spec["restartPolicy"]?.stringValue { LabeledContent("Restart policy", value: policy) }
+            if let podIP = status["podIP"]?.stringValue { detailRow("Pod IP", value: podIP, monospaced: true) }
+            if let hostIP = status["hostIP"]?.stringValue { detailRow("Host IP", value: hostIP, monospaced: true) }
+            if let qos = status["qosClass"]?.stringValue { detailRow("QoS class", value: qos) }
+            if let policy = spec["restartPolicy"]?.stringValue { detailRow("Restart policy", value: policy) }
         }
         let statuses = status["containerStatuses"]?.arrayValue ?? []
         let initStatuses = status["initContainerStatuses"]?.arrayValue ?? []
@@ -511,29 +662,68 @@ struct ResourceInspectorView: View {
                     if let value = container.objectValue {
                         let name = value["name"]?.stringValue ?? "Container"
                         let runtime = statuses.first { $0.objectValue?["name"]?.stringValue == name }?.objectValue
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(name).fontWeight(.medium)
-                                Spacer()
-                                let ready = runtime?["ready"]?.boolValue
-                                if let ready {
+                        let restarts = runtime?["restartCount"]?.intValue
+                        let state = containerState(runtime)
+                        let hasUnhealthyState = state != nil && state != "Running"
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(name)
+                                    .fontWeight(.medium)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(name)
+                                Spacer(minLength: 6)
+                                if let ready = runtime?["ready"]?.boolValue {
                                     Label(ready ? "Ready" : "Not ready", systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                        .font(.caption)
+                                        .font(.caption.weight(.medium))
                                         .foregroundStyle(ready ? .green : .orange)
+                                        .fixedSize()
                                 }
                             }
-                            Text(value["image"]?.stringValue ?? "—").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            if let restarts = runtime?["restartCount"]?.intValue { Text("Restarts: \(restarts)").font(.caption).foregroundStyle(.secondary) }
-                            if let state = containerState(runtime) { Text(state).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            Text(value["image"]?.stringValue ?? "—")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                            if let restarts {
+                                let restartLabel = restarts == 1 ? "1 restart" : "\(restarts) restarts"
+                                if !hasUnhealthyState, let state {
+                                    Text("\(state) · \(restartLabel)")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(restarts > 0 ? Color.orange : Color.secondary)
+                                } else {
+                                    Text("Restarts: \(restarts)")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(restarts > 0 ? Color.orange : Color.secondary)
+                                }
+                            } else if !hasUnhealthyState, let state {
+                                Text(state)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if hasUnhealthyState, let state {
+                                Text(state)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
                         }
                     }
                 }
                 if !initStatuses.isEmpty {
                     Divider()
-                    Text("Init containers").font(.caption).foregroundStyle(.secondary)
+                    Text("Init containers")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                     ForEach(Array(initStatuses.enumerated()), id: \.offset) { _, container in
                         if let value = container.objectValue {
-                            LabeledContent(value["name"]?.stringValue ?? "Init container", value: containerState(value) ?? "Completed status unavailable")
+                            detailRow(
+                                value["name"]?.stringValue ?? "Init container",
+                                value: containerState(value) ?? "Completed status unavailable"
+                            )
                         }
                     }
                 }
@@ -544,7 +734,25 @@ struct ResourceInspectorView: View {
             Section("Conditions") {
                 ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
                     if let value = condition.objectValue, let type = value["type"]?.stringValue {
-                        LabeledContent(type, value: value["status"]?.stringValue ?? "Unknown")
+                        let conditionStatus = value["status"]?.stringValue ?? "Unknown"
+                        let reason = value["reason"]?.stringValue ?? ""
+                        let message = value["message"]?.stringValue ?? ""
+                        VStack(alignment: .leading, spacing: 2) {
+                            LabeledContent(type, value: conditionStatus)
+                            if !reason.isEmpty {
+                                Text(reason)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if !message.isEmpty {
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                 }
             }
@@ -557,12 +765,12 @@ struct ResourceInspectorView: View {
         let spec = raw["spec"]?.objectValue ?? [:]
         let status = raw["status"]?.objectValue ?? [:]
         Section("Service") {
-            LabeledContent("Type", value: spec["type"]?.stringValue ?? "ClusterIP")
-            if let clusterIP = spec["clusterIP"]?.stringValue { detailRow("Cluster IP", value: clusterIP) }
+            detailRow("Type", value: spec["type"]?.stringValue ?? "ClusterIP")
+            if let clusterIP = spec["clusterIP"]?.stringValue { detailRow("Cluster IP", value: clusterIP, monospaced: true) }
             let clusterIPs = spec["clusterIPs"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            if clusterIPs.count > 1 { detailRow("Cluster IPs", value: clusterIPs.joined(separator: ", ")) }
+            if clusterIPs.count > 1 { detailRow("Cluster IPs", value: clusterIPs.joined(separator: ", "), monospaced: true) }
             if let external = spec["externalName"]?.stringValue, !external.isEmpty { detailRow("External name", value: external) }
-            if let affinity = spec["sessionAffinity"]?.stringValue { LabeledContent("Session affinity", value: affinity) }
+            if let affinity = spec["sessionAffinity"]?.stringValue { detailRow("Session affinity", value: affinity) }
             let selector = spec["selector"]?.objectValue ?? [:]
             if !selector.isEmpty { detailRow("Selector", value: selector.keys.sorted().map { "\($0)=\(selector[$0]?.stringValue ?? "")" }.joined(separator: ", ")) }
         }
@@ -575,14 +783,18 @@ struct ResourceInspectorView: View {
                         let number = value["port"]?.intValue.map(String.init) ?? "—"
                         let target = scalar(value["targetPort"]) ?? number
                         let nodePort = value["nodePort"]?.intValue.map { " · node \($0)" } ?? ""
-                        detailRow(name ?? "Port \(number)", value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)")
+                        detailRow(
+                            name ?? "Port \(number)",
+                            value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)",
+                            monospacedDigits: true
+                        )
                     }
                 }
             }
         }
         let ingress = status["loadBalancer"]?.objectValue?["ingress"]?.arrayValue ?? []
         let endpoints = ingress.compactMap { $0.objectValue?["ip"]?.stringValue ?? $0.objectValue?["hostname"]?.stringValue }
-        if !endpoints.isEmpty { Section("Load Balancer") { detailRow("Ingress", value: endpoints.joined(separator: ", ")) } }
+        if !endpoints.isEmpty { Section("Load Balancer") { detailRow("Ingress", value: endpoints.joined(separator: ", "), monospaced: true) } }
         }
     }
 
@@ -591,8 +803,8 @@ struct ResourceInspectorView: View {
         let spec = raw["spec"]?.objectValue ?? [:]
         let status = raw["status"]?.objectValue ?? [:]
         Section("Scheduling") {
-            LabeledContent("Scheduling", value: spec["unschedulable"]?.boolValue == true ? "Cordoned" : "Schedulable")
-            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { detailRow("Pod CIDR", value: podCIDR) }
+            detailRow("Scheduling", value: spec["unschedulable"]?.boolValue == true ? "Cordoned" : "Schedulable")
+            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { detailRow("Pod CIDR", value: podCIDR, monospaced: true) }
             let taints = spec["taints"]?.arrayValue ?? []
             if !taints.isEmpty { detailRow("Taints", value: taints.compactMap { taintSummary($0.objectValue) }.joined(separator: ", ")) }
         }
@@ -600,25 +812,41 @@ struct ResourceInspectorView: View {
         if !addresses.isEmpty {
             Section("Addresses") {
                 ForEach(Array(addresses.enumerated()), id: \.offset) { _, address in
-                    if let value = address.objectValue { detailRow(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—") }
+                    if let value = address.objectValue {
+                        detailRow(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—", monospaced: true)
+                    }
                 }
             }
         }
         let info = status["nodeInfo"]?.objectValue ?? [:]
         if !info.isEmpty {
             Section("System") {
-                if let version = info["kubeletVersion"]?.stringValue { LabeledContent("Kubelet", value: version) }
-                if let runtime = info["containerRuntimeVersion"]?.stringValue { LabeledContent("Container runtime", value: runtime) }
-                if let os = info["osImage"]?.stringValue { LabeledContent("OS image", value: os) }
-                if let kernel = info["kernelVersion"]?.stringValue { LabeledContent("Kernel", value: kernel) }
-                if let architecture = info["architecture"]?.stringValue { LabeledContent("Architecture", value: architecture) }
+                if let version = info["kubeletVersion"]?.stringValue { detailRow("Kubelet", value: version, monospacedDigits: true) }
+                if let runtime = info["containerRuntimeVersion"]?.stringValue { detailRow("Container runtime", value: runtime) }
+                if let os = info["osImage"]?.stringValue { detailRow("OS image", value: os) }
+                if let kernel = info["kernelVersion"]?.stringValue { detailRow("Kernel", value: kernel, monospacedDigits: true) }
+                if let architecture = info["architecture"]?.stringValue { detailRow("Architecture", value: architecture) }
             }
         }
         let conditions = status["conditions"]?.arrayValue ?? []
         if !conditions.isEmpty {
             Section("Conditions") {
                 ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
-                    if let value = condition.objectValue, let type = value["type"]?.stringValue { LabeledContent(type, value: value["status"]?.stringValue ?? "Unknown") }
+                    if let value = condition.objectValue, let type = value["type"]?.stringValue {
+                        let conditionStatus = value["status"]?.stringValue ?? "Unknown"
+                        let isHealthyCondition = (type == "Ready" && conditionStatus == "True") || (type != "Ready" && conditionStatus == "False")
+                        let message = value["message"]?.stringValue ?? ""
+                        VStack(alignment: .leading, spacing: 2) {
+                            LabeledContent(type, value: conditionStatus)
+                            if !isHealthyCondition, !message.isEmpty {
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -631,23 +859,23 @@ struct ResourceInspectorView: View {
         let binaryData = raw["binaryData"]?.objectValue ?? [:]
         if resource.kind == "ConfigMap" {
             Section("ConfigMap Data") {
-                LabeledContent("Entries", value: "\(data.count + binaryData.count)")
-                if raw["immutable"]?.boolValue == true { LabeledContent("Immutable", value: "Yes") }
+                detailRow("Entries", value: "\(data.count + binaryData.count)", monospacedDigits: true)
+                if raw["immutable"]?.boolValue == true { detailRow("Immutable", value: "Yes") }
                 ForEach(Array(data.keys.sorted().prefix(100)), id: \.self) { key in
-                    LabeledContent(key, value: "\(data[key]?.stringValue?.count ?? 0) characters").textSelection(.enabled)
+                    detailRow(key, value: "\(data[key]?.stringValue?.count ?? 0) characters", monospacedDigits: true)
                 }
                 if data.count > 100 { Text("Showing the first 100 keys.").font(.caption).foregroundStyle(.secondary) }
             }
         } else {
             Section("Secret") {
-                LabeledContent("Type", value: raw["type"]?.stringValue ?? "Opaque")
-                LabeledContent("Data keys", value: "\(data.count + binaryData.count)")
-                if raw["immutable"]?.boolValue == true { LabeledContent("Immutable", value: "Yes") }
+                detailRow("Type", value: raw["type"]?.stringValue ?? "Opaque")
+                detailRow("Data keys", value: "\(data.count + binaryData.count)", monospacedDigits: true)
+                if raw["immutable"]?.boolValue == true { detailRow("Immutable", value: "Yes") }
                 // Never decode or display Secret values here. The key names and
                 // encoded lengths are useful operationally without widening
                 // accidental disclosure in the normal inspector overview.
                 ForEach(Array(data.keys.sorted().prefix(100)), id: \.self) { key in
-                    LabeledContent(key, value: "\(data[key]?.stringValue?.count ?? 0) encoded characters").textSelection(.enabled)
+                    detailRow(key, value: "\(data[key]?.stringValue?.count ?? 0) encoded characters", monospacedDigits: true)
                 }
                 if data.count > 100 { Text("Showing the first 100 keys.").font(.caption).foregroundStyle(.secondary) }
             }
@@ -667,10 +895,20 @@ struct ResourceInspectorView: View {
                     ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
                         if let object = rule.objectValue {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(ruleSummary(object)).font(.callout).fontWeight(.medium)
+                                Text(ruleSummary(object))
+                                    .font(.callout.weight(.medium))
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Text("API groups: \(list(object["apiGroups"], fallback: "core"))")
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Text("Resources: \(list(object["resources"], fallback: "non-resource URL"))")
-                                if let names = object["resourceNames"], !list(names).isEmpty { Text("Names: \(list(names))") }
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let names = object["resourceNames"], !list(names).isEmpty {
+                                    Text("Names: \(list(names))")
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                             .font(.caption)
                             .textSelection(.enabled)
@@ -682,9 +920,9 @@ struct ResourceInspectorView: View {
         case "RoleBinding", "ClusterRoleBinding":
             Section("Role Reference") {
                 let roleRef = raw["roleRef"]?.objectValue ?? [:]
-                LabeledContent("Kind", value: roleRef["kind"]?.stringValue ?? "—")
-                LabeledContent("Name", value: roleRef["name"]?.stringValue ?? "—")
-                LabeledContent("API group", value: roleRef["apiGroup"]?.stringValue ?? "rbac.authorization.k8s.io")
+                detailRow("Kind", value: roleRef["kind"]?.stringValue ?? "—")
+                detailRow("Name", value: roleRef["name"]?.stringValue ?? "—")
+                detailRow("API group", value: roleRef["apiGroup"]?.stringValue ?? "rbac.authorization.k8s.io")
             }
             let subjects = raw["subjects"]?.arrayValue ?? []
             Section("Subjects") {
@@ -693,10 +931,16 @@ struct ResourceInspectorView: View {
                 } else {
                     ForEach(Array(subjects.enumerated()), id: \.offset) { _, subject in
                         if let object = subject.objectValue {
-                            HStack {
-                                Text(object["kind"]?.stringValue ?? "Subject").font(.caption).foregroundStyle(.secondary)
-                                Text(object["name"]?.stringValue ?? "—")
-                                if let namespace = object["namespace"]?.stringValue, !namespace.isEmpty { Text(namespace).font(.caption).foregroundStyle(.secondary) }
+                            let subjectKind = object["kind"]?.stringValue ?? "Subject"
+                            let subjectName = object["name"]?.stringValue ?? "—"
+                            let subjectNamespace = object["namespace"]?.stringValue
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(subjectName)
+                                    .font(.callout.weight(.medium))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(subjectNamespace?.isEmpty == false ? "\(subjectKind) · \(subjectNamespace!)" : subjectKind)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                             .textSelection(.enabled)
                         }
@@ -705,9 +949,9 @@ struct ResourceInspectorView: View {
             }
         case "ServiceAccount":
             Section("Service Account") {
-                LabeledContent("Automount token", value: raw["automountServiceAccountToken"]?.boolValue == false ? "Disabled" : "Default")
+                detailRow("Automount token", value: raw["automountServiceAccountToken"]?.boolValue == false ? "Disabled" : "Default")
                 let pullSecrets = raw["imagePullSecrets"]?.arrayValue?.compactMap { $0.objectValue?["name"]?.stringValue } ?? []
-                if !pullSecrets.isEmpty { LabeledContent("Image pull secrets", value: pullSecrets.joined(separator: ", ")) }
+                if !pullSecrets.isEmpty { detailRow("Image pull secrets", value: pullSecrets.joined(separator: ", ")) }
             }
             default:
                 EmptyView()
@@ -734,29 +978,45 @@ struct ResourceInspectorView: View {
                     .foregroundStyle(isComplete ? .green : .orange)
                     .fontWeight(.medium)
                 Spacer()
-                if let desired { Text("Desired \(desired)").foregroundStyle(.secondary) }
+                if let desired {
+                    Text("Desired \(desired)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
             if resource.kind == "DaemonSet" {
-                LabeledContent("Scheduled", value: "\(status["currentNumberScheduled"]?.intValue ?? 0) current · \(status["desiredNumberScheduled"]?.intValue ?? 0) desired")
-                LabeledContent("Updated", value: "\(status["updatedNumberScheduled"]?.intValue ?? 0)")
-                LabeledContent("Available", value: "\(status["numberAvailable"]?.intValue ?? 0)")
+                detailRow("Scheduled", value: "\(status["currentNumberScheduled"]?.intValue ?? 0) current · \(status["desiredNumberScheduled"]?.intValue ?? 0) desired", monospacedDigits: true)
+                detailRow("Updated", value: "\(status["updatedNumberScheduled"]?.intValue ?? 0)", monospacedDigits: true)
+                detailRow("Available", value: "\(status["numberAvailable"]?.intValue ?? 0)", monospacedDigits: true)
             } else {
-                LabeledContent("Ready", value: "\(ready)")
-                LabeledContent("Updated", value: "\(updated)")
-                LabeledContent("Available", value: "\(available)")
-                if unavailable > 0 { LabeledContent("Unavailable", value: "\(unavailable)") }
+                detailRow("Ready", value: "\(ready)", monospacedDigits: true)
+                detailRow("Updated", value: "\(updated)", monospacedDigits: true)
+                detailRow("Available", value: "\(available)", monospacedDigits: true)
+                if unavailable > 0 { detailRow("Unavailable", value: "\(unavailable)", monospacedDigits: true) }
             }
-            if let revision = status["currentRevision"]?.stringValue { LabeledContent("Current revision", value: revision) }
-            if let revision = status["updateRevision"]?.stringValue, revision != status["currentRevision"]?.stringValue { LabeledContent("Update revision", value: revision) }
+            if let revision = status["currentRevision"]?.stringValue { detailRow("Current revision", value: revision, monospaced: true) }
+            if let revision = status["updateRevision"]?.stringValue, revision != status["currentRevision"]?.stringValue { detailRow("Update revision", value: revision, monospaced: true) }
             let conditions = status["conditions"]?.arrayValue ?? []
             ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
                 if let value = condition.objectValue,
                    let type = value["type"]?.stringValue,
                    let conditionStatus = value["status"]?.stringValue {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(type): \(conditionStatus)").font(.caption).fontWeight(.medium)
-                        if let reason = value["reason"]?.stringValue, !reason.isEmpty { Text(reason).font(.caption).foregroundStyle(.secondary) }
-                        if let message = value["message"]?.stringValue, !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                        Text("\(type): \(conditionStatus)")
+                            .font(.caption.weight(.medium))
+                        if let reason = value["reason"]?.stringValue, !reason.isEmpty {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let message = value["message"]?.stringValue, !message.isEmpty {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
                     }
                 }
             }
@@ -767,15 +1027,18 @@ struct ResourceInspectorView: View {
     @ViewBuilder private func metadata(_ resource: ResourceSummary) -> some View {
         Form {
             Section("Identity") {
-                LabeledContent("Kind", value: resource.kind)
-                LabeledContent("Name", value: resource.name).textSelection(.enabled)
-                LabeledContent("Namespace", value: resource.namespace ?? "Cluster-scoped")
-                LabeledContent("UID", value: resource.uid).textSelection(.enabled)
-                LabeledContent("API Version", value: resource.apiVersion)
+                detailRow("Kind", value: resource.kind)
+                detailRow("Name", value: resource.name)
+                detailRow("Namespace", value: resource.namespace ?? "Cluster-scoped")
+                detailRow("UID", value: resource.uid, monospaced: true)
+                if let resourceVersion = resource.resourceVersion, !resourceVersion.isEmpty {
+                    detailRow("Resource version", value: resourceVersion, monospaced: true)
+                }
+                detailRow("API Version", value: resource.apiVersion)
             }
             Section("Lifecycle") {
-                LabeledContent("Created", value: resource.createdAt.formatted(date: .abbreviated, time: .shortened))
-                LabeledContent("Age", value: resource.age)
+                detailRow("Created", value: resource.createdAt.formatted(date: .abbreviated, time: .shortened), monospacedDigits: true)
+                detailRow("Age", value: resource.age, monospacedDigits: true)
             }
             if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
                 Section("Annotations & Owners") {
@@ -817,7 +1080,7 @@ struct ResourceInspectorView: View {
                 if !annotations.isEmpty {
                     Section("Annotations") {
                         ForEach(annotations.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
-                            LabeledContent(key, value: value.stringValue ?? "—").textSelection(.enabled)
+                            metadataEntryRow(key: key, value: value.stringValue ?? "—", collapseLongValue: true)
                         }
                     }
                 }
@@ -826,8 +1089,7 @@ struct ResourceInspectorView: View {
                     Section("Owners") {
                         ForEach(Array(owners.enumerated()), id: \.offset) { _, owner in
                             if let value = owner.objectValue {
-                                LabeledContent(value["kind"]?.stringValue ?? "Owner", value: value["name"]?.stringValue ?? "—")
-                                    .textSelection(.enabled)
+                                detailRow(value["kind"]?.stringValue ?? "Owner", value: value["name"]?.stringValue ?? "—")
                             }
                         }
                     }
@@ -842,7 +1104,7 @@ struct ResourceInspectorView: View {
         if resource.raw == nil, store.isHydratingSelectedResource {
             ProgressView("Loading full Kubernetes object…")
                 .controlSize(.small)
-                .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
             PermissionRecoveryEmptyView(
                 diagnostic: diagnostic,
@@ -851,30 +1113,53 @@ struct ResourceInspectorView: View {
                 onCheckAccess: { store.openAccessCheck(prefill: $0) },
                 onRetry: { retryHydration(for: diagnostic) }
             )
-            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             let source = prettyJSON(resource)
             VStack(spacing: 0) {
-                HStack {
+                HStack(spacing: 8) {
                     Text("Sorted, API-faithful object JSON")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Copy JSON") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(source, forType: .string)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Button {
+                        copyJSON(source)
+                    } label: {
+                        if didCopyJSON {
+                            Label("Copied", systemImage: "checkmark")
+                        } else {
+                            Text("Copy JSON")
+                        }
                     }
+                    .controlSize(.small)
+                    .fixedSize()
                     .disabled(resource.raw == nil)
                     .help("Copy the full Kubernetes object as sorted JSON")
+                    .accessibilityLabel("Copy JSON")
                     .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
                 Divider()
                 SyntaxHighlightedTextView(source: source, language: .json)
                     .accessibilityLabel("Raw JSON for \(resource.kind) \(resource.name)")
             }
-            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func copyJSON(_ source: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(source, forType: .string)
+        didCopyJSON = true
+        copiedJSONTask?.cancel()
+        copiedJSONTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            didCopyJSON = false
+            copiedJSONTask = nil
         }
     }
 
@@ -933,6 +1218,17 @@ struct ResourceInspectorView: View {
         return verbs
     }
 
+    private func eventFooterParts(for event: ClusterEvent) -> [String] {
+        var parts: [String] = []
+        if event.count > 1 {
+            parts.append("Count: \(event.count)")
+        }
+        if let source = event.source, !source.isEmpty {
+            parts.append(source)
+        }
+        return parts
+    }
+
     private func helmReleaseName(_ resource: ResourceSummary) -> String? {
         if let name = resource.labels?["name"], !name.isEmpty { return name }
         return resource.raw?.objectValue?["metadata"]?.objectValue?["annotations"]?.objectValue?["meta.helm.sh/release-name"]?.stringValue
@@ -940,23 +1236,39 @@ struct ResourceInspectorView: View {
 
     private func statusColor(_ status: String) -> Color {
         switch status.lowercased() {
-        case "running", "active", "bound", "ready", "healthy": .green
-        case "failed", "error", "unknown", "notready": .red
-        case "pending", "terminating", "progressing": .orange
+        case "running", "active", "bound", "ready", "healthy", "available": .green
+        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": .red
+        case "pending", "terminating", "progressing", "containercreating", "podinitializing": .orange
         default: .secondary
+        }
+    }
+
+    private func statusSymbol(for status: String) -> String? {
+        switch status.lowercased() {
+        case "running", "active", "bound", "ready", "healthy", "available": "checkmark.circle.fill"
+        case "succeeded", "completed": "checkmark.circle"
+        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": "xmark.circle.fill"
+        case "pending", "terminating", "progressing", "containercreating", "podinitializing": "clock.fill"
+        default: nil
         }
     }
 
     private func symbol(for kind: String) -> String {
         switch kind {
         case "Pod": "shippingbox"
-        case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob": "cube.box"
+        case "Node": "server.rack"
+        case "Namespace": "square.stack.3d.up"
+        case "Event": "bell"
+        case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet": "cube.box"
+        case "Job": "play.rectangle"
+        case "CronJob": "clock"
         case "Service", "Ingress", "EndpointSlice": "point.3.connected.trianglepath.dotted"
         case "NetworkPolicy": "shield.lefthalf.filled"
-        case "ConfigMap", "Secret": "doc.text"
+        case "ConfigMap": "doc.text"
+        case "Secret": "key"
+        case "ServiceAccount": "person.badge.key"
         case "PersistentVolume", "PersistentVolumeClaim", "StorageClass": "externaldrive"
-        case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding", "ServiceAccount": "lock.shield"
-        case "Node": "server.rack"
+        case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding": "lock.shield"
         default: "cube"
         }
     }

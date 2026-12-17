@@ -24,6 +24,23 @@ enum WorkspaceGeometry {
     /// flexible column that silently loses its leading content.
     static let browserMinimumWidth: CGFloat = 560
 
+    /// Shared resource-table column width budgets so `ResourceBrowserView`
+    /// and the offline geometry harness enforce the same compact-fit and
+    /// truncation guarantees.
+    static let tableNameMinimumWidth: CGFloat = 220
+    static let tableNameIdealWidth: CGFloat = 300
+    static let tableStatusMinimumWidth: CGFloat = 96
+    static let tableStatusIdealWidth: CGFloat = 124
+    static let tableAgeMinimumWidth: CGFloat = 64
+    static let tableAgeIdealWidth: CGFloat = 76
+    static let tableAgeMaximumWidth: CGFloat = 96
+    static let tableStandardMinimumWidth: CGFloat = 84
+    static let tableStandardIdealWidth: CGFloat = 124
+    static let tableWideMinimumWidth: CGFloat = 140
+    static let tableWideIdealWidth: CGFloat = 190
+    static let tableLabelsMinimumWidth: CGFloat = 180
+    static let tableLabelsIdealWidth: CGFloat = 260
+
     private static let splitDividerAllowance: CGFloat = 20
     private static let tableChromeAllowance: CGFloat = 24
     private static let tableColumnSpacing: CGFloat = 12

@@ -14,10 +14,13 @@ struct SidebarView: View {
                         .truncationMode(.middle)
                 } icon: {
                     Image(systemName: "server.rack")
+                        .foregroundStyle(.secondary)
                 }
                 .font(.headline)
+                .selectionDisabled(true)
                 .help(clusterHeadlineHelp)
                 .accessibilityIdentifier("sidebar.clusterHeadline")
+
                 Label {
                     Text(statusTitle)
                         .lineLimit(1)
@@ -25,10 +28,12 @@ struct SidebarView: View {
                 } icon: {
                     Image(systemName: statusSymbol)
                 }
-                .font(.caption)
+                .font(statusFont)
                 .foregroundStyle(statusColor)
-                .help(statusTitle)
+                .selectionDisabled(true)
+                .help(statusHelp)
                 .accessibilityIdentifier("sidebar.connectionStatus")
+
                 if store.isDisposableOnly {
                     Label {
                         Text("Disposable Session")
@@ -37,12 +42,14 @@ struct SidebarView: View {
                     } icon: {
                         Image(systemName: "shield.lefthalf.filled")
                     }
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .selectionDisabled(true)
                     .help("Disposable-only mode is active. Personal settings and ~/.kube/config are never read or modified.")
                     .accessibilityLabel("Disposable-only session; personal settings and ~/.kube are untouched")
                     .accessibilityIdentifier("sidebar.disposableBadge")
                 }
+
                 if store.connectionState == .ready, let nsDiagnostic = store.namespaceDiagnostic {
                     let isForbidden = nsDiagnostic.category == .forbidden
                     Label {
@@ -50,15 +57,17 @@ struct SidebarView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     } icon: {
-                        Image(systemName: isForbidden ? "hand.raised" : "exclamationmark.triangle")
+                        Image(systemName: isForbidden ? "hand.raised.fill" : "exclamationmark.triangle.fill")
                     }
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.orange)
+                    .selectionDisabled(true)
                     .help(isForbidden
                         ? "Cluster-wide namespace listing is restricted; using scoped namespace access."
                         : "Namespace list could not be loaded; using fallback or custom namespace scope.")
                     .accessibilityLabel(isForbidden ? "Scoped Namespace Access" : "Namespace List Limited")
                 }
+
                 if store.connectionState != .ready && store.connectionState != .connecting {
                     let recoveryLabel = (store.connectionState == .unreachable || store.connectionState == .authenticationFailed || store.connectionState == .accessDenied)
                         ? "Retry Connection"
@@ -69,33 +78,44 @@ struct SidebarView: View {
                         Label(recoveryLabel, systemImage: "arrow.clockwise")
                             .lineLimit(1)
                     }
+                    .controlSize(.small)
+                    .selectionDisabled(true)
                     .disabled(store.isLoading || store.isSelectingContext)
                     .accessibilityIdentifier("sidebar.reloadKubeconfig")
                 }
-                resourceRows(["pods", "nodes", "namespaces", "events"])
             }
-            Section("Workloads") {
-                resourceRows(["deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs"])
-            }
-            Section("Networking") {
-                resourceRows(["services", "ingresses", "networkpolicies", "endpointslices"])
-            }
-            Section("Configuration") {
-                resourceRows(["configmaps", "secrets", "serviceaccounts"])
-            }
-            Section("Storage") {
-                resourceRows(["persistentvolumeclaims", "persistentvolumes", "storageclasses"])
-            }
-            Section("Access") {
-                resourceRows(["roles", "rolebindings", "clusterroles", "clusterrolebindings"])
-            }
+
+            resourceSection("Core", names: ["pods", "nodes", "namespaces", "events"])
+            resourceSection("Workloads", names: ["deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs"])
+            resourceSection("Networking", names: ["services", "ingresses", "networkpolicies", "endpointslices"])
+            resourceSection("Configuration", names: ["configmaps", "secrets", "serviceaccounts"])
+            resourceSection("Storage", names: ["persistentvolumeclaims", "persistentvolumes", "storageclasses"])
+            resourceSection("Access", names: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"])
+
             Section {
                 Button(action: browseResources) {
-                    Label("Browse All Resources…", systemImage: "square.grid.2x2")
-                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Label {
+                            Text("Browse All Resources…")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } icon: {
+                            Image(systemName: "square.grid.2x2")
+                        }
+                        Spacer(minLength: 6)
+                        Text("⌘K")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .selectionDisabled(true)
                 .help("Open the resource catalog and command palette (⌘K)")
-                .accessibilityHint("Open the resource picker")
+                .accessibilityLabel("Browse All Resources")
+                .accessibilityHint("Open the resource picker and command palette")
             }
         }
         .listStyle(.sidebar)
@@ -119,18 +139,23 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func resourceRows(_ names: [String]) -> some View {
-        ForEach(names.compactMap { preferredResource(named: $0) }) { type in
-            Label {
-                Text(Self.sidebarTitle(for: type))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            } icon: {
-                Image(systemName: icon(for: type))
+    private func resourceSection(_ title: String, names: [String]) -> some View {
+        let types = names.compactMap { preferredResource(named: $0) }
+        if !types.isEmpty {
+            Section(title) {
+                ForEach(types) { type in
+                    Label {
+                        Text(Self.sidebarTitle(for: type))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } icon: {
+                        Image(systemName: Self.symbolName(for: type))
+                    }
+                    .help(type.kind)
+                    .accessibilityLabel(type.kind)
+                    .tag(type)
+                }
             }
-            .help(type.kind)
-            .accessibilityLabel(type.kind)
-            .tag(type)
         }
     }
 
@@ -190,9 +215,16 @@ struct SidebarView: View {
 
     private var statusTitle: String {
         if store.connectionState == .ready, store.isReadOnly {
-            return "Read-only"
+            return "Connected · Read-only"
         }
         return store.connectionState.sidebarStatusTitle
+    }
+
+    private var statusHelp: String {
+        if store.connectionState == .ready, store.isReadOnly {
+            return "Connected in Read-only Mode. Mutating operations are blocked locally and in k9k-core (⌥⌘L)."
+        }
+        return statusTitle
     }
 
     private var statusSymbol: String {
@@ -200,6 +232,15 @@ struct SidebarView: View {
             return "lock.fill"
         }
         return store.connectionState.sidebarStatusSymbol
+    }
+
+    private var statusFont: Font {
+        switch store.connectionState {
+        case .ready, .connecting:
+            .caption
+        case .needsKubeconfig, .needsContextSelection, .invalidKubeconfig, .invalidContext, .authenticationFailed, .accessDenied, .unreachable:
+            .caption.weight(.medium)
+        }
     }
 
     private var statusColor: Color {
@@ -211,16 +252,22 @@ struct SidebarView: View {
         }
     }
 
-    private func icon(for type: ResourceType) -> String {
+    static func symbolName(for type: ResourceType) -> String {
         switch type.resource {
         case "pods": "shippingbox"
+        case "nodes": "server.rack"
+        case "namespaces": "square.stack.3d.up"
+        case "events": "bell"
         case "deployments", "daemonsets", "statefulsets", "replicasets": "cube.box"
+        case "jobs": "play.rectangle"
+        case "cronjobs": "clock"
         case "services", "ingresses", "endpoints", "endpointslices": "point.3.connected.trianglepath.dotted"
         case "networkpolicies": "shield.lefthalf.filled"
-        case "configmaps", "secrets": "doc.text"
+        case "configmaps": "doc.text"
+        case "secrets": "key"
+        case "serviceaccounts": "person.badge.key"
         case "persistentvolumeclaims", "persistentvolumes", "storageclasses": "externaldrive"
-        case "roles", "rolebindings", "clusterroles", "clusterrolebindings", "serviceaccounts": "lock.shield"
-        case "nodes": "server.rack"
+        case "roles", "rolebindings", "clusterroles", "clusterrolebindings": "lock.shield"
         default: "cube"
         }
     }

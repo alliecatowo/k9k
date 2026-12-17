@@ -37,6 +37,16 @@ struct WorkspaceGeometryCheck {
             ) == WorkspaceGeometry.browserMinimumWidth,
             "wide in-flow inspector geometry must preserve the browser minimum"
         )
+        precondition(WorkspaceGeometry.sidebarMinimumWidth == 340, "sidebar minimum contract must stay 340pt")
+        precondition(WorkspaceGeometry.inspectorMinimumWidth == 360, "inspector minimum contract must stay 360pt")
+        precondition(WorkspaceGeometry.browserMinimumWidth == 560, "browser minimum contract must stay 560pt")
+        precondition(WorkspaceGeometry.minimumWindowWidth == 1_280, "minimum workspace width contract must stay 1280pt")
+        precondition(
+            WorkspaceGeometry.tableAgeMinimumWidth <= WorkspaceGeometry.tableAgeIdealWidth &&
+                WorkspaceGeometry.tableAgeIdealWidth <= WorkspaceGeometry.tableAgeMaximumWidth,
+            "Age column bounds must remain monotonically ordered"
+        )
+
         precondition(
             WorkspaceGeometry.estimatedTableWidth(minimumColumnWidths: [220, 84, 84, 84]) <= WorkspaceGeometry.browserMinimumWidth,
             "compact browser must fit Name plus three operational columns"
@@ -44,6 +54,25 @@ struct WorkspaceGeometryCheck {
         precondition(
             WorkspaceGeometry.estimatedTableWidth(minimumColumnWidths: [220, 84, 84, 84, 84]) > WorkspaceGeometry.browserMinimumWidth,
             "compact browser must drop a low-priority fifth column instead of scrolling Name off-screen"
+        )
+        precondition(
+            WorkspaceGeometry.estimatedTableWidth(minimumColumnWidths: [
+                WorkspaceGeometry.tableNameMinimumWidth,
+                WorkspaceGeometry.tableStatusMinimumWidth,
+                WorkspaceGeometry.tableStandardMinimumWidth,
+                WorkspaceGeometry.tableAgeMinimumWidth,
+            ]) <= WorkspaceGeometry.browserMinimumWidth,
+            "compact browser must fit Name, Status, one operational column, and Age"
+        )
+        precondition(
+            WorkspaceGeometry.estimatedTableWidth(minimumColumnWidths: [
+                WorkspaceGeometry.tableNameMinimumWidth,
+                WorkspaceGeometry.tableStatusMinimumWidth,
+                WorkspaceGeometry.tableStandardMinimumWidth,
+                WorkspaceGeometry.tableStandardMinimumWidth,
+                WorkspaceGeometry.tableAgeMinimumWidth,
+            ]) > WorkspaceGeometry.browserMinimumWidth,
+            "compact browser must drop a fifth column when Name, Status, two operational columns, and Age exceed 560pt"
         )
         precondition(WorkspaceGeometry.quantizedMeasuredWidth(348) == 352)
         precondition(WorkspaceGeometry.quantizedMeasuredWidth(360) == 368)
