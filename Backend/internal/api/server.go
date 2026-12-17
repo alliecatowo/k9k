@@ -89,9 +89,10 @@ type Server struct {
 	in      io.Reader
 	out     io.Writer
 
-	writeMu  sync.Mutex
-	streamMu sync.Mutex
-	streams  map[string]context.CancelFunc
+	writeMu         sync.Mutex
+	streamMu        sync.Mutex
+	streams         map[string]streamEntry
+	nextStreamToken uint64
 	// Context selection is a stream barrier.  A stream captures the current
 	// generation at registration; once a switch starts, old generations cannot
 	// emit events while the next Kubernetes clients are being installed.
@@ -112,7 +113,7 @@ func NewServer(cluster ClusterClient, input io.Reader, output io.Writer) *Server
 		cluster: cluster,
 		in:      input,
 		out:     output,
-		streams: make(map[string]context.CancelFunc),
+		streams: make(map[string]streamEntry),
 		execs:   make(map[string]*execSession),
 	}
 }
@@ -231,18 +232,19 @@ func (s *Server) setReadOnly(value bool) { s.policyMu.Lock(); s.readOnly = value
 // registerContextStream reserves a stream only while the selected Kubernetes
 // context is stable.  A request that races a context switch gets a structured
 // failure instead of attaching to clients that are about to be replaced.
-func (s *Server) registerContextStream(requestID, streamID string, cancel context.CancelFunc) (uint64, bool) {
+func (s *Server) registerContextStream(requestID, streamID string, cancel context.CancelFunc) (uint64, uint64, bool) {
 	s.contextMu.RLock()
 	defer s.contextMu.RUnlock()
 	if s.contextSwitching {
 		cancel()
 		s.writeFailure(requestID, "context_switching", errors.New("Kubernetes context is changing; retry the stream after the switch completes"), nil)
-		return 0, true
+		return 0, 0, true
 	}
-	if s.registerStreamFailure(requestID, streamID, cancel) {
-		return 0, true
+	token, rejected := s.registerStreamFailureWithToken(requestID, streamID, cancel)
+	if rejected {
+		return 0, 0, true
 	}
-	return s.contextGeneration, false
+	return token, s.contextGeneration, false
 }
 
 // selectContext serializes the complete stream-barrier and client-replacement
@@ -313,6 +315,24 @@ func (s *Server) writeStreamEvent(streamID string, generation uint64, event stri
 		s.write(protocol.Event(streamID, event, result))
 	}
 	s.contextMu.RUnlock()
+}
+
+// closeStreamWithEvent atomically releases the stream slot and emits the
+// terminal closed event in the global contextMu -> streamMu -> writeMu order.
+// That guarantees a client reattaching immediately upon receiving *.closed
+// never races stream_exists and never receives a stale closed event after
+// the replacement stream starts.
+func (s *Server) closeStreamWithEvent(streamID string, token, generation uint64, event string, result any) {
+	s.contextMu.RLock()
+	defer s.contextMu.RUnlock()
+	s.streamMu.Lock()
+	if entry, exists := s.streams[streamID]; exists && entry.token == token {
+		delete(s.streams, streamID)
+	}
+	if !s.contextSwitching && generation == s.contextGeneration {
+		s.write(protocol.Event(streamID, event, result))
+	}
+	s.streamMu.Unlock()
 }
 
 // protectedReadOnlyOperation blocks configuration/kubeconfig writes, cluster
@@ -1661,7 +1681,7 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 	}
 
 	streamContext, cancel := context.WithCancel(ctx)
-	generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
+	token, generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
 	if rejected {
 		return
 	}
@@ -1673,7 +1693,7 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 	}
 	session := &execSession{input: input, resize: resize, stdin: params.stdin()}
 	if !s.registerExecSession(streamID, session) {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		input.Close()
 		if resize != nil {
 			resize.Close()
@@ -1690,7 +1710,7 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 	}
 	if !s.writeStreamResponse(request.ID, streamID, generation, result) {
 		s.unregisterExecSession(streamID)
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		input.Close()
 		if resize != nil {
 			resize.Close()
@@ -1703,7 +1723,7 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 	go func() {
 		defer s.work.Done()
 		defer s.unregisterExecSession(streamID)
-		defer s.unregisterStream(streamID)
+		defer s.unregisterStreamToken(streamID, token)
 		defer cancel()
 		defer input.Close()
 		if resize != nil {
@@ -1736,7 +1756,8 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 			s.writeStreamEvent(streamID, generation, "exec.error", closeResult)
 		}
 		closeResult["reason"] = reason
-		s.writeStreamEvent(streamID, generation, "exec.closed", closeResult)
+		s.unregisterExecSession(streamID)
+		s.closeStreamWithEvent(streamID, token, generation, "exec.closed", closeResult)
 	}()
 }
 
@@ -1762,7 +1783,7 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 		return
 	}
 	streamContext, cancel := context.WithCancel(ctx)
-	generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
+	token, generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
 	if rejected {
 		return
 	}
@@ -1774,7 +1795,7 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 	}
 	session := &execSession{input: input, resize: resize, stdin: params.stdin()}
 	if !s.registerExecSession(streamID, session) {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		input.Close()
 		if resize != nil {
 			resize.Close()
@@ -1786,7 +1807,7 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 	result := map[string]any{"streamID": streamID, "status": "started", "namespace": params.Namespace, "pod": params.Pod, "container": params.Container, "attach": true, "tty": params.tty(), "stdin": params.stdin()}
 	if !s.writeStreamResponse(request.ID, streamID, generation, result) {
 		s.unregisterExecSession(streamID)
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		input.Close()
 		if resize != nil {
 			resize.Close()
@@ -1799,7 +1820,7 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 	go func() {
 		defer s.work.Done()
 		defer s.unregisterExecSession(streamID)
-		defer s.unregisterStream(streamID)
+		defer s.unregisterStreamToken(streamID, token)
 		defer cancel()
 		defer input.Close()
 		if resize != nil {
@@ -1823,7 +1844,8 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 			}
 			s.writeStreamEvent(streamID, generation, "exec.error", closeResult)
 		}
-		s.writeStreamEvent(streamID, generation, "exec.closed", closeResult)
+		s.unregisterExecSession(streamID)
+		s.closeStreamWithEvent(streamID, token, generation, "exec.closed", closeResult)
 	}()
 }
 
@@ -1895,11 +1917,11 @@ func (s *Server) startPortForward(ctx context.Context, request protocol.Request)
 	}
 
 	streamContext, cancel := context.WithCancel(ctx)
-	generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
+	token, generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
 	if rejected {
 		return
 	}
-	defer s.unregisterStream(streamID)
+	defer s.unregisterStreamToken(streamID, token)
 	defer cancel()
 
 	ready := make(chan PortForwardBinding, 1)
@@ -1960,7 +1982,7 @@ func (s *Server) startPortForward(ctx context.Context, request protocol.Request)
 		reason = "error"
 		s.writeStreamEvent(streamID, generation, "portforward.error", map[string]any{"message": forwardErr.Error()})
 	}
-	s.writeStreamEvent(streamID, generation, "portforward.closed", map[string]any{"reason": reason})
+	s.closeStreamWithEvent(streamID, token, generation, "portforward.closed", map[string]any{"reason": reason})
 }
 
 const (
@@ -2025,13 +2047,13 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 		return
 	}
 	streamContext, cancel := context.WithCancel(ctx)
-	generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
+	token, generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
 	if rejected {
 		return
 	}
 	stream, err := s.cluster.PodLogs(streamContext, params.request())
 	if err != nil {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		cancel()
 		s.writeFailure(request.ID, "kubernetes_error", err, classifyKubeError(err, errorContext{
 			Verb: "get", Version: "v1", Resource: "pods", Subresource: "log",
@@ -2040,7 +2062,7 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 		return
 	}
 	if !s.writeStreamResponse(request.ID, streamID, generation, map[string]any{"streamID": streamID, "status": "started"}) {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		cancel()
 		_ = stream.Close()
 		return
@@ -2048,12 +2070,24 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
-		defer s.unregisterStream(streamID)
+		defer s.unregisterStreamToken(streamID, token)
 		defer cancel()
-		defer stream.Close()
+		var closeOnce sync.Once
+		closeStream := func() { closeOnce.Do(func() { _ = stream.Close() }) }
+		// Closing the log body immediately on context cancellation unblocks
+		// scanner.Scan() even for stalled HTTP streams or test pipes.
+		stopClose := context.AfterFunc(streamContext, closeStream)
+		defer func() {
+			stopClose()
+			closeStream()
+		}()
+
 		scanner := bufio.NewScanner(stream)
 		scanner.Buffer(make([]byte, 64*1024), maxRequestBytes)
 		for scanner.Scan() {
+			if streamContext.Err() != nil {
+				break
+			}
 			s.writeStreamEvent(streamID, generation, "logs.data", map[string]any{"line": scanner.Text()})
 		}
 		reason := "completed"
@@ -2064,7 +2098,9 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 			s.writeStreamEvent(streamID, generation, "logs.error", map[string]any{"message": err.Error()})
 			reason = "error"
 		}
-		s.writeStreamEvent(streamID, generation, "logs.closed", map[string]any{"reason": reason})
+		stopClose()
+		closeStream()
+		s.closeStreamWithEvent(streamID, token, generation, "logs.closed", map[string]any{"reason": reason})
 	}()
 }
 
@@ -2084,14 +2120,14 @@ func (s *Server) startWatch(ctx context.Context, request protocol.Request) {
 	}
 
 	watchContext, cancel := context.WithCancel(ctx)
-	generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
+	token, generation, rejected := s.registerContextStream(request.ID, streamID, cancel)
 	if rejected {
 		return
 	}
 
 	watcher, watchErr := s.cluster.Watch(watchContext, params.gvr(), params.Namespace, params.isNamespaced(), params.Selector, params.FieldSelector, params.ResourceVersion)
 	if watchErr != nil {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		cancel()
 		namespaced := params.isNamespaced()
 		s.writeFailure(request.ID, "kubernetes_error", watchErr, classifyKubeError(watchErr, errorContext{
@@ -2102,7 +2138,7 @@ func (s *Server) startWatch(ctx context.Context, request protocol.Request) {
 	}
 
 	if !s.writeStreamResponse(request.ID, streamID, generation, map[string]any{"streamID": streamID, "status": "started"}) {
-		s.unregisterStream(streamID)
+		s.unregisterStreamToken(streamID, token)
 		cancel()
 		watcher.Stop()
 		return
@@ -2110,7 +2146,7 @@ func (s *Server) startWatch(ctx context.Context, request protocol.Request) {
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
-		defer s.unregisterStream(streamID)
+		defer s.unregisterStreamToken(streamID, token)
 		defer cancel()
 		defer watcher.Stop()
 		s.writeStreamEvent(streamID, generation, "resource.watch.started", map[string]any{"gvr": params.gvrString(), "namespace": params.Namespace, "resourceVersion": params.ResourceVersion})
@@ -2138,7 +2174,7 @@ func (s *Server) startWatch(ctx context.Context, request protocol.Request) {
 		if watchContext.Err() != nil {
 			reason = "cancelled"
 		}
-		s.writeStreamEvent(streamID, generation, "resource.watch.closed", map[string]any{"reason": reason})
+		s.closeStreamWithEvent(streamID, token, generation, "resource.watch.closed", map[string]any{"reason": reason})
 	}()
 }
 
@@ -2172,10 +2208,10 @@ func (s *Server) execSession(id string) *execSession {
 
 func (s *Server) cancelStream(id string) bool {
 	s.streamMu.Lock()
-	cancel, exists := s.streams[id]
+	entry, exists := s.streams[id]
 	s.streamMu.Unlock()
 	if exists {
-		cancel()
+		entry.cancel()
 	}
 	return exists
 }
@@ -2183,9 +2219,10 @@ func (s *Server) cancelStream(id string) bool {
 func (s *Server) cancelAllStreams() {
 	s.streamMu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(s.streams))
-	for _, cancel := range s.streams {
-		cancels = append(cancels, cancel)
+	for _, entry := range s.streams {
+		cancels = append(cancels, entry.cancel)
 	}
+	clear(s.streams)
 	s.streamMu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
