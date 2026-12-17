@@ -38,15 +38,20 @@ struct RolloutHistorySection: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(revision.revision?.isEmpty == false ? "Revision \(revision.revision!)" : revision.name)
                                         .fontWeight(.medium)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Text(revision.name)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(revision.name)
                                 }
                                 Spacer(minLength: 8)
                                 Text(revision.status)
                                     .font(.caption)
                                     .foregroundStyle(statusColor(revision.status))
+                                    .fixedSize()
                                 Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tertiary)
@@ -71,23 +76,15 @@ struct RolloutHistorySection: View {
                 }
                 .disabled(isLoading)
             } else if let diagnostic {
+                let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
                 LabeledContent("History", value: diagnostic.category == .forbidden ? "Permission Denied" : "Unavailable")
-                Text(diagnostic.explanation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(diagnostic.recoveryHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !diagnostic.rawDetail.isEmpty {
-                    Text(diagnostic.rawDetail)
-                        .font(.caption2.monospaced())
+                if !guidance.isEmpty {
+                    Text(guidance)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: 8) {
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     Button("Try Again") {
                         Task { await store.loadRolloutHistory(for: resource, type: type) }
                     }
@@ -95,6 +92,8 @@ struct RolloutHistorySection: View {
                         Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
                     }
                 }
+                .controlSize(.small)
+                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
             } else {
                 Button("Load Revision History") {
                     Task { await store.loadRolloutHistory(for: resource, type: type) }
@@ -138,27 +137,21 @@ private struct RolloutRevisionInspectionView: View {
             Form {
                 if let diagnostic = store.rolloutRollbackDiagnostic {
                     Section("Rollback Recovery") {
+                        let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
                         Label(diagnostic.title, systemImage: diagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                            .font(.callout.weight(.medium))
                             .foregroundStyle(.orange)
-                            .fontWeight(.medium)
-                        Text(diagnostic.explanation)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(diagnostic.recoveryHint)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if !diagnostic.rawDetail.isEmpty {
-                            Text(diagnostic.rawDetail)
-                                .font(.caption2.monospaced())
+                        if !guidance.isEmpty {
+                            Text(guidance)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         if let prefill = diagnostic.accessCheckPrefill {
                             Button("Check Update Access…") { accessCheckPrefill = prefill }
+                                .controlSize(.small)
                         }
+                        DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
                     }
                 }
                 Section("Revision") {

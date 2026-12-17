@@ -28,7 +28,7 @@ struct OnboardingRecoveryView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 16) {
                 headerSection
                 if store.isDisposableOnly {
                     disposableSessionBanner
@@ -37,10 +37,12 @@ struct OnboardingRecoveryView: View {
                 if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
                     contextSelectionErrorSection(selectionError)
                 }
-                if let status = store.kubeconfigStatus, !status.diagnostics.isEmpty {
-                    diagnosticsSection(status.diagnostics)
+                if let status = store.kubeconfigStatus,
+                   !status.diagnostics.isEmpty || ((store.connectionState == .invalidKubeconfig || store.connectionState == .invalidContext) && !(status.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) {
+                    diagnosticsSection(status)
                 }
-                if let diagnostic = store.connectionDiagnostic {
+                if let diagnostic = store.connectionDiagnostic,
+                   shouldShowConnectionDiagnosticSection(diagnostic) {
                     connectionDiagnosticSection(diagnostic)
                 }
                 if !store.contexts.isEmpty {
@@ -50,8 +52,8 @@ struct OnboardingRecoveryView: View {
                     kubeconfigPathsSection(status)
                 }
             }
-            .frame(maxWidth: 680, alignment: .leading)
-            .padding(28)
+            .frame(maxWidth: 660, alignment: .leading)
+            .padding(22)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .background(WindowBackgroundShapeStyle.windowBackground)
@@ -84,11 +86,11 @@ struct OnboardingRecoveryView: View {
                 "K9k did not find a kubeconfig file at the configured location. Choose an existing kubeconfig file or create one (for example with kind, minikube, or your cloud CLI) and reload."
             }
         case .invalidKubeconfig:
-            store.kubeconfigStatus?.error ?? "K9k could not read or parse the configured kubeconfig file."
+            "K9k could not read or parse the configured kubeconfig file. Choose another file or inspect technical details below."
         case .needsContextSelection:
             "Your kubeconfig defines \(store.contexts.count) context\(store.contexts.count == 1 ? "" : "s"), but no current-context is selected. Choose one below to connect."
         case .invalidContext:
-            store.kubeconfigStatus?.error ?? "The kubeconfig current-context cannot be loaded. Pick a working context below or inspect context references."
+            "The kubeconfig current-context cannot be loaded. Pick a working context below or inspect context references."
         case .authenticationFailed, .accessDenied, .unreachable:
             store.connectionDiagnostic?.explanation ?? "K9k could not reach the Kubernetes API server for the selected context."
         case .ready:
@@ -119,22 +121,23 @@ struct OnboardingRecoveryView: View {
     }
 
     private var headerSection: some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: 12) {
             if store.connectionState == .connecting {
                 ProgressView()
                     .controlSize(.regular)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
             } else {
                 Image(systemName: symbolName)
-                    .font(.system(size: 28, weight: .medium))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(symbolColor)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                     .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(headline)
-                    .font(.title2.weight(.semibold))
+                    .font(.title3.weight(.semibold))
                 Text(summaryText)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -164,25 +167,26 @@ struct OnboardingRecoveryView: View {
 
     private func contextSelectionErrorSection(_ message: String) -> some View {
         GroupBox("Context Connection Notice") {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .accessibilityHidden(true)
                 Text(message)
-                    .font(.callout)
+                    .font(.caption)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Dismiss") { store.contextSelectionError = nil }
                     .controlSize(.small)
+                    .fixedSize()
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
         }
         .accessibilityIdentifier("onboarding.contextSelectionError")
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 10) {
+        WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
             Button {
                 Task { await store.reloadKubeconfig() }
             } label: {
@@ -218,42 +222,52 @@ struct OnboardingRecoveryView: View {
         }
     }
 
-    private func diagnosticsSection(_ diagnostics: [KubeconfigDiagnostic]) -> some View {
-        GroupBox("Diagnostics") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(diagnostics) { diagnostic in
-                    Label {
-                        Text(diagnostic.message)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    } icon: {
-                        Image(systemName: diagnostic.symbolName)
-                            .foregroundStyle(diagnostic.severity == "error" ? .red : .orange)
-                    }
-                    .font(.callout)
+    private func diagnosticsSection(_ status: KubeconfigStatus) -> some View {
+        let count = status.diagnostics.count
+        let summary = count > 0
+            ? "\(count) kubeconfig \(count == 1 ? "issue" : "issues") reported. Expand Technical Details to inspect parser and reference messages."
+            : "Kubeconfig validation reported an error. Expand Technical Details to inspect the raw message."
+        return GroupBox("Diagnostics") {
+            VStack(alignment: .leading, spacing: 6) {
+                Label {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: status.diagnostics.contains(where: { $0.severity == "error" }) ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                        .foregroundStyle(status.diagnostics.contains(where: { $0.severity == "error" }) ? .red : .orange)
                 }
+                KubeconfigDiagnosticsDisclosure(error: status.error, diagnostics: status.diagnostics)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
         }
     }
 
+    private func shouldShowConnectionDiagnosticSection(_ diagnostic: OperationalDiagnostic) -> Bool {
+        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDistinctHint = !hint.isEmpty && hint.caseInsensitiveCompare(explanation) != .orderedSame
+        let hasRawDetail = !diagnostic.rawDetail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasDistinctHint || hasRawDetail
+    }
+
     private func connectionDiagnosticSection(_ diagnostic: OperationalDiagnostic) -> some View {
-        GroupBox("Recovery Details") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(diagnostic.recoveryHint)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !diagnostic.rawDetail.isEmpty {
-                    Text(diagnostic.rawDetail)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showsHint = !hint.isEmpty && hint.caseInsensitiveCompare(explanation) != .orderedSame
+        return GroupBox("Recovery Details") {
+            VStack(alignment: .leading, spacing: 6) {
+                if showsHint {
+                    Text(hint)
+                        .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic, includeExplanation: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
         }
     }
 
@@ -263,11 +277,14 @@ struct OnboardingRecoveryView: View {
                 ForEach(store.contexts) { context in
                     let isInvalidCurrent = store.connectionState == .invalidContext
                         && store.kubeconfigStatus?.currentContext == context.name
-                    HStack(spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(context.name)
                                     .fontWeight(context.id == store.selectedContext?.id ? .semibold : .medium)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(context.name)
                                 if isInvalidCurrent {
                                     Text("Invalid Current")
                                         .font(.caption2.weight(.medium))
@@ -275,21 +292,29 @@ struct OnboardingRecoveryView: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.orange.opacity(0.14), in: Capsule())
+                                        .fixedSize()
                                 }
                             }
                             Text("Cluster: \(context.cluster.isEmpty ? "—" : context.cluster) · User: \(context.user.isEmpty ? "—" : context.user)\(context.namespace?.isEmpty == false ? " · Namespace: \(context.namespace!)" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
-                        if isInvalidCurrent {
-                            Button("Inspect…", action: openContextManager)
-                                .disabled(store.isLoading || store.isSelectingContext)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            if isInvalidCurrent {
+                                Button("Inspect…", action: openContextManager)
+                                    .controlSize(.small)
+                                    .disabled(store.isLoading || store.isSelectingContext)
+                                    .fixedSize()
+                            }
+                            Button("Connect") {
+                                Task { await store.selectContext(context) }
+                            }
+                            .controlSize(.small)
+                            .disabled(store.isLoading || store.isSelectingContext)
+                            .fixedSize()
                         }
-                        Button("Connect") {
-                            Task { await store.selectContext(context) }
-                        }
-                        .disabled(store.isLoading || store.isSelectingContext)
                     }
                     if context.id != store.contexts.last?.id {
                         Divider()
@@ -298,6 +323,7 @@ struct OnboardingRecoveryView: View {
                 Text("Only context, cluster, and user reference names are shown. Credentials and cluster endpoints remain inside kubeconfig.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -321,10 +347,12 @@ struct OnboardingRecoveryView: View {
                                 Text(file.path)
                                     .font(.caption.monospaced())
                                     .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 if let error = file.error, !error.isEmpty {
                                     Text(error)
                                         .font(.caption)
                                         .foregroundStyle(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 } else if !file.exists {
                                     Text("File does not exist")
                                         .font(.caption)
@@ -352,38 +380,49 @@ struct InlineRecoveryBanner: View {
     var onRetry: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        let subtitle = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: diagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle.fill")
+                .font(.callout)
                 .foregroundStyle(.orange)
-                .padding(.top, 2)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(diagnostic.title)
-                    .font(.callout.weight(.semibold))
-                Text(diagnostic.recoveryHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if !subtitle.isEmpty, subtitle.caseInsensitiveCompare(diagnostic.title) != .orderedSame {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(OperationalDiagnosticPresentation.bannerTooltip(for: diagnostic))
             HStack(spacing: 6) {
                 if let title = secondaryActionTitle, let action = onSecondaryAction {
                     Button(title, action: action)
                         .controlSize(.small)
+                        .fixedSize()
                 }
                 if let prefill = diagnostic.accessCheckPrefill, let onCheckAccess {
                     Button("Check Access…") { onCheckAccess(prefill) }
                         .controlSize(.small)
+                        .fixedSize()
                 }
                 if diagnostic.canRetry, let onRetry {
                     Button("Retry", action: onRetry)
                         .controlSize(.small)
+                        .fixedSize()
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .background(Color.orange.opacity(0.08))
+        .overlay(alignment: .top) { Divider() }
         .overlay(alignment: .bottom) { Divider() }
         .accessibilityElement(children: .contain)
     }
@@ -402,27 +441,25 @@ struct PermissionRecoveryEmptyView: View {
     var onRetry: (() -> Void)? = nil
 
     var body: some View {
+        let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 Image(systemName: symbolName)
-                    .font(.system(size: 32, weight: .medium))
+                    .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(diagnostic.category == .forbidden ? .orange : .secondary)
                     .accessibilityHidden(true)
                 Text(diagnostic.title)
                     .font(.headline)
                     .multilineTextAlignment(.center)
-                Text(diagnostic.explanation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(diagnostic.recoveryHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !guidance.isEmpty {
+                    Text(guidance)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                HStack(spacing: 8) {
+                WrappingHStackLayout(alignment: .center, horizontalSpacing: 8, verticalSpacing: 6) {
                     if let suggested = diagnostic.suggestedNamespace, let onSwitchToNamespace {
                         Button("Use Namespace “\(suggested)”") {
                             onSwitchToNamespace(suggested)
@@ -449,22 +486,15 @@ struct PermissionRecoveryEmptyView: View {
                         Button("Retry", action: onRetry)
                     }
                 }
+                .controlSize(.small)
                 .padding(.top, 2)
 
-                if !diagnostic.rawDetail.isEmpty {
-                    Text(diagnostic.rawDetail)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(10)
-                        .frame(maxWidth: 520, alignment: .leading)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
+                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
+                    .frame(maxWidth: 460, alignment: .leading)
+                    .padding(.top, 4)
             }
-            .padding(24)
-            .frame(maxWidth: 560)
+            .padding(18)
+            .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
     }
@@ -476,6 +506,268 @@ struct PermissionRecoveryEmptyView: View {
         case .notFound: "doc.questionmark"
         default: "exclamationmark.triangle"
         }
+    }
+}
+
+/// Shared plain-English diagnostic presentation helpers so permission and error
+/// surfaces stay scannable without stacking redundant prose or raw error walls.
+enum OperationalDiagnosticPresentation {
+    static func conciseGuidance(for diagnostic: OperationalDiagnostic) -> String {
+        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hint.isEmpty { return hint }
+        return explanation
+    }
+
+    static func supplementalExplanation(for diagnostic: OperationalDiagnostic) -> String? {
+        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !explanation.isEmpty,
+              !hint.isEmpty,
+              explanation.caseInsensitiveCompare(hint) != .orderedSame,
+              !hint.localizedCaseInsensitiveContains(explanation) else {
+            return nil
+        }
+        return explanation
+    }
+
+    static func bannerTooltip(for diagnostic: OperationalDiagnostic) -> String {
+        let title = diagnostic.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explanation = diagnostic.explanation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = diagnostic.recoveryHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lines: [String] = []
+        if !title.isEmpty { lines.append(title) }
+        if !explanation.isEmpty, explanation.caseInsensitiveCompare(title) != .orderedSame {
+            lines.append(explanation)
+        }
+        if !hint.isEmpty, hint.caseInsensitiveCompare(explanation) != .orderedSame, hint.caseInsensitiveCompare(title) != .orderedSame {
+            lines.append(hint)
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Collapsed disclosure for raw Kubernetes/Go error details and supplemental
+/// context so operators can expand full technical output on demand without
+/// cluttering primary workspace or inspector surfaces.
+struct DiagnosticTechnicalDetailsDisclosure: View {
+    let summary: String?
+    let rawDetail: String
+    var label: String = "Technical Details"
+    @State private var isExpanded = false
+
+    init(summary: String? = nil, rawDetail: String, label: String = "Technical Details") {
+        self.summary = summary
+        self.rawDetail = rawDetail
+        self.label = label
+    }
+
+    init(diagnostic: OperationalDiagnostic, includeExplanation: Bool = true, label: String = "Technical Details") {
+        self.summary = includeExplanation ? OperationalDiagnosticPresentation.supplementalExplanation(for: diagnostic) : nil
+        self.rawDetail = diagnostic.rawDetail
+        self.label = label
+    }
+
+    private var trimmedSummary: String {
+        summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var trimmedRawDetail: String {
+        rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var detailKey: String {
+        "\(trimmedSummary)\u{0}\(trimmedRawDetail)"
+    }
+
+    var body: some View {
+        if !trimmedSummary.isEmpty || !trimmedRawDetail.isEmpty {
+            DisclosureGroup(isExpanded: $isExpanded) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !trimmedSummary.isEmpty {
+                        Text(trimmedSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !trimmedRawDetail.isEmpty {
+                        Text(trimmedRawDetail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            } label: {
+                Text(label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .onChange(of: detailKey) { _, _ in isExpanded = false }
+            .accessibilityIdentifier("diagnostic.technicalDetails")
+        }
+    }
+}
+
+private struct KubeconfigDiagnosticsDisclosure: View {
+    let error: String?
+    let diagnostics: [KubeconfigDiagnostic]
+    @State private var isExpanded = false
+
+    private var trimmedError: String {
+        error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var showsStandaloneError: Bool {
+        guard !trimmedError.isEmpty else { return false }
+        return !diagnostics.contains(where: { $0.message.localizedCaseInsensitiveContains(trimmedError) })
+    }
+
+    private var contentKey: String {
+        "\(trimmedError)|\(diagnostics.map { "\($0.code):\($0.message)" }.joined(separator: ";"))"
+    }
+
+    var body: some View {
+        if showsStandaloneError || !diagnostics.isEmpty {
+            DisclosureGroup(isExpanded: $isExpanded) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if showsStandaloneError {
+                        Text(trimmedError)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    ForEach(diagnostics) { diagnostic in
+                        Label {
+                            Text(diagnostic.message)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: diagnostic.symbolName)
+                                .font(.caption)
+                                .foregroundStyle(diagnostic.severity == "error" ? .red : .orange)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            } label: {
+                Text("Technical Details")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .onChange(of: contentKey) { _, _ in isExpanded = false }
+            .accessibilityIdentifier("onboarding.diagnosticsTechnicalDetails")
+        }
+    }
+}
+
+/// Compact wrapping button-row layout so recovery action bars never clip inside
+/// narrow inspectors or compact browser widths.
+struct WrappingHStackLayout: Layout {
+    enum Alignment: Sendable {
+        case leading
+        case center
+        case trailing
+    }
+
+    var alignment: Alignment = .leading
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = computeRows(proposalWidth: proposal.width, subviews: subviews)
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.enumerated().reduce(CGFloat(0)) { total, item in
+            total + item.element.height + (item.offset > 0 ? verticalSpacing : 0)
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(proposalWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x: CGFloat
+            switch alignment {
+            case .leading:
+                x = bounds.minX
+            case .center:
+                x = bounds.minX + max(0, (bounds.width - row.width) / 2)
+            case .trailing:
+                x = bounds.maxX - row.width
+            }
+            for item in row.items {
+                let itemY = y + (row.height - item.size.height) / 2
+                item.subview.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(proposalWidth: CGFloat?, subviews: Subviews) -> [Row] {
+        let maxWidth: CGFloat = if let width = proposalWidth, width.isFinite {
+            max(0, width)
+        } else {
+            .infinity
+        }
+        var rows: [Row] = []
+        var current = Row()
+
+        for subview in subviews {
+            let idealSize = subview.sizeThatFits(.unspecified)
+            let effectiveSize: CGSize = if maxWidth.isFinite, idealSize.width > maxWidth {
+                subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            } else {
+                idealSize
+            }
+            let neededWidth = current.items.isEmpty ? effectiveSize.width : (current.width + horizontalSpacing + effectiveSize.width)
+
+            if !current.items.isEmpty, neededWidth > maxWidth {
+                rows.append(current)
+                current = Row()
+            }
+            if !current.items.isEmpty {
+                current.width += horizontalSpacing
+            }
+            current.items.append(RowItem(subview: subview, size: effectiveSize))
+            current.width += effectiveSize.width
+            current.height = max(current.height, effectiveSize.height)
+        }
+        if !current.items.isEmpty {
+            rows.append(current)
+        }
+        return rows
     }
 }
 
@@ -501,10 +793,12 @@ struct CustomNamespaceSheet: View {
                     Text("Use this when your RBAC role permits reading workloads in a specific namespace without cluster-wide namespace listing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !trimmed.isEmpty && !isValid {
                         Text("Namespace names must be lowercase letters, digits, or hyphens (1–63 characters, starting and ending with a letter or digit).")
                             .font(.caption)
                             .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

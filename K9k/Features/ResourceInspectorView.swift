@@ -106,28 +106,40 @@ struct ResourceInspectorView: View {
     }
 
     private func inspectorHeader(_ resource: ResourceSummary) -> some View {
-        HStack(spacing: 10) {
+        let subtitle = resource.namespace?.isEmpty == false ? "\(resource.kind) · \(resource.namespace!)" : resource.kind
+        return HStack(alignment: .center, spacing: 10) {
             Image(systemName: symbol(for: resource.kind))
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(resource.name).font(.headline).lineLimit(1)
-                Text(resource.namespace?.isEmpty == false ? "\(resource.kind) · \(resource.namespace!)" : resource.kind)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(resource.name)
+                    .font(.headline)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(resource.name)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(subtitle)
+                    Spacer(minLength: 8)
+                    Text(resource.status)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor(resource.status))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 160, alignment: .trailing)
+                        .layoutPriority(1)
+                        .help(resource.status)
+                }
             }
-            .layoutPriority(1)
-            Spacer(minLength: 8)
-            Text(resource.status)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(statusColor(resource.status))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 104, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(resource.kind) \(resource.name), \(resource.namespace?.isEmpty == false ? "namespace \(resource.namespace!)" : "cluster-scoped"), status \(resource.status)")
     }
@@ -171,30 +183,24 @@ struct ResourceInspectorView: View {
             resourceSummary(resource)
             if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
                 Section("Object Details") {
+                    let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: hydrationDiagnostic)
                     Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(.orange)
-                        .fontWeight(.medium)
-                    Text(hydrationDiagnostic.explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(hydrationDiagnostic.recoveryHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !hydrationDiagnostic.rawDetail.isEmpty {
-                        Text(hydrationDiagnostic.rawDetail)
-                            .font(.caption2.monospaced())
+                    if !guidance.isEmpty {
+                        Text(guidance)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack(spacing: 8) {
+                    WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                         Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
                         if let prefill = hydrationDiagnostic.accessCheckPrefill {
                             Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
                         }
                     }
+                    .controlSize(.small)
+                    DiagnosticTechnicalDetailsDisclosure(diagnostic: hydrationDiagnostic)
                 }
             }
             if overviewDetailsResourceID == resource.id {
@@ -256,11 +262,20 @@ struct ResourceInspectorView: View {
 
     @ViewBuilder private func resourceSummary(_ resource: ResourceSummary) -> some View {
         Section("Resource") {
-            LabeledContent("Kind", value: resource.kind)
-            LabeledContent("Name", value: resource.name)
-            LabeledContent("Namespace", value: resource.namespace ?? "Cluster-scoped")
-            LabeledContent("Status", value: resource.status)
+            detailRow("Kind", value: resource.kind)
+            detailRow("Name", value: resource.name)
+            detailRow("Namespace", value: resource.namespace ?? "Cluster-scoped")
+            detailRow("Status", value: resource.status)
             LabeledContent("Age", value: resource.age)
+        }
+    }
+
+    private func detailRow(_ label: String, value: String) -> some View {
+        LabeledContent(label) {
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         }
     }
 
@@ -354,34 +369,37 @@ struct ResourceInspectorView: View {
             Section("Metrics") { LabeledContent("Usage") { ProgressView().controlSize(.small) } }
         } else if let diagnostic = store.metricsDiagnostic, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") {
+                let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
                 LabeledContent("Usage", value: diagnostic.category == .forbidden ? "Permission Denied" : "Unavailable")
-                Text(diagnostic.explanation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(diagnostic.recoveryHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !diagnostic.rawDetail.isEmpty {
-                    Text(diagnostic.rawDetail)
-                        .font(.caption2.monospaced())
+                if !guidance.isEmpty {
+                    Text(guidance)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let prefill = diagnostic.accessCheckPrefill {
-                    Button("Check Metrics Access…") { store.openAccessCheck(prefill: prefill) }
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                    if let prefill = diagnostic.accessCheckPrefill {
+                        Button("Check Metrics Access…") { store.openAccessCheck(prefill: prefill) }
+                    }
+                    Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
                 }
-                Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
-                Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                .controlSize(.small)
+                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
             }
         } else if let message = store.metricsUnavailableMessage, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") {
                 LabeledContent("Usage", value: "Unavailable")
-                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
-                Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                    Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
+                }
+                .controlSize(.small)
             }
         }
     }
@@ -428,10 +446,10 @@ struct ResourceInspectorView: View {
         let spec = raw["spec"]?.objectValue ?? [:]
         let status = raw["status"]?.objectValue ?? [:]
         Section("Pod") {
-            if let node = spec["nodeName"]?.stringValue { LabeledContent("Node", value: node) }
-            if let serviceAccount = spec["serviceAccountName"]?.stringValue { LabeledContent("Service account", value: serviceAccount) }
-            if let podIP = status["podIP"]?.stringValue { LabeledContent("Pod IP", value: podIP) }
-            if let hostIP = status["hostIP"]?.stringValue { LabeledContent("Host IP", value: hostIP) }
+            if let node = spec["nodeName"]?.stringValue { detailRow("Node", value: node) }
+            if let serviceAccount = spec["serviceAccountName"]?.stringValue { detailRow("Service account", value: serviceAccount) }
+            if let podIP = status["podIP"]?.stringValue { detailRow("Pod IP", value: podIP) }
+            if let hostIP = status["hostIP"]?.stringValue { detailRow("Host IP", value: hostIP) }
             if let qos = status["qosClass"]?.stringValue { LabeledContent("QoS class", value: qos) }
             if let policy = spec["restartPolicy"]?.stringValue { LabeledContent("Restart policy", value: policy) }
         }
@@ -491,13 +509,13 @@ struct ResourceInspectorView: View {
         let status = raw["status"]?.objectValue ?? [:]
         Section("Service") {
             LabeledContent("Type", value: spec["type"]?.stringValue ?? "ClusterIP")
-            if let clusterIP = spec["clusterIP"]?.stringValue { LabeledContent("Cluster IP", value: clusterIP) }
+            if let clusterIP = spec["clusterIP"]?.stringValue { detailRow("Cluster IP", value: clusterIP) }
             let clusterIPs = spec["clusterIPs"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            if clusterIPs.count > 1 { LabeledContent("Cluster IPs", value: clusterIPs.joined(separator: ", ")) }
-            if let external = spec["externalName"]?.stringValue, !external.isEmpty { LabeledContent("External name", value: external) }
+            if clusterIPs.count > 1 { detailRow("Cluster IPs", value: clusterIPs.joined(separator: ", ")) }
+            if let external = spec["externalName"]?.stringValue, !external.isEmpty { detailRow("External name", value: external) }
             if let affinity = spec["sessionAffinity"]?.stringValue { LabeledContent("Session affinity", value: affinity) }
             let selector = spec["selector"]?.objectValue ?? [:]
-            if !selector.isEmpty { LabeledContent("Selector", value: selector.keys.sorted().map { "\($0)=\(selector[$0]?.stringValue ?? "")" }.joined(separator: ", ")) }
+            if !selector.isEmpty { detailRow("Selector", value: selector.keys.sorted().map { "\($0)=\(selector[$0]?.stringValue ?? "")" }.joined(separator: ", ")) }
         }
         let ports = spec["ports"]?.arrayValue ?? []
         if !ports.isEmpty {
@@ -508,14 +526,14 @@ struct ResourceInspectorView: View {
                         let number = value["port"]?.intValue.map(String.init) ?? "—"
                         let target = scalar(value["targetPort"]) ?? number
                         let nodePort = value["nodePort"]?.intValue.map { " · node \($0)" } ?? ""
-                        LabeledContent(name ?? "Port \(number)", value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)")
+                        detailRow(name ?? "Port \(number)", value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)")
                     }
                 }
             }
         }
         let ingress = status["loadBalancer"]?.objectValue?["ingress"]?.arrayValue ?? []
         let endpoints = ingress.compactMap { $0.objectValue?["ip"]?.stringValue ?? $0.objectValue?["hostname"]?.stringValue }
-        if !endpoints.isEmpty { Section("Load Balancer") { LabeledContent("Ingress", value: endpoints.joined(separator: ", ")).textSelection(.enabled) } }
+        if !endpoints.isEmpty { Section("Load Balancer") { detailRow("Ingress", value: endpoints.joined(separator: ", ")) } }
         }
     }
 
@@ -525,15 +543,15 @@ struct ResourceInspectorView: View {
         let status = raw["status"]?.objectValue ?? [:]
         Section("Scheduling") {
             LabeledContent("Scheduling", value: spec["unschedulable"]?.boolValue == true ? "Cordoned" : "Schedulable")
-            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { LabeledContent("Pod CIDR", value: podCIDR) }
+            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { detailRow("Pod CIDR", value: podCIDR) }
             let taints = spec["taints"]?.arrayValue ?? []
-            if !taints.isEmpty { LabeledContent("Taints", value: taints.compactMap { taintSummary($0.objectValue) }.joined(separator: ", ")).textSelection(.enabled) }
+            if !taints.isEmpty { detailRow("Taints", value: taints.compactMap { taintSummary($0.objectValue) }.joined(separator: ", ")) }
         }
         let addresses = status["addresses"]?.arrayValue ?? []
         if !addresses.isEmpty {
             Section("Addresses") {
                 ForEach(Array(addresses.enumerated()), id: \.offset) { _, address in
-                    if let value = address.objectValue { LabeledContent(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—").textSelection(.enabled) }
+                    if let value = address.objectValue { detailRow(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—") }
                 }
             }
         }
@@ -712,18 +730,24 @@ struct ResourceInspectorView: View {
             }
             if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
                 Section("Annotations & Owners") {
+                    let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: hydrationDiagnostic)
                     Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(.orange)
-                    Text(hydrationDiagnostic.recoveryHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
+                    if !guidance.isEmpty {
+                        Text(guidance)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                         Button("Retry Details") { Task { await store.retrySelectedResourceHydration() } }
                         if let prefill = hydrationDiagnostic.accessCheckPrefill {
                             Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
                         }
                     }
+                    .controlSize(.small)
+                    DiagnosticTechnicalDetailsDisclosure(diagnostic: hydrationDiagnostic)
                 }
             } else if resource.raw == nil && store.isHydratingSelectedResource {
                 Section("Annotations & Owners") {
@@ -870,7 +894,11 @@ struct ResourceInspectorView: View {
         switch kind {
         case "Pod": "shippingbox"
         case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob": "cube.box"
-        case "Service", "Ingress": "point.3.connected.trianglepath.dotted"
+        case "Service", "Ingress", "EndpointSlice": "point.3.connected.trianglepath.dotted"
+        case "NetworkPolicy": "shield.lefthalf.filled"
+        case "ConfigMap", "Secret": "doc.text"
+        case "PersistentVolume", "PersistentVolumeClaim", "StorageClass": "externaldrive"
+        case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding", "ServiceAccount": "lock.shield"
         case "Node": "server.rack"
         default: "cube"
         }

@@ -172,17 +172,30 @@ struct ResourceBrowserView: View {
     private func browserCell(_ column: K9sViewColumn, resource: ResourceSummary, showsNamespaceSubtitle: Bool) -> AnyView {
         if case .name = column.source {
             return AnyView(VStack(alignment: .leading, spacing: 2) {
-                Text(resource.name).fontWeight(.medium)
-                if showsNamespaceSubtitle, resource.namespace?.isEmpty == false {
-                    Text(resource.namespace!).font(.caption).foregroundStyle(.secondary)
+                Text(resource.name)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(resource.name)
+                if showsNamespaceSubtitle, let namespace = resource.namespace, !namespace.isEmpty {
+                    Text(namespace)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(namespace)
                 }
             })
         } else {
-            return AnyView(Text(column.value(for: resource))
+            let value = column.value(for: resource)
+            return AnyView(Text(value)
                 .foregroundStyle(column.source == .status ? statusColor(resource.status) : .primary)
                 .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .multilineTextAlignment(column.rightAligned ? .trailing : .leading)
-                .frame(maxWidth: .infinity, alignment: column.rightAligned ? .trailing : .leading))
+                .frame(maxWidth: .infinity, alignment: column.rightAligned ? .trailing : .leading)
+                .help(value))
         }
     }
 

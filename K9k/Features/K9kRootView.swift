@@ -501,8 +501,10 @@ struct K9kRootView: View {
                 }
                 ForEach(store.contexts) { context in Text(context.name).tag(context.id) }
             }
-            .frame(maxWidth: 220)
+            .labelsHidden()
+            .frame(minWidth: 160, idealWidth: 230, maxWidth: 300)
             .disabled(store.contexts.isEmpty || store.isSelectingContext)
+            .help(store.selectedContext.map { "Kubernetes context: \($0.name)" } ?? (store.contexts.isEmpty ? "No kubeconfig loaded" : "Select a Kubernetes context"))
             .accessibilityLabel("Kubernetes context")
         }
         ToolbarItem(placement: .principal) {
@@ -511,8 +513,10 @@ struct K9kRootView: View {
                     Text(store.favoriteNamespaces.contains(namespace) ? "★ \(namespace)" : namespace).tag(namespace)
                 }
             }
-            .frame(maxWidth: 180)
+            .labelsHidden()
+            .frame(minWidth: 150, idealWidth: 190, maxWidth: 240)
             .disabled(!store.connectionState.isConnected)
+            .help("Namespace scope: \(store.selectedNamespace)")
             .accessibilityLabel("Namespace scope")
         }
         ToolbarItemGroup(placement: .primaryAction) {
@@ -657,11 +661,20 @@ struct SettingsView: View {
         Form {
             Toggle("Read-only Mode", isOn: $store.isReadOnly)
             Section("Kubeconfig") {
-                LabeledContent("Source", value: store.kubeconfigStatus?.sourceDisplayName ?? "Default (~/.kube/config)")
+                LabeledContent("Source", value: store.kubeconfigStatus?.sourceDisplayName ?? (store.isDisposableOnly ? "Disposable session (isolated)" : "Default (~/.kube/config)"))
                 LabeledContent("Path") {
-                    Text(store.kubeconfigStatus?.primaryPathDisplay ?? (ProcessInfo.processInfo.environment["KUBECONFIG"] ?? "~/.kube/config"))
+                    let fallbackPath = store.isDisposableOnly
+                        ? (store.explicitKubeconfigPath ?? "No disposable kubeconfig selected")
+                        : (ProcessInfo.processInfo.environment["KUBECONFIG"] ?? "~/.kube/config")
+                    let pathDisplay = store.kubeconfigStatus?.primaryPathDisplay ?? fallbackPath
+                    Text(pathDisplay)
                         .font(.caption.monospaced())
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                        .help(pathDisplay)
                 }
                 LabeledContent("Status", value: store.connectionState.sidebarStatusTitle)
                 if let error = store.kubeconfigStatus?.error, !error.isEmpty {
@@ -694,8 +707,20 @@ struct SettingsView: View {
             }
             Section("Active kubectl context") {
                 if let context = store.selectedContext {
-                    LabeledContent("Context", value: context.name)
-                    LabeledContent("Cluster", value: context.cluster)
+                    LabeledContent("Context") {
+                        Text(context.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(context.name)
+                    }
+                    LabeledContent("Cluster") {
+                        Text(context.cluster.isEmpty ? "—" : context.cluster)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(context.cluster)
+                    }
                     Picker("Default namespace", selection: $defaultNamespace) {
                         Text("Kubernetes default").tag("")
                         ForEach(store.namespaces.filter { $0 != "All Namespaces" }, id: \.self) { Text($0).tag($0) }
@@ -705,34 +730,53 @@ struct SettingsView: View {
                     Text("This writes only the selected context's default namespace to kubeconfig. Cluster endpoints and credentials are never displayed or modified.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("No active Kubernetes context is connected. Choose a context below or reload kubeconfig.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Section("Kubernetes Contexts") {
                 ForEach(store.contexts) { context in
                     let isActive = store.connectionState == .ready && store.selectedContext?.id == context.id
                     let isInvalidCurrent = store.connectionState == .invalidContext && store.kubeconfigStatus?.currentContext == context.name
-                    HStack {
+                    HStack(alignment: .top, spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(context.name).fontWeight(isActive ? .semibold : .regular)
-                            Text("Cluster: \(context.cluster) · User: \(context.user)\(context.namespace?.isEmpty == false ? " · Namespace: \(context.namespace!)" : "")").font(.caption).foregroundStyle(.secondary)
+                            Text(context.name)
+                                .fontWeight(isActive ? .semibold : .regular)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(context.name)
+                            Text("Cluster: \(context.cluster.isEmpty ? "—" : context.cluster) · User: \(context.user.isEmpty ? "—" : context.user)\(context.namespace?.isEmpty == false ? " · Namespace: \(context.namespace!)" : "")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if isActive {
-                            Text("Active").font(.caption).foregroundStyle(.green)
+                            Text("Active")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .fixedSize()
                         } else if isInvalidCurrent {
-                            Text("Invalid").font(.caption).foregroundStyle(.orange)
+                            Text("Invalid")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize()
                         } else {
                             Button("Use") { Task { await store.selectContext(context) } }
                                 .disabled(store.isSelectingContext)
+                                .fixedSize()
                         }
                     }
                 }
                 Button("Manage Contexts…") { contextManagerPresented = true }
-                Text("Credentials remain in kubeconfig and are never displayed by K9k.").font(.caption).foregroundStyle(.secondary)
+                Text("Credentials remain in kubeconfig and are never displayed by K9k.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section("Namespace favourites") {
                 if store.favoriteNamespaces.isEmpty {
@@ -746,7 +790,13 @@ struct SettingsView: View {
             ImageScanSettingsSection()
             Section("K9s compatibility") {
                 if let config = store.k9sConfig {
-                    LabeledContent("Configuration directory", value: config.directory)
+                    LabeledContent("Configuration directory") {
+                        Text(config.directory)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(config.directory)
+                    }
                     LabeledContent("Aliases", value: "\(config.aliases.count)")
                     LabeledContent("Hotkeys", value: "\(config.hotkeys.count)")
                     LabeledContent("Custom views", value: "\(config.views.count)")

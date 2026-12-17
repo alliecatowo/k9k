@@ -112,6 +112,52 @@ struct MacOSUIHarnessTests {
         )
         precondition(nsMatches.contains(where: { $0.destination == .namespace("team-a") }), "query 'team-a' must surface Namespace: team-a")
 
+        // 3b. Verify sidebar titles are unambiguous, concise, and never collide at narrow widths.
+        let pairedSidebarTypes: [ResourceType] = [
+            ResourceType(group: "", version: "v1", resource: "persistentvolumes", kind: "PersistentVolume", namespaced: false, shortNames: ["pv"]),
+            ResourceType(group: "", version: "v1", resource: "persistentvolumeclaims", kind: "PersistentVolumeClaim", namespaced: true, shortNames: ["pvc"]),
+            ResourceType(group: "storage.k8s.io", version: "v1", resource: "storageclasses", kind: "StorageClass", namespaced: false, shortNames: ["sc"]),
+            ResourceType(group: "rbac.authorization.k8s.io", version: "v1", resource: "roles", kind: "Role", namespaced: true, shortNames: []),
+            ResourceType(group: "rbac.authorization.k8s.io", version: "v1", resource: "rolebindings", kind: "RoleBinding", namespaced: true, shortNames: []),
+            ResourceType(group: "rbac.authorization.k8s.io", version: "v1", resource: "clusterroles", kind: "ClusterRole", namespaced: false, shortNames: []),
+            ResourceType(group: "rbac.authorization.k8s.io", version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding", namespaced: false, shortNames: []),
+            ResourceType(group: "networking.k8s.io", version: "v1", resource: "networkpolicies", kind: "NetworkPolicy", namespaced: true, shortNames: ["netpol"]),
+            ResourceType(group: "discovery.k8s.io", version: "v1", resource: "endpointslices", kind: "EndpointSlice", namespaced: true, shortNames: []),
+            ResourceType(group: "", version: "v1", resource: "serviceaccounts", kind: "ServiceAccount", namespaced: true, shortNames: ["sa"]),
+        ]
+        let sidebarTitles = pairedSidebarTypes.map { SidebarView.sidebarTitle(for: $0) }
+        precondition(Set(sidebarTitles).count == sidebarTitles.count, "sidebar titles must be unique: \(sidebarTitles)")
+        for title in sidebarTitles {
+            precondition(title.count <= 16, "sidebar title too long for narrow sidebar: '\(title)' (\(title.count) chars)")
+        }
+        let pvTitle = SidebarView.sidebarTitle(for: pairedSidebarTypes[0])
+        let pvcTitle = SidebarView.sidebarTitle(for: pairedSidebarTypes[1])
+        precondition(pvTitle != pvcTitle && !pvTitle.hasPrefix("PersistentVolume") && !pvcTitle.hasPrefix("PersistentVolume"), "PV/PVC sidebar titles must stay distinct when narrow: '\(pvTitle)' vs '\(pvcTitle)'")
+
+        // 3c. Verify compact diagnostic presentation deduplicates redundant prose.
+        let sampleDiag = OperationalDiagnostic(
+            id: "test-sample-diag",
+            category: .forbidden,
+            title: "Pod Logs Denied",
+            explanation: "RBAC forbids pods/log in team-a.",
+            recoveryHint: "Switch to a context with pods/log permission or check access.",
+            rawDetail: "pods \"web-0\" is forbidden: User \"restricted\" cannot get resource \"pods/log\"",
+            accessCheckPrefill: nil,
+            suggestedNamespace: nil,
+            canRetry: true,
+            canSwitchContext: true,
+            canChooseKubeconfig: false,
+            canSwitchToCurrentLogs: false
+        )
+        precondition(
+            OperationalDiagnosticPresentation.conciseGuidance(for: sampleDiag) == sampleDiag.recoveryHint,
+            "conciseGuidance should prioritize actionable recoveryHint"
+        )
+        precondition(
+            OperationalDiagnosticPresentation.supplementalExplanation(for: sampleDiag) == sampleDiag.explanation,
+            "supplementalExplanation should preserve distinct explanation for Technical Details"
+        )
+
         // 4. Live offline store + real k9k-core + real SwiftUI view layout verification.
         let invalidPath = scratch.appendingPathComponent("invalid.yaml")
         try "apiVersion: v1\nclusters:\n  - [unterminated\n".write(to: invalidPath, atomically: true, encoding: .utf8)
@@ -163,6 +209,11 @@ struct MacOSUIHarnessTests {
         verifyOffscreenLayout(
             OnboardingRecoveryView(openContextManager: {}).environment(store),
             label: "OnboardingRecoveryView (missing/disposable)"
+        )
+        verifyOffscreenLayout(
+            SidebarView(selectedResourceType: .constant(store.selectedResourceType), browseResources: {}).environment(store),
+            width: 220, height: 760,
+            label: "SidebarView (missing/disposable narrow)"
         )
         verifyOffscreenLayout(
             SidebarView(selectedResourceType: .constant(store.selectedResourceType), browseResources: {}).environment(store),
@@ -224,6 +275,18 @@ struct MacOSUIHarnessTests {
         await store.openLogs(for: restrictedPod, container: "web", previous: false, timestamps: true, follow: false)
 
         for section in ResourceInspectorView.InspectorSection.allCases {
+            verifyOffscreenLayout(
+                ResourceInspectorView(
+                    resource: restrictedPod,
+                    type: store.selectedResourceType,
+                    events: store.events,
+                    isPresented: true,
+                    presentationGeneration: 1,
+                    section: .constant(section)
+                ).environment(store),
+                width: 340, height: 760,
+                label: "ResourceInspectorView (restricted/\(section.rawValue) narrow)"
+            )
             verifyOffscreenLayout(
                 ResourceInspectorView(
                     resource: restrictedPod,
