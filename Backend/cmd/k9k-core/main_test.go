@@ -29,9 +29,13 @@ func runCore(t *testing.T, stdin string) (stdout, stderr string, err error) {
 		t.Fatal(exeErr)
 	}
 	cmd := exec.Command(exe)
-	// An empty, isolated kubeconfig: k9k-core must still start and answer.
+	home := t.TempDir()
+	// An empty, isolated HOME and kubeconfig: k9k-core must still start and answer
+	// without ever touching the host user's kubeconfig.
 	cmd.Env = append(os.Environ(),
 		"K9K_CORE_TEST_RUN_MAIN=1",
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+home+"/.config",
 		"KUBECONFIG="+t.TempDir()+"/missing-kubeconfig",
 	)
 	cmd.Stdin = strings.NewReader(stdin)
@@ -86,5 +90,59 @@ func TestStdoutCarriesOnlyProtocolFrames(t *testing.T) {
 		if !json.Valid([]byte(line)) {
 			t.Fatalf("non-JSON on stdout: %q", line)
 		}
+	}
+}
+
+func TestFirstRunMissingKubeconfigStatusAndExplicitReload(t *testing.T) {
+	validConfig := t.TempDir() + "/synthetic.yaml"
+	content := `apiVersion: v1
+kind: Config
+current-context: synth
+contexts:
+  - name: synth
+    context:
+      cluster: synth-cluster
+      user: synth-user
+      namespace: team-a
+clusters:
+  - name: synth-cluster
+    cluster:
+      server: http://127.0.0.1:1
+users:
+  - name: synth-user
+    user:
+      token: synthetic-token
+`
+	if err := os.WriteFile(validConfig, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reloadParams, _ := json.Marshal(map[string]any{"path": validConfig})
+	input := `{"version":1,"id":"s1","operation":"kubeconfig.status"}` + "\n" +
+		`{"version":1,"id":"s2","operation":"kubeconfig.reload","params":` + string(reloadParams) + `}` + "\n"
+	stdout, stderr, err := runCore(t, input)
+	if err != nil {
+		t.Fatalf("k9k-core exited with %v (stderr: %s)", err, stderr)
+	}
+	byID := map[string]map[string]any{}
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var env map[string]any
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("invalid JSON %q: %v", line, err)
+		}
+		if id, ok := env["id"].(string); ok {
+			byID[id] = env
+		}
+	}
+	s1Result, _ := byID["s1"]["result"].(map[string]any)
+	if s1Result["state"] != "missing" {
+		t.Fatalf("initial kubeconfig.status = %#v, want state=missing", byID["s1"])
+	}
+	s2Result, _ := byID["s2"]["result"].(map[string]any)
+	if s2Result["state"] != "ready" || s2Result["activeContext"] != "synth" || s2Result["source"] != "explicit" {
+		t.Fatalf("reloaded kubeconfig.status = %#v, want ready/synth/explicit", byID["s2"])
+	}
+	if strings.Contains(stdout, "synthetic-token") || strings.Contains(stdout, "127.0.0.1:1") {
+		t.Fatalf("kubeconfig.status/reload leaked sensitive kubeconfig values: %s", stdout)
 	}
 }

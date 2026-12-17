@@ -15,12 +15,52 @@ import (
 // editor was deleted/recreated or otherwise no longer has its original UID.
 var ErrManifestIdentityMismatch = errors.New("manifest identity no longer matches the selected resource")
 
+// Sentinel configuration errors keep first-run onboarding and recovery
+// classification structured without exposing credential-bearing kubeconfig fields.
+var (
+	ErrNoActiveContext   = errors.New("no usable Kubernetes context is selected")
+	ErrKubeconfigMissing = errors.New("kubeconfig file was not found")
+	ErrKubeconfigInvalid = errors.New("kubeconfig could not be loaded")
+	ErrContextInvalid    = errors.New("selected kubeconfig context is invalid")
+)
+
 type Context struct {
 	Name      string `json:"name"`
 	Cluster   string `json:"cluster"`
 	User      string `json:"user"`
 	Namespace string `json:"namespace,omitempty"`
 	Active    bool   `json:"active"`
+}
+
+// KubeconfigFileStatus reports file-level presence and readability for one
+// kubeconfig candidate without ever returning file contents or credentials.
+type KubeconfigFileStatus struct {
+	Path     string `json:"path"`
+	Exists   bool   `json:"exists"`
+	Readable bool   `json:"readable"`
+	Error    string `json:"error,omitempty"`
+}
+
+// KubeconfigStatus is a credential-free onboarding and recovery snapshot for
+// the helper's active kubeconfig loading rules. State is one of ready, missing,
+// invalid, empty, no_current_context, or invalid_current_context.
+type KubeconfigStatus struct {
+	State          string                 `json:"state"`
+	Source         string                 `json:"source"`
+	Paths          []KubeconfigFileStatus `json:"paths"`
+	CurrentContext string                 `json:"currentContext,omitempty"`
+	ActiveContext  string                 `json:"activeContext,omitempty"`
+	ContextCount   int                    `json:"contextCount"`
+	Diagnostics    []KubeconfigDiagnostic `json:"diagnostics"`
+	Error          string                 `json:"error,omitempty"`
+}
+
+// KubeconfigReloadRequest refreshes kubeconfig loading rules in memory without
+// writing to disk. When Path is set, the helper binds strictly to that path
+// and never falls back to the user's default kubeconfig.
+type KubeconfigReloadRequest struct {
+	Path       string `json:"path,omitempty"`
+	UseDefault bool   `json:"useDefault,omitempty"`
 }
 
 // KubeconfigReference is a name-only relationship from a context to either a

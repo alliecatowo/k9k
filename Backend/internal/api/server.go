@@ -39,6 +39,8 @@ const (
 // intentionally an interface so the protocol can be exercised without a live
 // cluster.
 type ClusterClient interface {
+	KubeconfigStatus() (KubeconfigStatus, error)
+	ReloadKubeconfig(KubeconfigReloadRequest) (KubeconfigStatus, error)
 	Contexts() ([]Context, error)
 	InspectContext(name string) (KubeconfigContextInspection, error)
 	SelectContext(name string) error
@@ -268,6 +270,30 @@ func (s *Server) selectContext(name string) error {
 	return err
 }
 
+// reloadKubeconfig shares the same stream barrier as selectContext so no
+// active watch, log, exec, attach, or port-forward stream can outlive a
+// kubeconfig reload or explicit file switch.
+func (s *Server) reloadKubeconfig(request KubeconfigReloadRequest) (KubeconfigStatus, error) {
+	s.contextMu.Lock()
+	s.contextSwitching = true
+	s.contextSwitchesPending++
+	s.contextGeneration++
+	s.cancelAllStreams()
+	s.contextMu.Unlock()
+
+	s.contextSelectMu.Lock()
+	status, err := s.cluster.ReloadKubeconfig(request)
+	s.contextSelectMu.Unlock()
+
+	s.contextMu.Lock()
+	s.contextSwitchesPending--
+	if s.contextSwitchesPending == 0 {
+		s.contextSwitching = false
+	}
+	s.contextMu.Unlock()
+	return status, err
+}
+
 func (s *Server) writeStreamResponse(requestID, streamID string, generation uint64, result any) bool {
 	s.contextMu.RLock()
 	current := !s.contextSwitching && generation == s.contextGeneration
@@ -289,9 +315,13 @@ func (s *Server) writeStreamEvent(streamID string, generation uint64, event stri
 	s.contextMu.RUnlock()
 }
 
+// protectedReadOnlyOperation blocks configuration/kubeconfig writes, cluster
+// mutations, and interactive pod transports. Read-only in-memory context
+// selection and kubeconfig reloads remain allowed so operators can safely
+// inspect clusters or recover from broken configs without disabling read-only.
 func protectedReadOnlyOperation(operation string) bool {
 	switch operation {
-	case "context.select", "context.update", "context.rename", "context.copy", "context.delete", "config.write",
+	case "context.update", "context.rename", "context.copy", "context.delete", "config.write",
 		"resource.patch", "resource.delete", "resource.scale", "manifest.apply", "manifest.applyBatch", "manifest.applyMixed", "manifest.deleteBatch",
 		"node.drain", "pod.debug", "cronjob.trigger", "deployment.rollback", "exec.open", "attach.open", "portforward.open",
 		"helm.rollback", "helm.uninstall", "helm.upgrade":
@@ -310,7 +340,9 @@ type operationError struct {
 func invalidParams(err error) *operationError {
 	return &operationError{code: "invalid_params", err: err}
 }
-func kubeError(err error) *operationError { return &operationError{code: "kubernetes_error", err: err} }
+func kubeError(err error) *operationError {
+	return &operationError{code: "kubernetes_error", err: err, details: classifyKubeError(err)}
+}
 
 // execInput is a bounded, cancellable Reader for interactive terminal bytes.
 // Requests are accepted by the scanner in wire order, then remotecommand pulls
@@ -514,6 +546,28 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 			return nil, &operationError{code: "config_error", err: err}
 		}
 		return result, nil
+	case "kubeconfig.status":
+		result, err := s.cluster.KubeconfigStatus()
+		if err != nil {
+			return nil, kubeError(err)
+		}
+		return result, nil
+	case "kubeconfig.reload":
+		var params KubeconfigReloadRequest
+		if len(request.Params) != 0 && string(request.Params) != "null" {
+			if err := json.Unmarshal(request.Params, &params); err != nil {
+				return nil, invalidParams(fmt.Errorf("decode params: %w", err))
+			}
+		}
+		params.Path = strings.TrimSpace(params.Path)
+		if params.Path != "" && params.UseDefault {
+			return nil, invalidParams(errors.New("provide either path or useDefault, not both"))
+		}
+		result, err := s.reloadKubeconfig(params)
+		if err != nil {
+			return nil, kubeError(err)
+		}
+		return result, nil
 	case "context.list":
 		result, err := s.cluster.Contexts()
 		if err != nil {
@@ -643,13 +697,13 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 	case "namespace.list":
 		result, err := s.cluster.Namespaces(ctx)
 		if err != nil {
-			return nil, kubeError(err)
+			return nil, kubeErrorWithContext(err, errorContext{Verb: "list", Version: "v1", Resource: "namespaces", Namespaced: boolPtr(false)})
 		}
 		return result, nil
 	case "discovery.list":
 		result, err := s.cluster.Discovery(ctx)
 		if err != nil {
-			return nil, kubeError(err)
+			return nil, kubeErrorWithContext(err, errorContext{Verb: "get", Resource: "discovery", Namespaced: boolPtr(false)})
 		}
 		return result, nil
 	case "resource.list":
@@ -659,7 +713,8 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, listErr := s.cluster.List(ctx, params.gvr(), params.Namespace, params.isNamespaced(), params.Selector, params.FieldSelector)
 		if listErr != nil {
-			return nil, kubeError(listErr)
+			namespaced := params.isNamespaced()
+			return nil, kubeErrorWithContext(listErr, errorContext{Verb: "list", Group: params.Group, Version: params.Version, Resource: params.Resource, Namespace: params.Namespace, Namespaced: &namespaced})
 		}
 		return result, nil
 	case "resource.listPage":
@@ -669,7 +724,8 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, listErr := s.cluster.ListPage(ctx, params.gvr(), params.Namespace, params.isNamespaced(), params.listQuery())
 		if listErr != nil {
-			return nil, kubeError(listErr)
+			namespaced := params.isNamespaced()
+			return nil, kubeErrorWithContext(listErr, errorContext{Verb: "list", Group: params.Group, Version: params.Version, Resource: params.Resource, Namespace: params.Namespace, Namespaced: &namespaced})
 		}
 		return result, nil
 	case "rollout.history":
@@ -684,7 +740,13 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, historyErr := s.cluster.RolloutHistory(ctx, params)
 		if historyErr != nil {
-			return nil, kubeError(historyErr)
+			if errors.Is(historyErr, ErrManifestIdentityMismatch) {
+				return nil, &operationError{code: "identity_mismatch", err: historyErr}
+			}
+			return nil, kubeErrorWithContext(historyErr, errorContext{
+				Verb: "list", Group: params.Group, Version: params.Version, Resource: params.Resource,
+				Namespace: params.Namespace, Name: params.Name, Namespaced: boolPtr(true), AllowStatusResourceOverride: true,
+			})
 		}
 		return result, nil
 	case "resource.get":
@@ -694,7 +756,8 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, getErr := s.cluster.Get(ctx, params.gvr(), params.Namespace, params.Name, params.isNamespaced())
 		if getErr != nil {
-			return nil, kubeError(getErr)
+			namespaced := params.isNamespaced()
+			return nil, kubeErrorWithContext(getErr, errorContext{Verb: "get", Group: params.Group, Version: params.Version, Resource: params.Resource, Namespace: params.Namespace, Name: params.Name, Namespaced: &namespaced})
 		}
 		return result.Object, nil
 	case "helm.history":
@@ -968,12 +1031,14 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		if err := decodeParams(request.Params, &params); err != nil {
 			return nil, invalidParams(err)
 		}
-		if params.Namespace == "" {
-			return nil, invalidParams(errors.New("namespace is required for event lookup"))
+		params.Namespace = strings.TrimSpace(params.Namespace)
+		params.UID = strings.TrimSpace(params.UID)
+		if params.Namespace == "" && params.UID == "" {
+			return nil, invalidParams(errors.New("namespace or uid is required for event lookup"))
 		}
 		result, eventsErr := s.cluster.Events(ctx, params.Namespace, params.UID)
 		if eventsErr != nil {
-			return nil, kubeError(eventsErr)
+			return nil, kubeErrorWithContext(eventsErr, errorContext{Verb: "list", Version: "v1", Resource: "events", Namespace: params.Namespace, Namespaced: boolPtr(params.Namespace != "")})
 		}
 		return result, nil
 	case "metrics.list":
@@ -987,7 +1052,14 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 			if errors.As(metricsErr, &unavailable) {
 				return nil, &operationError{code: "metrics_unavailable", err: metricsErr}
 			}
-			return nil, kubeError(metricsErr)
+			verb := "list"
+			if params.Name != "" {
+				verb = "get"
+			}
+			return nil, kubeErrorWithContext(metricsErr, errorContext{
+				Verb: verb, Group: "metrics.k8s.io", Version: params.Version, Resource: params.Resource,
+				Namespace: params.Namespace, Name: params.Name, Namespaced: boolPtr(params.Resource == "pods"),
+			})
 		}
 		return map[string]any{
 			"apiVersion": "metrics.k8s.io/" + params.Version,
@@ -1102,7 +1174,10 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, rollbackErr := s.cluster.RollbackDeployment(ctx, params.DeploymentRollbackRequest)
 		if rollbackErr != nil {
-			return nil, kubeError(rollbackErr)
+			return nil, kubeErrorWithContext(rollbackErr, errorContext{
+				Verb: "update", Group: "apps", Version: "v1", Resource: "deployments",
+				Namespace: params.Namespace, Namespaced: boolPtr(true), AllowStatusResourceOverride: true,
+			})
 		}
 		return result, nil
 	case "rbac.check":
@@ -1112,7 +1187,9 @@ func (s *Server) handle(ctx context.Context, request protocol.Request) (any, *op
 		}
 		result, reviewErr := s.cluster.CheckAccess(ctx, params.accessCheck())
 		if reviewErr != nil {
-			return nil, kubeError(reviewErr)
+			return nil, kubeErrorWithContext(reviewErr, errorContext{
+				Verb: "create", Group: "authorization.k8s.io", Version: "v1", Resource: "selfsubjectaccessreviews", Namespaced: boolPtr(false),
+			})
 		}
 		return result, nil
 	case "rbac.effective":
@@ -1807,7 +1884,10 @@ func (s *Server) startPortForward(ctx context.Context, request protocol.Request)
 			if forwardErr == nil {
 				forwardErr = errors.New("port forward ended before it was ready")
 			}
-			s.writeFailure(request.ID, "kubernetes_error", forwardErr, nil)
+			s.writeFailure(request.ID, "kubernetes_error", forwardErr, classifyKubeError(forwardErr, errorContext{
+				Verb: "create", Version: "v1", Resource: "pods", Subresource: "portforward",
+				Namespace: params.Namespace, Name: params.Pod, Namespaced: boolPtr(true),
+			}))
 			return
 		}
 	}
@@ -1897,7 +1977,10 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 	if err != nil {
 		s.unregisterStream(streamID)
 		cancel()
-		s.writeFailure(request.ID, "kubernetes_error", err, nil)
+		s.writeFailure(request.ID, "kubernetes_error", err, classifyKubeError(err, errorContext{
+			Verb: "get", Version: "v1", Resource: "pods", Subresource: "log",
+			Namespace: params.Namespace, Name: params.Pod, Namespaced: boolPtr(true),
+		}))
 		return
 	}
 	if !s.writeStreamResponse(request.ID, streamID, generation, map[string]any{"streamID": streamID, "status": "started"}) {
@@ -1954,7 +2037,11 @@ func (s *Server) startWatch(ctx context.Context, request protocol.Request) {
 	if watchErr != nil {
 		s.unregisterStream(streamID)
 		cancel()
-		s.writeFailure(request.ID, "kubernetes_error", watchErr, nil)
+		namespaced := params.isNamespaced()
+		s.writeFailure(request.ID, "kubernetes_error", watchErr, classifyKubeError(watchErr, errorContext{
+			Verb: "watch", Group: params.Group, Version: params.Version, Resource: params.Resource,
+			Namespace: params.Namespace, Namespaced: &namespaced,
+		}))
 		return
 	}
 
@@ -2896,13 +2983,19 @@ func canonicalEditableObject(object *unstructured.Unstructured) *unstructured.Un
 }
 
 func manifestOperationError(err error, fallback string) *operationError {
+	if apierrors.IsForbidden(err) {
+		return &operationError{code: "forbidden", err: fmt.Errorf("%s: %w", fallback, err), details: classifyKubeError(err)}
+	}
+	if apierrors.IsUnauthorized(err) {
+		return &operationError{code: "kubernetes_error", err: fmt.Errorf("%s: %w", fallback, err), details: classifyKubeError(err)}
+	}
 	if apierrors.IsConflict(err) {
-		return &operationError{code: "manifest_conflict", err: fmt.Errorf("%s: %w", fallback, err)}
+		return &operationError{code: "manifest_conflict", err: fmt.Errorf("%s: %w", fallback, err), details: classifyKubeError(err)}
 	}
 	if errors.Is(err, ErrManifestIdentityMismatch) {
 		return &operationError{code: "identity_mismatch", err: err}
 	}
-	return &operationError{code: "manifest_validation_failed", err: fmt.Errorf("%s: %w", fallback, err)}
+	return &operationError{code: "manifest_validation_failed", err: fmt.Errorf("%s: %w", fallback, err), details: classifyKubeError(err)}
 }
 
 type scaleParams struct {
