@@ -10,9 +10,19 @@ struct SidebarView: View {
             Section("Cluster") {
                 Label(clusterHeadline, systemImage: "server.rack")
                     .font(.headline)
+                    .accessibilityIdentifier("sidebar.clusterHeadline")
                 Label(statusTitle, systemImage: statusSymbol)
                     .font(.caption)
                     .foregroundStyle(statusColor)
+                    .accessibilityIdentifier("sidebar.connectionStatus")
+                if store.isDisposableOnly {
+                    Label("Disposable Session", systemImage: "shield.lefthalf.filled")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("Disposable-only mode is active. Personal settings and ~/.kube/config are never read or modified.")
+                        .accessibilityLabel("Disposable-only session; personal settings and ~/.kube are untouched")
+                        .accessibilityIdentifier("sidebar.disposableBadge")
+                }
                 if store.connectionState == .ready, store.namespaceDiagnostic != nil {
                     Label("Scoped Namespace Access", systemImage: "hand.raised")
                         .font(.caption2)
@@ -25,6 +35,7 @@ struct SidebarView: View {
                         Label("Reload Kubeconfig", systemImage: "arrow.clockwise")
                     }
                     .disabled(store.isLoading || store.isSelectingContext)
+                    .accessibilityIdentifier("sidebar.reloadKubeconfig")
                 }
                 resourceRows(["pods", "nodes", "namespaces", "events"])
             }

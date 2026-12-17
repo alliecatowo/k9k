@@ -107,6 +107,8 @@ struct RolloutHistorySection: View {
                 RolloutRevisionInspectionView(history: history, revision: revision)
             }
         }
+        .onChange(of: resource.id) { _, _ in selectedRevision = nil }
+        .onChange(of: store.selectedContext?.id) { _, _ in selectedRevision = nil }
     }
 
     private func statusColor(_ status: String) -> Color {
@@ -195,6 +197,7 @@ private struct RolloutRevisionInspectionView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                         .disabled(isRollingBack)
                 }
                 if canRollback {

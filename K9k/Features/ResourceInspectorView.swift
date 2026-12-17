@@ -9,8 +9,9 @@ struct ResourceInspectorView: View {
     let events: [ClusterEvent]
     let isPresented: Bool
     let presentationGeneration: Int
-    @State private var section: InspectorSection = .overview
+    @Binding var section: InspectorSection
     @State private var isLoadingEvents = false
+    @State private var eventsReloadNonce = 0
     @State private var overviewDetailsResourceID: ResourceSummary.ID?
     @State private var overviewPreparationTask: Task<Void, Never>?
     @State private var handledPresentationGeneration = 0
@@ -60,10 +61,12 @@ struct ResourceInspectorView: View {
                 ContentUnavailableView("No Selection", systemImage: "sidebar.right", description: Text("Select a \(type?.kind ?? "resource") to inspect its status, metadata, and raw Kubernetes object."))
             }
         }
-        .task(id: "\(isPresented)-\(resource?.id ?? "")-\(section.rawValue)") {
+        .task(id: "\(store.selectedContext?.id ?? "")-\(isPresented)-\(resource?.id ?? "")-\(section.rawValue)-\(eventsReloadNonce)") {
             // Event polling is valuable while reading the timeline but wastes
             // API capacity (and triggers needless view updates) on Overview,
-            // Raw JSON, and Metadata.
+            // Raw JSON, and Metadata. Including context ID and reload nonce
+            // guarantees context switches cancel polling immediately and Retry
+            // restarts the single structured loop cleanly.
             guard isPresented, section == .events, let resource else {
                 isLoadingEvents = false
                 return
@@ -141,12 +144,7 @@ struct ResourceInspectorView: View {
                 diagnostic: diagnostic,
                 onCheckAccess: { store.openAccessCheck(prefill: $0) },
                 onRetry: {
-                    guard let resource else { return }
-                    Task {
-                        isLoadingEvents = true
-                        _ = await store.loadEvents(for: resource)
-                        isLoadingEvents = false
-                    }
+                    eventsReloadNonce &+= 1
                 }
             )
             .padding(.top, 16)
@@ -727,6 +725,14 @@ struct ResourceInspectorView: View {
                         }
                     }
                 }
+            } else if resource.raw == nil && store.isHydratingSelectedResource {
+                Section("Annotations & Owners") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading full object metadata…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } else if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
                 let annotations = metadata["annotations"]?.objectValue ?? [:]
                 if !annotations.isEmpty {
@@ -754,7 +760,11 @@ struct ResourceInspectorView: View {
     }
 
     @ViewBuilder private func rawJSON(_ resource: ResourceSummary) -> some View {
-        if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
+        if resource.raw == nil, store.isHydratingSelectedResource {
+            ProgressView("Loading full Kubernetes object…")
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
+        } else if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
             PermissionRecoveryEmptyView(
                 diagnostic: diagnostic,
                 onCheckAccess: { store.openAccessCheck(prefill: $0) },
@@ -773,6 +783,7 @@ struct ResourceInspectorView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(source, forType: .string)
                     }
+                    .disabled(resource.raw == nil)
                     .help("Copy the full Kubernetes object as sorted JSON")
                     .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
                 }
@@ -787,7 +798,8 @@ struct ResourceInspectorView: View {
     }
 
     private func prettyJSON(_ resource: ResourceSummary) -> String {
-        let cacheKey = "\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
+        let contextKey = store.selectedContext?.id ?? ""
+        let cacheKey = "\(contextKey)|\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
         if let cached = Self.rawJSONCache.object(forKey: cacheKey) {
             return cached as String
         }

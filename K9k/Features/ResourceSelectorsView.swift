@@ -75,6 +75,7 @@ struct ResourceSelectorsView: View {
                 }
                 Spacer()
                 Button("Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
                 Button("Apply") { apply() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(store.selectedResourceType == nil)

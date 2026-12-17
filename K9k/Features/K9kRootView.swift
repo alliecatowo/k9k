@@ -2,9 +2,12 @@ import SwiftUI
 
 struct K9kRootView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(WorkspaceCommandRouter.self) private var commandRouter
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
     @State private var inspectorIsPresented = true
+    @State private var inspectorSection: ResourceInspectorView.InspectorSection = .overview
     @State private var inspectorRevealGeneration = 0
+    @State private var focusFilterNonce = 0
     @State private var workspaceWidth = WorkspaceGeometry.defaultWindowWidth
     @State private var renderedSidebarWidth = WorkspaceGeometry.sidebarMinimumWidth
     @State private var renderedInspectorWidth = WorkspaceGeometry.inspectorMinimumWidth
@@ -69,10 +72,27 @@ struct K9kRootView: View {
                 }
             }
         }
-        .task { await store.connect() }
-        .onChange(of: store.discoveredResources) { _, _ in store.ensureDefaultResourceSelection() }
-        .onChange(of: store.selectedResourceType) { _, newValue in if newValue != nil { Task { await store.loadResources() } } }
-        .onChange(of: store.selectedNamespace) { _, _ in Task { await store.loadResources() } }
+        .task { await store.connectIfNeeded() }
+        .onChange(of: store.selectedContext?.id) { oldContextID, newContextID in
+            guard oldContextID != newContextID else { return }
+            dismissContextScopedPresentations()
+        }
+        .onChange(of: store.discoveredResources) { _, _ in
+            guard !store.isTransitioningWorkspace else { return }
+            store.ensureDefaultResourceSelection()
+        }
+        .onChange(of: store.selectedResourceType) { _, newValue in
+            guard newValue != nil, !store.isTransitioningWorkspace, store.connectionState == .ready else { return }
+            Task { await store.loadResources() }
+        }
+        .onChange(of: store.selectedNamespace) { _, _ in
+            guard !store.isTransitioningWorkspace, store.connectionState == .ready, store.selectedResourceType != nil else { return }
+            Task { await store.loadResources() }
+        }
+        .onChange(of: commandRouter.dispatchCount) { _, _ in
+            guard let command = commandRouter.consume() else { return }
+            handleWorkspaceCommand(command)
+        }
         .task(id: selectionHydration) {
             // Selection hydration is ordinary data work, not part of the
             // inspector animation. Starting it immediately removes a fixed
@@ -146,6 +166,78 @@ struct K9kRootView: View {
         )
     }
 
+    private func dismissContextScopedPresentations() {
+        destructiveConfirmation = false
+        restartConfirmation = false
+        rollbackConfirmation = false
+        cronJobTriggerConfirmation = false
+        nodeCordonConfirmation = false
+        logsPresented = false
+        portForwardPresented = false
+        scalePresented = false
+        terminalPresented = false
+        podFileTransferPresented = false
+        imageScanPresented = false
+        manifestEditorPresented = false
+        relationshipsPresented = false
+        nodeDrainPresented = false
+        nodeShellPresented = false
+        debugPresented = false
+        resourceSelectorsPresented = false
+        pluginToRun = nil
+        manifestImportPresented = false
+        accessCheckPresented = false
+        effectiveRBACPresented = false
+        customNamespacePresented = false
+    }
+
+    private func handleWorkspaceCommand(_ command: WorkspaceCommandRouter.Command) {
+        switch command {
+        case .openCommandPalette:
+            paletteIsPresented = true
+        case .focusFilter:
+            guard store.connectionState == .ready else { return }
+            focusFilterNonce &+= 1
+        case .openSelectors:
+            guard store.connectionState == .ready else { return }
+            resourceSelectorsPresented = true
+        case .toggleInspector:
+            inspectorPresentation.wrappedValue.toggle()
+        case let .selectInspectorSection(section):
+            guard store.connectionState == .ready else { return }
+            inspectorSection = section
+            if !inspectorIsPresented {
+                inspectorPresentation.wrappedValue = true
+            }
+        case .openLogs:
+            guard store.isSelectedResourcePod else { return }
+            logsPresented = true
+        case .openCustomNamespace:
+            guard store.connectionState == .ready else { return }
+            customNamespacePresented = true
+        case .openContextManager:
+            guard !store.contexts.isEmpty else { return }
+            contextManagerPresented = true
+        case .openAccessCheck:
+            guard store.connectionState == .ready else { return }
+            accessCheckPresented = true
+        case .openNavigationHelp:
+            navigationHelpPresented = true
+        case .chooseKubeconfig:
+            guard !store.isLoading && !store.isSelectingContext else { return }
+            if let path = KubeconfigFilePicker.chooseFile() {
+                Task { await store.reloadKubeconfig(path: path) }
+            }
+        case .refresh:
+            guard !store.isLoading && !store.isSelectingContext else { return }
+            if store.connectionState == .ready {
+                Task { await store.loadResources() }
+            } else {
+                Task { await store.reloadKubeconfig() }
+            }
+        }
+    }
+
     /// Includes cluster and GVR identity so a same-UID selection reached
     /// through a context or navigation change cannot reuse stale hydration.
     private struct SelectionHydration: Equatable {
@@ -199,6 +291,7 @@ struct K9kRootView: View {
                 inspectorIsPresented: inspectorPresentation,
                 destructiveConfirmation: $destructiveConfirmation,
                 availableColumnWidth: availableBrowserWidth,
+                focusFilterNonce: focusFilterNonce,
                 openCustomNamespace: { customNamespacePresented = true },
                 openContextManager: { contextManagerPresented = true }
             )
@@ -214,7 +307,8 @@ struct K9kRootView: View {
                             type: store.selectedResourceType,
                             events: store.events,
                             isPresented: inspectorIsPresented,
-                            presentationGeneration: inspectorRevealGeneration
+                            presentationGeneration: inspectorRevealGeneration,
+                            section: $inspectorSection
                         )
                         .frame(
                             minWidth: WorkspaceGeometry.compactInspectorMinimumWidth,
@@ -249,7 +343,8 @@ struct K9kRootView: View {
                     type: store.selectedResourceType,
                     events: store.events,
                     isPresented: inspectorIsPresented,
-                    presentationGeneration: inspectorRevealGeneration
+                    presentationGeneration: inspectorRevealGeneration,
+                    section: $inspectorSection
                 )
                 .frame(
                     minWidth: inspectorIsPresented ? WorkspaceGeometry.inspectorMinimumWidth : 0,
@@ -423,14 +518,19 @@ struct K9kRootView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             Button { Task { await store.navigateBack() } } label: { Label("Go Back", systemImage: "chevron.left") }
                 .disabled(!store.canNavigateBack)
-                .keyboardShortcut("[", modifiers: .command)
-                .help("Go to the previous resource list")
+                .help("Go to the previous resource list (⌘[)")
             Button { Task { await store.navigateForward() } } label: { Label("Go Forward", systemImage: "chevron.right") }
                 .disabled(!store.canNavigateForward)
-                .keyboardShortcut("]", modifiers: .command)
-                .help("Go to the next resource list")
-            Button { Task { await store.loadResources() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                .help("Refresh resource list")
+                .help("Go to the next resource list (⌘])")
+            Button {
+                if store.connectionState == .ready {
+                    Task { await store.loadResources() }
+                } else {
+                    Task { await store.reloadKubeconfig() }
+                }
+            } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                .disabled(store.isLoading || store.isSelectingContext)
+                .help("Refresh resource list or retry connection (⌘R)")
             Menu("Namespace") {
                 Button("Enter Namespace…") { customNamespacePresented = true }
                     .disabled(!store.connectionState.isConnected)
@@ -450,17 +550,16 @@ struct K9kRootView: View {
                 }
             }
             Button { resourceSelectorsPresented = true } label: { Label("Filter Resources", systemImage: "line.3.horizontal.decrease.circle") }
-                .help("Filter the current Kubernetes resource list with label or field selectors")
+                .disabled(!store.connectionState.isConnected)
+                .help("Filter the current Kubernetes resource list with label or field selectors (⇧⌘F)")
             Button { manifestImportPresented = true } label: { Label("Import Manifest", systemImage: "square.and.arrow.down") }
-                .disabled(store.isReadOnly)
+                .disabled(store.isReadOnly || !store.connectionState.isConnected)
             Button { paletteIsPresented = true } label: { Label("Open Command Palette", systemImage: "command") }
-                .keyboardShortcut("k", modifiers: .command)
-                .help("Open Command Palette")
+                .help("Open Command Palette (⌘K)")
             Button { navigationHelpPresented = true } label: { Label("Navigation Help", systemImage: "questionmark.circle") }
-                .keyboardShortcut("?", modifiers: .command)
-                .help("Open navigation and command help")
+                .help("Open navigation and command help (⌘?)")
             Button { inspectorPresentation.wrappedValue.toggle() } label: { Label("Toggle Inspector", systemImage: "sidebar.right") }
-                .help("Show or hide inspector")
+                .help("Show or hide inspector (⌥⌘I)")
             Menu {
                 Button("Copy Name", action: store.copySelectedName).disabled(store.selectedResources.isEmpty)
                 Button("Edit Manifest…") { manifestEditorPresented = true }
@@ -580,11 +679,17 @@ struct SettingsView: View {
                     Button("Reload Kubeconfig") {
                         Task { await store.reloadKubeconfig() }
                     }
-                    if store.explicitKubeconfigPath != nil {
+                    if store.explicitKubeconfigPath != nil && !store.isDisposableOnly {
                         Button("Use Default") {
                             Task { await store.reloadKubeconfig(useDefault: true) }
                         }
                     }
+                }
+                if store.isDisposableOnly {
+                    Text("Disposable-only session active: personal settings and ~/.kube/config are never read or modified.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Section("Active kubectl context") {
@@ -608,14 +713,22 @@ struct SettingsView: View {
             }
             Section("Kubernetes Contexts") {
                 ForEach(store.contexts) { context in
+                    let isActive = store.connectionState == .ready && store.selectedContext?.id == context.id
+                    let isInvalidCurrent = store.connectionState == .invalidContext && store.kubeconfigStatus?.currentContext == context.name
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(context.name).fontWeight(context.active ? .semibold : .regular)
+                            Text(context.name).fontWeight(isActive ? .semibold : .regular)
                             Text("Cluster: \(context.cluster) · User: \(context.user)\(context.namespace?.isEmpty == false ? " · Namespace: \(context.namespace!)" : "")").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if context.active { Text("Active").font(.caption).foregroundStyle(.green) }
-                        else { Button("Use") { Task { await store.selectContext(context) } } }
+                        if isActive {
+                            Text("Active").font(.caption).foregroundStyle(.green)
+                        } else if isInvalidCurrent {
+                            Text("Invalid").font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Button("Use") { Task { await store.selectContext(context) } }
+                                .disabled(store.isSelectingContext)
+                        }
                     }
                 }
                 Button("Manage Contexts…") { contextManagerPresented = true }

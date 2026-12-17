@@ -15,13 +15,19 @@ struct AccessCheckView: View {
     @State private var name: String
     @State private var subresource: String
     @State private var review: AccessReview?
+    @State private var checkError: String?
     @State private var isChecking = false
+
+    private static let knownClusterScopedResources: Set<String> = [
+        "namespaces", "nodes", "persistentvolumes", "storageclasses",
+        "clusterroles", "clusterrolebindings", "customresourcedefinitions",
+    ]
 
     init(initialType: ResourceType?, initialResource: ResourceSummary?, prefill: AccessCheckPrefill? = nil) {
         self.initialType = initialType
         self.initialResource = initialResource
         self.prefill = prefill
-        if let prefill, let synthetic = Self.resourceType(fromGVR: prefill.gvr, namespaced: !prefill.namespace.isEmpty) {
+        if let prefill, let synthetic = Self.resourceType(fromGVR: prefill.gvr, explicitNamespace: prefill.namespace) {
             _typeID = State(initialValue: synthetic.id)
             _verb = State(initialValue: prefill.verb)
             _namespace = State(initialValue: prefill.namespace)
@@ -39,7 +45,7 @@ struct AccessCheckView: View {
     private var availableTypes: [ResourceType] {
         var types = store.discoveredResources
         if let prefill,
-           let synthetic = Self.resourceType(fromGVR: prefill.gvr, namespaced: !prefill.namespace.isEmpty),
+           let synthetic = Self.resourceType(fromGVR: prefill.gvr, explicitNamespace: prefill.namespace),
            !types.contains(where: { $0.id == synthetic.id }) {
             types.append(synthetic)
         }
@@ -50,12 +56,14 @@ struct AccessCheckView: View {
         availableTypes.first(where: { $0.id == typeID })
     }
 
-    private static func resourceType(fromGVR gvr: String, namespaced: Bool) -> ResourceType? {
+    private static func resourceType(fromGVR gvr: String, explicitNamespace: String) -> ResourceType? {
         let parts = gvr.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         switch parts.count {
         case 2:
+            let namespaced = !explicitNamespace.isEmpty || !knownClusterScopedResources.contains(parts[1].lowercased())
             return ResourceType(group: "", version: parts[0], resource: parts[1], kind: parts[1].capitalized, namespaced: namespaced, shortNames: [])
         case 3:
+            let namespaced = !explicitNamespace.isEmpty || !knownClusterScopedResources.contains(parts[2].lowercased())
             return ResourceType(group: parts[0], version: parts[1], resource: parts[2], kind: parts[2].capitalized, namespaced: namespaced, shortNames: [])
         default:
             return nil
@@ -73,6 +81,7 @@ struct AccessCheckView: View {
                 }
                 Spacer()
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()
@@ -102,7 +111,21 @@ struct AccessCheckView: View {
                 TextField("Subresource (optional)", text: $subresource)
 
                 Section("Result") {
-                    if let review {
+                    if isChecking {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Evaluating access with Kubernetes…")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let checkError {
+                        Label("Access Check Unavailable", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(checkError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let review {
                         Label(review.allowed ? "Allowed" : "Not allowed", systemImage: review.allowed ? "checkmark.shield.fill" : "xmark.shield.fill")
                             .foregroundStyle(review.allowed ? Color.green : Color.red)
                         if let reason = review.reason, !reason.isEmpty { Text(reason).font(.caption).foregroundStyle(.secondary) }
@@ -130,27 +153,39 @@ struct AccessCheckView: View {
         .onChange(of: typeID) { _, _ in
             if selectedType?.namespaced != true { namespace = "" }
             review = nil
+            checkError = nil
         }
-        .onAppear {
+        .task {
             if let prefill, let match = availableTypes.first(where: { $0.gvr.caseInsensitiveCompare(prefill.gvr) == .orderedSame }) {
                 typeID = match.id
+            }
+            if prefill != nil, selectedType != nil {
+                await performCheck()
             }
         }
     }
 
     private func check() {
+        Task { await performCheck() }
+    }
+
+    private func performCheck() async {
         guard let selectedType else { return }
         isChecking = true
         review = nil
-        Task {
-            defer { isChecking = false }
-            review = await store.checkAccess(
-                verb: verb,
-                type: selectedType,
-                namespace: namespace,
-                name: name,
-                subresource: subresource
-            )
+        checkError = nil
+        defer { isChecking = false }
+        switch await store.evaluateAccess(
+            verb: verb,
+            type: selectedType,
+            namespace: namespace,
+            name: name,
+            subresource: subresource
+        ) {
+        case let .success(result):
+            review = result
+        case let .failure(error):
+            checkError = error.localizedDescription
         }
     }
 }

@@ -33,6 +33,7 @@ struct RelationshipGraphView: View {
                 Button("Refresh") { Task { await refreshTopology() } }
                     .disabled(store.isLoadingRelationships)
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()
@@ -63,7 +64,7 @@ struct RelationshipGraphView: View {
         }
     }
 
-    private var refreshTaskID: String { "\(resource.id)-\(autoRefreshEnabled)" }
+    private var refreshTaskID: String { "\(store.selectedContext?.id ?? "")-\(resource.id)-\(autoRefreshEnabled)" }
 
     private func refreshTopology() async {
         await store.loadRelationships(for: resource, type: type)

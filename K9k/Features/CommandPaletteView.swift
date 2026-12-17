@@ -1,104 +1,290 @@
 import SwiftUI
 
+enum CommandPaletteDestination: Hashable {
+    case resource(ResourceType)
+    case recent(ResourceNavigationEntry)
+    case context(KubeContext)
+    case namespace(String)
+    case enterNamespace
+    case manageContexts
+    case chooseKubeconfig
+    case reloadKubeconfig
+    case toggleReadOnly
+    case checkAccess
+    case viewLogs
+    case toggleInspector
+    case back
+    case forward
+    case help
+}
+
+struct CommandPaletteItem: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let detail: String
+    let symbol: String
+    let destination: CommandPaletteDestination
+}
+
+/// Pure, deterministic matching engine for `CommandPaletteView` so keyboard
+/// search across resources, contexts, namespaces, and operational actions can
+/// be verified directly in offline tests.
+enum CommandPaletteMatcher {
+    static func matches(
+        query: String,
+        contexts: [KubeContext],
+        activeContextID: String?,
+        isConnected: Bool,
+        namespaces: [String],
+        selectedNamespace: String,
+        isReadOnly: Bool,
+        isPodSelected: Bool,
+        canNavigateBack: Bool,
+        canNavigateForward: Bool,
+        recentNavigation: [ResourceNavigationEntry],
+        discoveredResources: [ResourceType],
+        k9sAliases: [K9sAlias],
+        resolveAlias: (String) -> ResourceType?
+    ) -> [CommandPaletteItem] {
+        let normalized = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        func matchesQuery(_ fields: String...) -> Bool {
+            normalized.isEmpty || fields.contains { $0.lowercased().contains(normalized) }
+        }
+
+        var commands: [CommandPaletteItem] = []
+        if isPodSelected {
+            commands.append(CommandPaletteItem(
+                id: "cmd:logs", title: "View Pod Logs", detail: "⌘L · Live container logs",
+                symbol: "doc.plaintext", destination: .viewLogs
+            ))
+        }
+        if isConnected {
+            commands.append(CommandPaletteItem(
+                id: "cmd:enter-ns", title: "Enter Namespace…", detail: "⌥⌘N · Scope to a specific namespace",
+                symbol: "folder.badge.plus", destination: .enterNamespace
+            ))
+            commands.append(CommandPaletteItem(
+                id: "cmd:access-check", title: "Check Access…", detail: "⇧⌘A · SelfSubjectAccessReview",
+                symbol: "checkmark.shield", destination: .checkAccess
+            ))
+        }
+        commands.append(CommandPaletteItem(
+            id: "cmd:read-only",
+            title: isReadOnly ? "Disable Read-only Mode" : "Enable Read-only Mode",
+            detail: "⌥⌘L · Currently \(isReadOnly ? "Read-only" : "Writable")",
+            symbol: isReadOnly ? "lock.open" : "lock.fill",
+            destination: .toggleReadOnly
+        ))
+        if !contexts.isEmpty {
+            commands.append(CommandPaletteItem(
+                id: "cmd:manage-contexts", title: "Manage Contexts…", detail: "⇧⌘C · Inspect & switch kubeconfig contexts",
+                symbol: "server.rack", destination: .manageContexts
+            ))
+        }
+        commands.append(CommandPaletteItem(
+            id: "cmd:choose-kubeconfig", title: "Choose Kubeconfig…", detail: "⇧⌘O · Open a kubeconfig file",
+            symbol: "folder", destination: .chooseKubeconfig
+        ))
+        commands.append(CommandPaletteItem(
+            id: "cmd:reload-kubeconfig", title: "Reload Kubeconfig", detail: "⇧⌘R · Re-read active kubeconfig",
+            symbol: "arrow.clockwise", destination: .reloadKubeconfig
+        ))
+        commands.append(CommandPaletteItem(
+            id: "cmd:toggle-inspector", title: "Toggle Inspector", detail: "⌥⌘I · Show or hide detail inspector",
+            symbol: "sidebar.right", destination: .toggleInspector
+        ))
+        if canNavigateBack {
+            commands.append(CommandPaletteItem(
+                id: "cmd:back", title: "Go Back", detail: "⌘[ · Previous resource list",
+                symbol: "chevron.left", destination: .back
+            ))
+        }
+        if canNavigateForward {
+            commands.append(CommandPaletteItem(
+                id: "cmd:forward", title: "Go Forward", detail: "⌘] · Next resource list",
+                symbol: "chevron.right", destination: .forward
+            ))
+        }
+        commands.append(CommandPaletteItem(
+            id: "cmd:help", title: "Keyboard & Navigation Help", detail: "⌘? · K9k shortcut reference",
+            symbol: "questionmark.circle", destination: .help
+        ))
+
+        let filteredCommands = commands.filter { matchesQuery($0.title, $0.detail) }
+
+        let contextItems: [CommandPaletteItem] = contexts.compactMap { context in
+            let status = (isConnected && context.id == activeContextID) ? "Active context" : "Switch context"
+            guard matchesQuery("context", context.name, context.cluster, status) else { return nil }
+            return CommandPaletteItem(
+                id: "ctx:\(context.id)",
+                title: "Context: \(context.name)",
+                detail: "\(status) · \(context.cluster)",
+                symbol: "server.rack",
+                destination: .context(context)
+            )
+        }
+
+        let namespaceItems: [CommandPaletteItem] = isConnected ? namespaces.compactMap { ns in
+            let detail = ns == selectedNamespace ? "Current namespace" : "Switch namespace scope"
+            guard matchesQuery("namespace", ns, detail) else { return nil }
+            return CommandPaletteItem(
+                id: "ns:\(ns)",
+                title: "Namespace: \(ns)",
+                detail: detail,
+                symbol: "square.stack.3d.up",
+                destination: .namespace(ns)
+            )
+        } : []
+
+        let recentItems = recentNavigation.compactMap { entry -> CommandPaletteItem? in
+            guard discoveredResources.contains(where: { $0.id == entry.resourceTypeID }) else { return nil }
+            guard matchesQuery("recent", entry.title, entry.detail) else { return nil }
+            return CommandPaletteItem(
+                id: "recent:\(entry.id)",
+                title: "Recent: \(entry.title)",
+                detail: entry.detail,
+                symbol: "clock.arrow.circlepath",
+                destination: .recent(entry)
+            )
+        }
+
+        let aliasItems = k9sAliases.compactMap { alias -> CommandPaletteItem? in
+            guard matchesQuery(alias.name, alias.target),
+                  let type = resolveAlias(alias.name) else { return nil }
+            return CommandPaletteItem(
+                id: "alias:\(alias.name)",
+                title: alias.name,
+                detail: "K9s alias → \(alias.target)",
+                symbol: "arrowshape.turn.up.right",
+                destination: .resource(type)
+            )
+        }
+
+        let resourceItems = discoveredResources.compactMap { type -> CommandPaletteItem? in
+            let shortNames = type.shortNames.joined(separator: ", ")
+            guard normalized.isEmpty
+                || type.kind.lowercased().contains(normalized)
+                || type.resource.lowercased().contains(normalized)
+                || type.gvr.lowercased().contains(normalized)
+                || type.shortNames.contains(where: { $0.lowercased().contains(normalized) }) else {
+                return nil
+            }
+            return CommandPaletteItem(
+                id: "res:\(type.id)",
+                title: type.kind,
+                detail: shortNames.isEmpty ? type.gvr : shortNames,
+                symbol: "cube",
+                destination: .resource(type)
+            )
+        }
+
+        let combined = normalized.isEmpty
+            ? (filteredCommands + recentItems + contextItems + aliasItems + resourceItems)
+            : (resourceItems + aliasItems + contextItems + namespaceItems + filteredCommands + recentItems)
+        return Array(combined.prefix(24))
+    }
+}
+
 struct CommandPaletteView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(WorkspaceCommandRouter.self) private var commandRouter
     @Binding var isPresented: Bool
     @State private var query = ""
     @State private var helpIsPresented = false
-    @State private var highlightedItemID: Item.ID?
+    @State private var highlightedItemID: CommandPaletteItem.ID?
     @FocusState private var queryIsFocused: Bool
 
-    private enum Destination: Hashable {
-        case resource(ResourceType)
-        case recent(ResourceNavigationEntry)
-        case back
-        case forward
-        case help
-    }
-
-    private struct Item: Identifiable {
-        let title: String
-        let detail: String
-        let symbol: String
-        let destination: Destination
-        var id: String { "\(title)-\(detail)" }
-    }
-
-    private var matches: [Item] {
-        let normalized = query.lowercased().trimmingCharacters(in: .whitespaces)
-        let commands = [
-            Item(title: "Go Back", detail: "Previous resource list", symbol: "chevron.left", destination: .back),
-            Item(title: "Go Forward", detail: "Next resource list", symbol: "chevron.right", destination: .forward),
-            Item(title: "Keyboard & Navigation Help", detail: "K9k command reference", symbol: "questionmark.circle", destination: .help),
-        ].filter { item in
-            normalized.isEmpty || item.title.lowercased().contains(normalized) || item.detail.lowercased().contains(normalized)
-        }
-        let recent = store.recentResourceNavigation.compactMap { entry -> Item? in
-            guard store.discoveredResources.contains(where: { $0.id == entry.resourceTypeID }) else { return nil }
-            guard normalized.isEmpty || entry.title.lowercased().contains(normalized) || entry.detail.lowercased().contains(normalized) || "recent".contains(normalized) else { return nil }
-            return Item(title: "Recent: \(entry.title)", detail: entry.detail, symbol: "clock.arrow.circlepath", destination: .recent(entry))
-        }
-        let resources = store.discoveredResources.filter { type in
-            normalized.isEmpty || type.kind.lowercased().contains(normalized) || type.resource.lowercased().contains(normalized) || type.shortNames.map { $0.lowercased() }.contains(normalized)
-        }.map { Item(title: $0.kind, detail: $0.shortNames.joined(separator: ", "), symbol: "cube", destination: .resource($0)) }
-        let aliases = store.k9sAliases.compactMap { alias -> Item? in
-            guard normalized.isEmpty || alias.name.lowercased().contains(normalized) || alias.target.lowercased().contains(normalized),
-                  let type = store.resourceType(forK9sAlias: alias.name) else { return nil }
-            return Item(title: alias.name, detail: "K9s alias → \(alias.target)", symbol: "arrowshape.turn.up.right", destination: .resource(type))
-        }
-        return Array((commands + recent + aliases + resources).prefix(18))
+    private var matches: [CommandPaletteItem] {
+        CommandPaletteMatcher.matches(
+            query: query,
+            contexts: store.contexts,
+            activeContextID: store.selectedContext?.id,
+            isConnected: store.connectionState.isConnected,
+            namespaces: store.orderedNamespaces,
+            selectedNamespace: store.selectedNamespace,
+            isReadOnly: store.isReadOnly,
+            isPodSelected: store.isSelectedResourcePod,
+            canNavigateBack: store.canNavigateBack,
+            canNavigateForward: store.canNavigateForward,
+            recentNavigation: store.recentResourceNavigation,
+            discoveredResources: store.discoveredResources,
+            k9sAliases: store.k9sAliases,
+            resolveAlias: { store.resourceType(forK9sAlias: $0) }
+        )
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("Go to a resource or action", text: $query)
+            TextField("Go to a resource, context, namespace, or action", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .font(.title3)
                 .focused($queryIsFocused)
                 .accessibilityLabel("Command Palette Search")
-                .accessibilityHint("Type to filter resources and commands. Use Up and Down Arrow to select a result, then Return to open it.")
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(matches) { item in
-                        Button {
-                            choose(item)
-                        } label: {
-                            HStack {
-                                Image(systemName: item.symbol)
-                                Text(item.title)
-                                Spacer()
-                                Text(item.detail).foregroundStyle(.secondary)
+                .accessibilityHint("Type to filter resources, contexts, namespaces, and commands. Use Up and Down Arrow to select a result, then Return to open it.")
+                .accessibilityIdentifier("commandPalette.searchField")
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        if matches.isEmpty {
+                            Text("No matching resources, contexts, or commands.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 32)
+                        } else {
+                            ForEach(matches) { item in
+                                Button {
+                                    choose(item)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: item.symbol)
+                                            .frame(width: 18)
+                                        Text(item.title)
+                                        Spacer()
+                                        Text(item.detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.plain)
+                                .background {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(highlightedItemID == item.id ? Color.accentColor.opacity(0.18) : .clear)
+                                }
+                                .id(item.id)
+                                .accessibilityLabel(item.title)
+                                .accessibilityValue(item.detail)
+                                .accessibilityHint("Press Return to open")
                             }
-                            .contentShape(Rectangle())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
                         }
-                        .buttonStyle(.plain)
-                        .background {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(highlightedItemID == item.id ? Color.accentColor.opacity(0.18) : .clear)
-                        }
-                        .accessibilityLabel(item.title)
-                        .accessibilityValue(item.detail)
-                        .accessibilityHint("Press Return to open")
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Command Palette Results")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Command Palette Results")
+                .frame(height: 300)
+                .onChange(of: highlightedItemID) { _, id in
+                    guard let id else { return }
+                    proxy.scrollTo(id)
+                }
             }
-            .frame(height: 280)
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Text("↑↓ Select")
                 Text("↩ Open")
                 Text("Esc Close")
+                Spacer()
+                Text("\(matches.count) result\(matches.count == 1 ? "" : "s")")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
         }
         .padding()
-        .frame(width: 520)
+        .frame(width: 560)
         .sheet(isPresented: $helpIsPresented) { NavigationHelpView(isPresented: $helpIsPresented) }
         .onAppear {
             queryIsFocused = true
@@ -141,7 +327,7 @@ struct CommandPaletteView: View {
         highlightedItemID = items[nextIndex].id
     }
 
-    private func choose(_ item: Item) {
+    private func choose(_ item: CommandPaletteItem) {
         switch item.destination {
         case let .resource(type):
             Task { await store.selectResourceType(type) }
@@ -149,6 +335,36 @@ struct CommandPaletteView: View {
         case let .recent(entry):
             Task { await store.openRecentNavigation(entry) }
             isPresented = false
+        case let .context(context):
+            Task { await store.selectContext(context) }
+            isPresented = false
+        case let .namespace(namespace):
+            store.selectedNamespace = namespace
+            isPresented = false
+        case .enterNamespace:
+            isPresented = false
+            commandRouter.send(.openCustomNamespace)
+        case .manageContexts:
+            isPresented = false
+            commandRouter.send(.openContextManager)
+        case .chooseKubeconfig:
+            isPresented = false
+            commandRouter.send(.chooseKubeconfig)
+        case .reloadKubeconfig:
+            Task { await store.reloadKubeconfig() }
+            isPresented = false
+        case .toggleReadOnly:
+            store.isReadOnly.toggle()
+            isPresented = false
+        case .checkAccess:
+            isPresented = false
+            commandRouter.send(.openAccessCheck)
+        case .viewLogs:
+            isPresented = false
+            commandRouter.send(.openLogs)
+        case .toggleInspector:
+            isPresented = false
+            commandRouter.send(.toggleInspector)
         case .back:
             Task { await store.navigateBack() }
             isPresented = false

@@ -16,9 +16,14 @@ struct LogStreamView: View {
     @State private var hasStarted = false
     @State private var pendingLineCount = 0
     @State private var accessCheckPrefill: AccessCheckPrefill?
+    @FocusState private var filterFieldFocused: Bool
+
+    private var liveResource: ResourceSummary {
+        store.resource(for: resource.id) ?? resource
+    }
 
     private var containers: [LogContainerChoice] {
-        let spec = resource.raw?.objectValue?["spec"]?.objectValue ?? [:]
+        let spec = liveResource.raw?.objectValue?["spec"]?.objectValue ?? [:]
         return LogContainerChoice.choices(in: spec)
     }
 
@@ -78,17 +83,35 @@ struct LogStreamView: View {
                 Toggle("Timestamps", isOn: $timestamps).toggleStyle(.switch)
                 Toggle("Follow", isOn: $isFollowing).toggleStyle(.switch)
                 Button("Reload") { reload() }
+                    .keyboardShortcut("r", modifiers: .command)
                 Toggle("Wrap", isOn: $wrapsLines).toggleStyle(.switch)
                 Button("Copy") { copyVisibleLines() }.disabled(visibleLines.isEmpty)
                 Button("Save…") { saveVisibleLines() }.disabled(visibleLines.isEmpty)
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()
-            TextField("Filter log lines", text: $filter)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+            HStack(spacing: 8) {
+                TextField("Filter log lines", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($filterFieldFocused)
+                    .accessibilityLabel("Filter log lines")
+                    .onKeyPress(.escape) {
+                        if !filter.isEmpty {
+                            filter = ""
+                        } else {
+                            filterFieldFocused = false
+                        }
+                        return .handled
+                    }
+                if !filter.isEmpty {
+                    Button("Clear") { filter = "" }
+                        .buttonStyle(.borderless)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
             if store.droppedLogLineCount > 0 {
                 Text("K9k kept the newest 10,000 streamed lines; \(store.droppedLogLineCount) earlier line\(store.droppedLogLineCount == 1 ? "" : "s") were discarded from this view.")
                     .font(.caption)
@@ -100,7 +123,7 @@ struct LogStreamView: View {
                 InlineRecoveryBanner(
                     diagnostic: diagnostic,
                     secondaryActionTitle: diagnostic.canSwitchToCurrentLogs ? "Current Logs" : nil,
-                    onSecondaryAction: diagnostic.canSwitchToCurrentLogs ? { previous = false; reload() } : nil,
+                    onSecondaryAction: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
                     onCheckAccess: { accessCheckPrefill = $0 },
                     onRetry: { reload() }
                 )
@@ -112,18 +135,26 @@ struct LogStreamView: View {
             } else if let diagnostic = store.logDiagnostic, store.logLines.isEmpty {
                 PermissionRecoveryEmptyView(
                     diagnostic: diagnostic,
-                    onSwitchToCurrentLogs: diagnostic.canSwitchToCurrentLogs ? { previous = false; reload() } : nil,
+                    onSwitchToCurrentLogs: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
                     onCheckAccess: { accessCheckPrefill = $0 },
                     onRetry: { reload() }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visibleLines.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView {
+                    Label("No Matching Log Lines", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("No streamed lines match “\(filter)”.")
+                } actions: {
+                    Button("Clear Filter") { filter = "" }
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visibleLines.isEmpty && store.activeLogStreamID == nil {
                 ContentUnavailableView(
-                    filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No Log Output" : "No Matching Log Lines",
+                    "No Log Output",
                     systemImage: "doc.text",
-                    description: Text(filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "This container has not emitted log lines for the selected window."
-                        : "Clear or adjust the log filter to see streamed lines.")
+                    description: Text("This container has not emitted log lines for the selected window.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -170,7 +201,11 @@ struct LogStreamView: View {
                     .onChange(of: isFollowing) { _, following in
                         guard following else { return }
                         pendingLineCount = 0
-                        scrollToLatest(with: proxy)
+                        if hasStarted && store.activeLogStreamID == nil {
+                            reload()
+                        } else {
+                            scrollToLatest(with: proxy)
+                        }
                     }
                 }
             }
@@ -180,6 +215,11 @@ struct LogStreamView: View {
             selectedContainerID = containers.first?.id ?? ""
             hasStarted = true
             await openSelectedLogs()
+        }
+        .onChange(of: containers.map(\.id)) { _, ids in
+            if selectedContainerID.isEmpty, let first = ids.first {
+                selectedContainerID = first
+            }
         }
         .onChange(of: selectedContainerID) { previousID, _ in
             if selectedContainer?.supportsPrevious == false { previous = false }
@@ -192,8 +232,13 @@ struct LogStreamView: View {
         .onChange(of: timestamps) { _, _ in guard hasStarted else { return }; reload() }
         .onChange(of: tailLines) { _, _ in guard hasStarted else { return }; reload() }
         .onChange(of: sinceSeconds) { _, _ in guard hasStarted else { return }; reload() }
+        .onKeyPress(characters: CharacterSet(charactersIn: "f")) { press in
+            guard press.modifiers.contains(.command) else { return .ignored }
+            filterFieldFocused = true
+            return .handled
+        }
         .sheet(item: $accessCheckPrefill) { prefill in
-            AccessCheckView(initialType: store.selectedResourceType, initialResource: resource, prefill: prefill)
+            AccessCheckView(initialType: store.selectedResourceType, initialResource: liveResource, prefill: prefill)
         }
         .onDisappear { Task { await store.closeLogs() } }
     }
@@ -226,7 +271,7 @@ struct LogStreamView: View {
 
     private func openSelectedLogs() async {
         await store.openLogs(
-            for: resource,
+            for: liveResource,
             container: selectedContainer?.name ?? "",
             previous: previous,
             timestamps: timestamps,

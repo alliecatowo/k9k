@@ -6,9 +6,11 @@ struct ResourceBrowserView: View {
     @Binding var inspectorIsPresented: Bool
     @Binding var destructiveConfirmation: Bool
     let availableColumnWidth: CGFloat
+    var focusFilterNonce: Int = 0
     var openCustomNamespace: () -> Void = {}
     var openContextManager: () -> Void = {}
     @State private var sortOrder = [KeyPathComparator(\ResourceSummary.name)]
+    @FocusState private var filterFieldFocused: Bool
 
     var body: some View {
         @Bindable var store = store
@@ -23,9 +25,25 @@ struct ResourceBrowserView: View {
                             _ = store.addCustomNamespace(namespace)
                         },
                         onEnterCustomNamespace: type.namespaced ? openCustomNamespace : nil,
+                        onSwitchContext: store.contexts.count > 1 ? openContextManager : nil,
+                        onChooseKubeconfig: {
+                            if let path = KubeconfigFilePicker.chooseFile() {
+                                Task { await store.reloadKubeconfig(path: path) }
+                            }
+                        },
                         onCheckAccess: { store.openAccessCheck(prefill: $0) },
                         onRetry: { Task { await store.loadResources() } }
                     )
+                    .navigationTitle(store.labelSelector == "owner=helm" && type.resource == "secrets" ? "Helm Releases" : type.kind)
+                } else if !store.resources.isEmpty && store.visibleResources.isEmpty && !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching \(type.kind)s", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("No loaded \(type.kind.lowercased()) matches “\(store.searchText)”.")
+                    } actions: {
+                        Button("Clear Filter") { store.searchText = "" }
+                            .buttonStyle(.borderedProminent)
+                    }
                     .navigationTitle(store.labelSelector == "owner=helm" && type.resource == "secrets" ? "Helm Releases" : type.kind)
                 } else {
                     let customColumns = store.customColumns(for: type)
@@ -72,6 +90,17 @@ struct ResourceBrowserView: View {
                             .foregroundStyle(.secondary)
                         TextField("Filter resource name, kind, or namespace", text: Bindable(store).searchText)
                             .textFieldStyle(.roundedBorder)
+                            .focused($filterFieldFocused)
+                            .accessibilityLabel("Filter resources")
+                            .accessibilityIdentifier("browser.filterField")
+                            .onKeyPress(.escape) {
+                                if !store.searchText.isEmpty {
+                                    store.searchText = ""
+                                } else {
+                                    filterFieldFocused = false
+                                }
+                                return .handled
+                            }
                         if !store.searchText.isEmpty {
                             Button("Clear") { store.searchText = "" }
                                 .buttonStyle(.borderless)
@@ -122,6 +151,10 @@ struct ResourceBrowserView: View {
             }
         }
         .background(WindowBackgroundShapeStyle.windowBackground)
+        .onChange(of: focusFilterNonce) { _, _ in
+            guard store.connectionState == .ready else { return }
+            filterFieldFocused = true
+        }
     }
 
     private func statusColor(_ status: String) -> Color {

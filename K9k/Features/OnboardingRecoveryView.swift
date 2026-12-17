@@ -30,7 +30,13 @@ struct OnboardingRecoveryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerSection
+                if store.isDisposableOnly {
+                    disposableSessionBanner
+                }
                 actionButtons
+                if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
+                    contextSelectionErrorSection(selectionError)
+                }
                 if let status = store.kubeconfigStatus, !status.diagnostics.isEmpty {
                     diagnosticsSection(status.diagnostics)
                 }
@@ -135,6 +141,46 @@ struct OnboardingRecoveryView: View {
         }
     }
 
+    private var disposableSessionBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "shield.lefthalf.filled")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Disposable-Only Session")
+                    .font(.callout.weight(.semibold))
+                Text("Personal preferences and ~/.kube/config are isolated and never read or modified. Choose an explicit disposable kubeconfig file to connect.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("onboarding.disposableBanner")
+    }
+
+    private func contextSelectionErrorSection(_ message: String) -> some View {
+        GroupBox("Context Connection Notice") {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Dismiss") { store.contextSelectionError = nil }
+                    .controlSize(.small)
+            }
+            .padding(.vertical, 4)
+        }
+        .accessibilityIdentifier("onboarding.contextSelectionError")
+    }
+
     private var actionButtons: some View {
         HStack(spacing: 10) {
             Button {
@@ -144,6 +190,7 @@ struct OnboardingRecoveryView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(store.isLoading || store.isSelectingContext)
+            .accessibilityIdentifier("onboarding.reloadButton")
 
             Button {
                 if let path = KubeconfigFilePicker.chooseFile() {
@@ -153,17 +200,20 @@ struct OnboardingRecoveryView: View {
                 Label("Choose Kubeconfig…", systemImage: "folder")
             }
             .disabled(store.isLoading || store.isSelectingContext)
+            .accessibilityIdentifier("onboarding.chooseKubeconfigButton")
 
-            if store.explicitKubeconfigPath != nil {
+            if store.explicitKubeconfigPath != nil && !store.isDisposableOnly {
                 Button("Use Default Kubeconfig") {
                     Task { await store.reloadKubeconfig(useDefault: true) }
                 }
                 .disabled(store.isLoading || store.isSelectingContext)
+                .accessibilityIdentifier("onboarding.useDefaultButton")
             }
 
             if !store.contexts.isEmpty {
                 Button("Manage Contexts…", action: openContextManager)
                     .disabled(store.isLoading || store.isSelectingContext)
+                    .accessibilityIdentifier("onboarding.manageContextsButton")
             }
         }
     }
@@ -211,15 +261,31 @@ struct OnboardingRecoveryView: View {
         GroupBox("Available Contexts") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(store.contexts) { context in
+                    let isInvalidCurrent = store.connectionState == .invalidContext
+                        && store.kubeconfigStatus?.currentContext == context.name
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(context.name)
-                                .fontWeight(context.id == store.selectedContext?.id ? .semibold : .medium)
+                            HStack(spacing: 6) {
+                                Text(context.name)
+                                    .fontWeight(context.id == store.selectedContext?.id ? .semibold : .medium)
+                                if isInvalidCurrent {
+                                    Text("Invalid Current")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.14), in: Capsule())
+                                }
+                            }
                             Text("Cluster: \(context.cluster.isEmpty ? "—" : context.cluster) · User: \(context.user.isEmpty ? "—" : context.user)\(context.namespace?.isEmpty == false ? " · Namespace: \(context.namespace!)" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if isInvalidCurrent {
+                            Button("Inspect…", action: openContextManager)
+                                .disabled(store.isLoading || store.isSelectingContext)
+                        }
                         Button("Connect") {
                             Task { await store.selectContext(context) }
                         }
@@ -330,6 +396,8 @@ struct PermissionRecoveryEmptyView: View {
     var onSwitchToNamespace: ((String) -> Void)? = nil
     var onEnterCustomNamespace: (() -> Void)? = nil
     var onSwitchToCurrentLogs: (() -> Void)? = nil
+    var onSwitchContext: (() -> Void)? = nil
+    var onChooseKubeconfig: (() -> Void)? = nil
     var onCheckAccess: ((AccessCheckPrefill) -> Void)? = nil
     var onRetry: (() -> Void)? = nil
 
@@ -371,6 +439,12 @@ struct PermissionRecoveryEmptyView: View {
                     if let prefill = diagnostic.accessCheckPrefill, let onCheckAccess {
                         Button("Check Access…") { onCheckAccess(prefill) }
                     }
+                    if diagnostic.canSwitchContext, let onSwitchContext {
+                        Button("Switch Context…", action: onSwitchContext)
+                    }
+                    if diagnostic.canChooseKubeconfig, let onChooseKubeconfig {
+                        Button("Choose Kubeconfig…", action: onChooseKubeconfig)
+                    }
                     if diagnostic.canRetry, let onRetry {
                         Button("Retry", action: onRetry)
                     }
@@ -411,6 +485,7 @@ struct CustomNamespaceSheet: View {
     @Environment(ClusterStore.self) private var store
     @Binding var isPresented: Bool
     @State private var namespaceName = ""
+    @FocusState private var fieldFocused: Bool
 
     private var trimmed: String { namespaceName.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isValid: Bool { NamespaceValidator.isValidDNS1123Label(trimmed) }
@@ -421,6 +496,8 @@ struct CustomNamespaceSheet: View {
                 Section("Namespace Scope") {
                     TextField("Namespace name", text: $namespaceName, prompt: Text("e.g. team-a or k9k-fixtures"))
                         .textFieldStyle(.roundedBorder)
+                        .focused($fieldFocused)
+                        .accessibilityIdentifier("customNamespace.textField")
                     Text("Use this when your RBAC role permits reading workloads in a specific namespace without cluster-wide namespace listing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -452,6 +529,7 @@ struct CustomNamespaceSheet: View {
             if let suggested = store.selectedContext?.namespace, !suggested.isEmpty {
                 namespaceName = suggested
             }
+            fieldFocused = true
         }
     }
 }

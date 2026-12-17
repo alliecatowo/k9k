@@ -27,9 +27,11 @@ struct ScaleWorkloadView: View {
             .formStyle(.grouped)
             HStack {
                 Button("Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Scale") { scale() }
                     .buttonStyle(.glassProminent)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(isScaling || !store.canScaleSelected)
             }
         }
