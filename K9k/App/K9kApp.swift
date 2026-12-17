@@ -132,8 +132,8 @@ private struct K9kWorkspaceCommands: Commands {
             .keyboardShortcut("r", modifiers: .command)
             .disabled(store.isLoading || store.isSelectingContext)
 
-            Button("Filter Resources") {
-                commandRouter.send(.focusFilter)
+            Button(commandRouter.filterMenuTitle) {
+                commandRouter.requestFilterFocus()
             }
             .keyboardShortcut("f", modifiers: .command)
             .disabled(!store.connectionState.isConnected)

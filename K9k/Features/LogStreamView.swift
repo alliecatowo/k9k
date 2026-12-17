@@ -3,8 +3,10 @@ import SwiftUI
 
 struct LogStreamView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(WorkspaceCommandRouter.self) private var commandRouter: WorkspaceCommandRouter?
     let resource: ResourceSummary
     @Environment(\.dismiss) private var dismiss
+    @State private var filterScopeID = UUID()
     @State private var isFollowing = true
     @State private var selectedContainerID = ""
     @State private var previous = false
@@ -245,15 +247,18 @@ struct LogStreamView: View {
         .onChange(of: timestamps) { _, _ in guard hasStarted else { return }; reload() }
         .onChange(of: tailLines) { _, _ in guard hasStarted else { return }; reload() }
         .onChange(of: sinceSeconds) { _, _ in guard hasStarted else { return }; reload() }
-        .onKeyPress(characters: CharacterSet(charactersIn: "f")) { press in
-            guard press.modifiers.contains(.command) else { return .ignored }
+        .onAppear { commandRouter?.registerLogFilterScope(filterScopeID) }
+        .onChange(of: commandRouter?.logFilterFocusCount ?? 0) { oldValue, newValue in
+            guard newValue != oldValue else { return }
             filterFieldFocused = true
-            return .handled
         }
         .sheet(item: $accessCheckPrefill) { prefill in
             AccessCheckView(initialType: store.selectedResourceType, initialResource: liveResource, prefill: prefill)
         }
-        .onDisappear { Task { await store.closeLogs() } }
+        .onDisappear {
+            commandRouter?.unregisterLogFilterScope(filterScopeID)
+            Task { await store.closeLogs() }
+        }
     }
 
     private var sinceLabel: String {

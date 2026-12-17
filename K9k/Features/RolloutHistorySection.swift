@@ -119,7 +119,9 @@ struct RolloutHistorySection: View {
     }
 }
 
-private struct RolloutRevisionInspectionView: View {
+struct RolloutRevisionInspectionView: View {
+    static let readOnlyRollbackGuidance = "Use Cluster → Read-only Mode (⌥⌘L) or Settings (⌘,) to disable Read-only Mode before rolling back this Deployment."
+
     @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let history: RolloutHistory
@@ -171,13 +173,15 @@ private struct RolloutRevisionInspectionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if store.isReadOnly && history.workloadKind == "Deployment" && revision.rollbackEligible {
-                        Label("Read-only mode is enabled.", systemImage: "lock.fill")
+                    } else if store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && revision.rollbackEligible {
+                        Label("Read-only Mode is enabled.", systemImage: "lock.fill")
                             .foregroundStyle(.secondary)
-                        Text("Disable Read-only Mode in Settings or Resource Actions before rolling back this Deployment.")
+                            .accessibilityIdentifier("rolloutRevision.readOnlyNotice")
+                        Text(Self.readOnlyRollbackGuidance)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("rolloutRevision.readOnlyGuidance")
                     } else {
                         Text(history.workloadKind == "Deployment" ? "Only inactive Deployment-owned ReplicaSets are rollback candidates." : "This Kubernetes workload history is read-only; K9k does not infer a template rollback for this resource kind.")
                             .foregroundStyle(.secondary)
@@ -197,6 +201,7 @@ private struct RolloutRevisionInspectionView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Roll Back…", systemImage: "arrow.uturn.backward") { confirmationPresented = true }
                             .disabled(isRollingBack)
+                            .accessibilityIdentifier("rolloutRevision.rollbackButton")
                     }
                 }
             }

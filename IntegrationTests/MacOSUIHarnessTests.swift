@@ -72,9 +72,32 @@ struct MacOSUIHarnessTests {
         precondition(!parsedEnv.isPathPermitted("/tmp/a.yaml:/tmp/b.yaml", homeDirectory: isoHome), "must reject colon-delimited path list")
         parsedEnv.cleanupEphemeralDefaults()
 
-        // 2. Test WorkspaceCommandRouter command dispatch & single-consumption semantics.
+        // 2. Test WorkspaceCommandRouter command dispatch, single-consumption, & contextual ⌘F filter routing (U2).
         let router = WorkspaceCommandRouter()
         precondition(router.pendingCommand == nil && router.dispatchCount == 0, "router should start empty")
+        precondition(!router.isLogFilterActive && router.activeFilterTarget == .resources && router.filterMenuTitle == "Filter Resources", "router should default to resource filter routing")
+        precondition(router.resourceFilterFocusCount == 0 && router.logFilterFocusCount == 0, "filter focus counts should start at zero")
+        router.requestFilterFocus()
+        precondition(router.resourceFilterFocusCount == 1 && router.logFilterFocusCount == 0, "default requestFilterFocus must target resources only")
+
+        let logFilterScopeA = UUID()
+        let logFilterScopeB = UUID()
+        router.registerLogFilterScope(logFilterScopeA)
+        precondition(router.isLogFilterActive && router.activeFilterTarget == .logs && router.filterMenuTitle == "Filter Log Lines", "registering log scope must switch ⌘F routing to logs")
+        router.requestFilterFocus()
+        precondition(router.logFilterFocusCount == 1 && router.resourceFilterFocusCount == 1, "active log scope must route requestFilterFocus to logs only")
+
+        router.registerLogFilterScope(logFilterScopeB)
+        router.unregisterLogFilterScope(logFilterScopeA)
+        precondition(router.isLogFilterActive && router.filterMenuTitle == "Filter Log Lines", "overlapping log scope must remain active until all scopes unregister")
+        router.requestFilterFocus()
+        precondition(router.logFilterFocusCount == 2 && router.resourceFilterFocusCount == 1, "remaining log scope must keep routing requestFilterFocus to logs")
+
+        router.unregisterLogFilterScope(logFilterScopeB)
+        precondition(!router.isLogFilterActive && router.activeFilterTarget == .resources && router.filterMenuTitle == "Filter Resources", "unregistering final log scope must restore resource filter routing")
+        router.requestFilterFocus()
+        precondition(router.resourceFilterFocusCount == 2 && router.logFilterFocusCount == 2, "restored resource routing must increment resourceFilterFocusCount")
+
         router.send(.selectInspectorSection(.events))
         precondition(router.dispatchCount == 1 && router.consume() == .selectInspectorSection(.events), "router command mismatch")
         precondition(router.consume() == nil, "consumed command must clear")
@@ -474,6 +497,13 @@ struct MacOSUIHarnessTests {
 
         // State E: Admin persona hydrated inspector, live logs, rollout history, and filter empty state
         await store.selectContext(admin)
+        precondition(
+            store.selectedResourceType?.gvr == "v1/pods" &&
+                !store.canNavigateBack &&
+                store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "admin",
+            "fresh admin context must seed v1/pods entry 0, got \(store.recentResourceNavigation)"
+        )
         guard let podsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }),
               let deploysType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
             fatalError("expected pods and deployments")
@@ -490,10 +520,18 @@ struct MacOSUIHarnessTests {
         for _ in 0..<40 where store.logLines.count < 2 {
             try await Task.sleep(for: .milliseconds(25))
         }
+        precondition(router.logFilterFocusCount > 0, "expected non-zero logFilterFocusCount before LogStreamView layout check")
         verifyOffscreenLayout(
             LogStreamView(resource: store.resource(for: adminPod.id) ?? adminPod).environment(store),
             width: 820, height: 500,
-            label: "LogStreamView (streamed lines)"
+            label: "LogStreamView (streamed lines without commandRouter)"
+        )
+        verifyOffscreenLayout(
+            LogStreamView(resource: store.resource(for: adminPod.id) ?? adminPod)
+                .environment(store)
+                .environment(router),
+            width: 820, height: 500,
+            label: "LogStreamView (streamed lines with commandRouter)"
         )
         await store.closeLogs()
 
@@ -503,15 +541,45 @@ struct MacOSUIHarnessTests {
             ResourceBrowserView(
                 inspectorIsPresented: .constant(true),
                 destructiveConfirmation: .constant(false),
-                availableColumnWidth: 640
+                availableColumnWidth: 640,
+                focusFilterNonce: router.resourceFilterFocusCount
             ).environment(store),
             label: "ResourceBrowserView (no matching filter state)"
         )
         store.searchText = ""
 
-        // Deployment inspector with RolloutHistorySection
+        // Deployment inspector with RolloutHistorySection + U1/U3 verification
         await store.selectResourceType(deploysType)
         await store.loadResources()
+        precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in admin must enable Back")
+        precondition(
+            store.recentResourceNavigation.count == 2 &&
+                store.recentResourceNavigation.allSatisfy { $0.contextName == "admin" },
+            "admin recentResourceNavigation must stay scoped to admin, got \(store.recentResourceNavigation)"
+        )
+        let adminPaletteMatches = CommandPaletteMatcher.matches(
+            query: "",
+            contexts: store.contexts,
+            activeContextID: store.selectedContext?.id,
+            isConnected: store.connectionState.isConnected,
+            namespaces: store.orderedNamespaces,
+            selectedNamespace: store.selectedNamespace,
+            isReadOnly: store.isReadOnly,
+            isPodSelected: store.isSelectedResourcePod,
+            canNavigateBack: store.canNavigateBack,
+            canNavigateForward: store.canNavigateForward,
+            recentNavigation: store.recentResourceNavigation,
+            discoveredResources: store.discoveredResources,
+            k9sAliases: store.k9sAliases,
+            resolveAlias: { store.resourceType(forK9sAlias: $0) }
+        )
+        precondition(adminPaletteMatches.contains(where: { $0.destination == .back }), "CommandPaletteMatcher must include Go Back after Pod -> Deployment in admin")
+        precondition(adminPaletteMatches.contains(where: { $0.title == "Recent: Pod" }), "CommandPaletteMatcher must include Recent: Pod in admin")
+        verifyOffscreenLayout(
+            NavigationHelpView(isPresented: .constant(true)).environment(store),
+            width: 660, height: 700,
+            label: "NavigationHelpView (populated admin history)"
+        )
         guard let adminDep = store.resources.first(where: { $0.name == "web" }) else {
             fatalError("expected deployment web")
         }
@@ -530,6 +598,35 @@ struct MacOSUIHarnessTests {
             width: 420, height: 760,
             label: "ResourceInspectorView (Deployment + RolloutHistorySection)"
         )
+        precondition(
+            RolloutRevisionInspectionView.readOnlyRollbackGuidance.contains("Cluster → Read-only Mode (⌥⌘L)"),
+            "readOnlyRollbackGuidance must reference Cluster → Read-only Mode (⌥⌘L)"
+        )
+        precondition(
+            RolloutRevisionInspectionView.readOnlyRollbackGuidance.contains("Settings (⌘,)"),
+            "readOnlyRollbackGuidance must reference Settings (⌘,)"
+        )
+        precondition(
+            !RolloutRevisionInspectionView.readOnlyRollbackGuidance.contains("Resource Actions"),
+            "readOnlyRollbackGuidance must not mention unreachable Resource Actions"
+        )
+        guard let rolloutHistory = store.rolloutHistory,
+              let rollbackRevision = rolloutHistory.revisions.first(where: { !$0.active && $0.rollbackEligible }) else {
+            fatalError("expected inactive rollback-eligible revision for admin Deployment web")
+        }
+        precondition(store.isReadOnly, "expected Read-only Mode active before RolloutRevisionInspectionView checks")
+        verifyOffscreenLayout(
+            RolloutRevisionInspectionView(history: rolloutHistory, revision: rollbackRevision).environment(store),
+            width: 540, height: 420,
+            label: "RolloutRevisionInspectionView (read-only)"
+        )
+        store.isReadOnly = false
+        verifyOffscreenLayout(
+            RolloutRevisionInspectionView(history: rolloutHistory, revision: rollbackRevision).environment(store),
+            width: 540, height: 420,
+            label: "RolloutRevisionInspectionView (writable)"
+        )
+        store.isReadOnly = true
 
         // Final invariants: zero windows opened, personal UserDefaults untouched.
         precondition(app.windows.isEmpty, "harness must never open any visible window")

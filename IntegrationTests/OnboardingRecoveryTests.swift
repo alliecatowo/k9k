@@ -304,6 +304,15 @@ struct OnboardingRecoveryTests {
         precondition(store.namespaceDiagnostic?.category == .forbidden, "expected forbidden namespaceDiagnostic")
         precondition(store.errorMessage == nil, "namespace list 403 must be inline, not modal: \(String(describing: store.errorMessage))")
         precondition(store.selectedNamespace == "team-a", "must auto-select context default namespace team-a, got \(store.selectedNamespace)")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "initial restricted connect must land on v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "initial restricted entry 0 must disable Back and Forward")
+        precondition(store.recentResourceNavigation.count == 1, "expected 1 seeded navigation entry in restricted, got \(store.recentResourceNavigation)")
+        precondition(
+            store.recentResourceNavigation.first?.contextName == "restricted" &&
+                store.recentResourceNavigation.first?.resourceTypeID == store.selectedResourceType?.id &&
+                store.recentResourceNavigation.first?.namespace == "team-a",
+            "initial restricted entry 0 must record v1/pods in settled team-a namespace, got \(String(describing: store.recentResourceNavigation.first))"
+        )
         precondition(store.resources.contains(where: { $0.name == "web-0" }), "pods in team-a must load for restricted persona")
         precondition(store.watchDiagnostic?.category == .forbidden, "watch 403 must populate inline watchDiagnostic")
 
@@ -321,6 +330,13 @@ struct OnboardingRecoveryTests {
         precondition(store.addCustomNamespace("team-a"), "valid custom namespace must be accepted")
         await store.loadResources()
         precondition(store.resourceListDiagnostic == nil, "resourceListDiagnostic must clear after recovering to team-a")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "probing 403 All Namespaces and recovering must not pollute Back/Forward history")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.namespace == "team-a" &&
+                !store.recentResourceNavigation.contains(where: { $0.namespace == "All Namespaces" }),
+            "history must remain clean on team-a after 403 recovery, got \(store.recentResourceNavigation)"
+        )
         guard let pod = store.resources.first(where: { $0.name == "web-0" }) else {
             fatalError("expected pod web-0 in team-a")
         }
@@ -359,6 +375,24 @@ struct OnboardingRecoveryTests {
         }
         await store.selectResourceType(deploymentsType)
         await store.loadResources()
+        precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in restricted must enable Back only")
+        precondition(
+            store.recentResourceNavigation.count == 2 &&
+                store.recentResourceNavigation.allSatisfy { $0.contextName == "restricted" },
+            "expected 2 restricted navigation entries, got \(store.recentResourceNavigation)"
+        )
+        await store.navigateBack()
+        precondition(
+            store.selectedResourceType?.gvr == "v1/pods" && store.selectedNamespace == "team-a",
+            "navigateBack in restricted must restore v1/pods in team-a, got \(String(describing: store.selectedResourceType?.gvr)) in \(store.selectedNamespace)"
+        )
+        precondition(!store.canNavigateBack && store.canNavigateForward, "navigateBack to entry 0 must enable Forward and disable Back")
+        await store.navigateForward()
+        precondition(
+            store.selectedResourceType?.gvr == "apps/v1/deployments" && store.selectedNamespace == "team-a",
+            "navigateForward in restricted must restore apps/v1/deployments in team-a, got \(String(describing: store.selectedResourceType?.gvr)) in \(store.selectedNamespace)"
+        )
+        precondition(store.canNavigateBack && !store.canNavigateForward, "navigateForward to latest entry must enable Back and disable Forward")
         guard let deployment = store.resources.first(where: { $0.name == "web" }) else {
             fatalError("expected deployment web in team-a")
         }
@@ -374,6 +408,7 @@ struct OnboardingRecoveryTests {
         precondition(store.searchText.isEmpty && store.labelSelector.isEmpty && store.fieldSelector.isEmpty, "context switch must clear search and selectors")
         precondition(store.customNamespaces.isEmpty, "context switch must clear customNamespaces")
         precondition(store.logDiagnostic == nil && store.rolloutDiagnostic == nil && store.eventsDiagnostic == nil, "context switch must clear old diagnostics")
+        precondition(!store.canNavigateBack && !store.canNavigateForward && store.recentResourceNavigation.isEmpty, "expired context must expose no navigation history")
 
         // 7b. Rollout history GET deployments/web 403 attribution (distinct from list replicasets 403)
         await store.selectContext(rolloutGetDenied)
@@ -398,17 +433,28 @@ struct OnboardingRecoveryTests {
         precondition(store.connectionDiagnostic?.category == .unreachable, "expected .unreachable category, got \(String(describing: store.connectionDiagnostic))")
         precondition(store.connectionDiagnostic?.canRetry == true, "unreachable diagnostic must offer retry")
         precondition(store.errorMessage == nil, "unreachable discovery failure must stay inline without modal alert")
+        precondition(!store.canNavigateBack && !store.canNavigateForward && store.recentResourceNavigation.isEmpty, "unreachable context must expose no navigation history")
 
         await store.selectContext(flaky)
         precondition(store.connectionState == .unreachable, "discovery 503 must map to .unreachable, got \(store.connectionState)")
         precondition(store.connectionDiagnostic?.category == .unavailable, "discovery 503 must classify as .unavailable, got \(String(describing: store.connectionDiagnostic))")
         precondition(store.selectedContext?.name == "flaky", "flaky context should stay selected across discovery 503")
+        precondition(!store.canNavigateBack && !store.canNavigateForward && store.recentResourceNavigation.isEmpty, "pre-recovery flaky context must expose no navigation history")
 
         // Retry discovery via reloadKubeconfig() -> recovers to .ready, then initial pods-list hits 503.
         await store.reloadKubeconfig()
         precondition(store.connectionState == .ready, "retry reloadKubeconfig must recover flaky discovery to .ready, got \(store.connectionState)")
         precondition(store.connectionDiagnostic == nil, "connectionDiagnostic must clear after discovery recovery")
         precondition(store.selectedContext?.name == "flaky", "selectedContext must stay flaky after reloadKubeconfig")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "recovered flaky context must land on v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "recovered flaky entry 0 must disable Back and Forward")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "flaky" &&
+                store.recentResourceNavigation.first?.resourceTypeID == store.selectedResourceType?.id &&
+                store.recentResourceNavigation.first?.namespace == "team-a",
+            "same-file reloadKubeconfig recovery must seed flaky entry 0 cleanly, got \(store.recentResourceNavigation)"
+        )
         precondition(store.resourceListDiagnostic?.category == .unavailable, "initial pods-list 503 must classify as .unavailable, got \(String(describing: store.resourceListDiagnostic))")
 
         // Retry list -> web-0 loads, then initial pods-watch hits 503.
@@ -477,12 +523,28 @@ struct OnboardingRecoveryTests {
         precondition(store.connectionState == .ready, "admin context should connect")
         precondition(store.namespaceDiagnostic == nil, "admin should list namespaces cleanly")
         precondition(store.namespaces.contains("team-a") && store.namespaces.contains("default"), "expected admin namespaces")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "first switch from flaky (Deployment) to admin must land on v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "fresh admin context must disable Back and Forward")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "admin" &&
+                store.recentResourceNavigation.first?.resourceTypeID == store.selectedResourceType?.id &&
+                store.recentResourceNavigation.first?.namespace == "team-a",
+            "fresh admin context must seed v1/pods in team-a only, got \(store.recentResourceNavigation)"
+        )
 
         // Attempting to switch from connected admin to broken-ref must keep admin connected!
         await store.selectContext(brokenRef)
         precondition(store.connectionState == .ready && store.selectedContext?.name == "admin", "failed context switch must preserve connected admin context")
         precondition(store.errorMessage != nil, "failed switch while connected must explain error")
         store.errorMessage = nil
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "failed switch to broken-ref must preserve admin selectedResourceType")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "failed switch to broken-ref must preserve admin Back/Forward state")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "admin",
+            "failed switch to broken-ref must leave admin history untouched, got \(store.recentResourceNavigation)"
+        )
 
         guard let podsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }) else {
             fatalError("expected v1/pods")
@@ -540,6 +602,10 @@ struct OnboardingRecoveryTests {
         precondition(store.isReadOnly, "expected Read-only Mode to still be active on admin before rollback & secondary CoreClient guard checks")
         let roRollback = await store.rollbackDeploymentRevision(rev, history: history)
         precondition(!roRollback && store.rolloutRollbackDiagnostic?.category == .readOnly, "read-only mode must block rollback")
+        precondition(
+            store.rolloutRollbackDiagnostic?.recoveryHint.contains("⌥⌘L") == true,
+            "read-only rollback diagnostic recoveryHint must mention ⌥⌘L, got \(String(describing: store.rolloutRollbackDiagnostic?.recoveryHint))"
+        )
 
         // 10. Secondary CoreClient automatically synchronizes explicit kubeconfig + selected context + disposable boundary + authoritative read_only guard!
         do {
@@ -585,6 +651,251 @@ struct OnboardingRecoveryTests {
         precondition(!deniedRollback, "synthetic policy denies deployments update")
         precondition(store.rolloutRollbackDiagnostic?.category == .forbidden, "expected forbidden rollback diagnostic, got \(String(describing: store.rolloutRollbackDiagnostic))")
         precondition(store.rolloutRollbackDiagnostic?.accessCheckPrefill?.verb == "update", "rollback check must use update verb")
+
+        // 10b. Dedicated per-context navigation history & kubeconfig switch isolation (U1).
+        let navContextsPath = scratch.appendingPathComponent("nav-contexts.yaml")
+        let navContextsYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: ctx-a
+        clusters:
+          - name: local-fake
+            cluster:
+              server: \(serverURL)
+              insecure-skip-tls-verify: true
+        users:
+          - name: admin-user
+            user:
+              token: admin-token
+        contexts:
+          - name: ctx-a
+            context:
+              cluster: local-fake
+              user: admin-user
+              namespace: team-a
+          - name: ctx-b
+            context:
+              cluster: local-fake
+              user: admin-user
+              namespace: team-a
+        """
+        try navContextsYAML.write(to: navContextsPath, atomically: true, encoding: .utf8)
+
+        // 1) Switching kubeconfig files resets prior navigation history cleanly with zero leakage.
+        await store.reloadKubeconfig(path: navContextsPath.path)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-a", "nav-contexts.yaml must connect to ctx-a, got \(store.connectionState) / \(String(describing: store.selectedContext?.name))")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "ctx-a must seed v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "ctx-a initial kubeconfig switch must disable Back and Forward")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "ctx-a" &&
+                store.recentResourceNavigation.first?.resource == "pods",
+            "kubeconfig switch must reset prior multi-persona history and seed ctx-a only, got \(store.recentResourceNavigation)"
+        )
+        guard let ctxA = store.contexts.first(where: { $0.name == "ctx-a" }),
+              let ctxB = store.contexts.first(where: { $0.name == "ctx-b" }),
+              let navPodsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }),
+              let navDeploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }),
+              let navReplicaSetsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/replicasets" }),
+              let navEventsType = store.discoveredResources.first(where: { $0.gvr == "v1/events" }) else {
+            fatalError("expected ctx-a, ctx-b, pods, deployments, replicasets, and events in nav-contexts.yaml")
+        }
+
+        // 2) Exact U1 Pod -> Pod context switch: ctx-a (Pod) -> ctx-b (fresh) seeds entry 0 cleanly.
+        await store.selectContext(ctxB)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-b", "expected active ctx-b")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "fresh ctx-b must land on v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "fresh ctx-b must start with Back and Forward disabled")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "ctx-b" &&
+                store.recentResourceNavigation.first?.resource == "pods",
+            "fresh ctx-b must seed entry 0 even when switching Pod -> Pod, got \(store.recentResourceNavigation)"
+        )
+
+        await store.selectResourceType(navDeploymentsType)
+        await store.loadResources()
+        precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in ctx-b must enable Back")
+        await store.navigateBack()
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "navigateBack in ctx-b must return to v1/pods")
+        precondition(!store.canNavigateBack && store.canNavigateForward, "navigateBack in ctx-b must enable Forward")
+        await store.navigateForward()
+        precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "navigateForward in ctx-b must return to apps/v1/deployments")
+        precondition(store.canNavigateBack && !store.canNavigateForward, "navigateForward in ctx-b must restore Back-only state")
+
+        // 3) Isolated per-context stacks & revisit cursor preservation.
+        await store.selectContext(ctxA)
+        precondition(store.selectedContext?.name == "ctx-a", "expected revisit to ctx-a")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "revisiting ctx-a must restore its last cursor (v1/pods)")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "ctx-a must still have only entry 0")
+
+        await store.selectResourceType(navDeploymentsType)
+        await store.loadResources()
+        await store.selectResourceType(navReplicaSetsType)
+        await store.loadResources()
+        await store.navigateBack()
+        precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "ctx-a Back from ReplicaSet must land on Deployment")
+        precondition(store.canNavigateBack && store.canNavigateForward, "ctx-a at Deployment must have both Back (Pod) and Forward (ReplicaSet)")
+
+        await store.selectContext(ctxB)
+        precondition(store.selectedContext?.name == "ctx-b", "expected revisit to ctx-b")
+        precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "revisiting ctx-b must restore Deployment")
+        precondition(store.canNavigateBack && !store.canNavigateForward, "revisiting ctx-b must preserve Back=true, Forward=false")
+
+        await store.selectResourceType(navEventsType)
+        await store.loadResources()
+        precondition(store.selectedResourceType?.gvr == "v1/events" && store.canNavigateBack && !store.canNavigateForward, "ctx-b Deployment -> Event must append to ctx-b only")
+
+        await store.selectContext(ctxA)
+        precondition(store.selectedContext?.name == "ctx-a", "expected return to ctx-a")
+        precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "returning to ctx-a must still restore Deployment")
+        precondition(store.canNavigateBack && store.canNavigateForward, "returning to ctx-a must preserve both Back (Pod) and Forward (ReplicaSet)")
+        precondition(store.recentResourceNavigation.allSatisfy { $0.contextName == "ctx-a" }, "ctx-a recentResourceNavigation must have zero ctx-b leakage")
+        precondition(!store.recentResourceNavigation.contains(where: { $0.resource == "events" }), "ctx-b Event visit must never leak into ctx-a")
+        let ctxARecentKeys = store.recentResourceNavigation.map { "\($0.resourceTypeID)\u{0}\($0.namespace)\u{0}\($0.labelSelector)\u{0}\($0.fieldSelector)" }
+        precondition(store.recentResourceNavigation.count == 3 && Set(ctxARecentKeys).count == ctxARecentKeys.count, "ctx-a recentResourceNavigation must have 3 unique rows without duplicates")
+
+        await store.navigateBack()
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "ctx-a Back must reach Pod")
+        await store.navigateForward()
+        precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "ctx-a Forward must reach Deployment")
+        await store.navigateForward()
+        precondition(store.selectedResourceType?.gvr == "apps/v1/replicasets", "ctx-a second Forward must reach ReplicaSet")
+
+        guard let podRecentEntry = store.recentResourceNavigation.first(where: { $0.resource == "pods" }) else {
+            fatalError("expected Pod entry in ctx-a recentResourceNavigation")
+        }
+        await store.openRecentNavigation(podRecentEntry)
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "openRecentNavigation must jump directly to Pod")
+        precondition(!store.canNavigateBack && store.canNavigateForward, "jumping to entry 0 via openRecentNavigation must update cursor cleanly")
+
+        // Re-visiting Pod at the head of the stack keeps the linear Back stack intact while deduplicating recent rows.
+        await store.navigateForward()
+        await store.navigateForward()
+        await store.selectResourceType(navPodsType)
+        await store.loadResources()
+        let dedupedKeys = store.recentResourceNavigation.map { "\($0.resourceTypeID)\u{0}\($0.namespace)\u{0}\($0.labelSelector)\u{0}\($0.fieldSelector)" }
+        precondition(store.recentResourceNavigation.count == 3 && Set(dedupedKeys).count == dedupedKeys.count, "recentResourceNavigation must deduplicate repeated visits while preserving Back stack")
+        precondition(store.recentResourceNavigation.first?.resource == "pods", "most recent Pod visit must appear first in recentResourceNavigation")
+        await store.navigateBack()
+        precondition(store.selectedResourceType?.gvr == "apps/v1/replicasets", "linear Back stack must still return to ReplicaSet before the repeated Pod visit")
+
+        // 4) Same-file reloadKubeconfig() after rewriting nav-contexts.yaml on disk (removing ctx-a so current-context ctx-b takes over) clears prior transient state & seeds fresh Entry 0.
+        await store.reloadKubeconfig(path: navContextsPath.path)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-a", "resetting to nav-contexts.yaml must land on ctx-a")
+        store.searchText = "web"
+        store.labelSelector = "app=web"
+        store.fieldSelector = "status.phase=Running"
+        _ = store.addCustomNamespace("stale-ns")
+        precondition(store.selectedNamespace == "stale-ns" && store.customNamespaces.contains("stale-ns"), "expected planted custom namespace on ctx-a")
+
+        let rewrittenToCtxBOnly = """
+        apiVersion: v1
+        kind: Config
+        current-context: ctx-b
+        clusters:
+          - name: local-fake
+            cluster:
+              server: \(serverURL)
+              insecure-skip-tls-verify: true
+        users:
+          - name: admin-user
+            user:
+              token: admin-token
+        contexts:
+          - name: ctx-b
+            context:
+              cluster: local-fake
+              user: admin-user
+              namespace: team-a
+        """
+        try rewrittenToCtxBOnly.write(to: navContextsPath, atomically: true, encoding: .utf8)
+        await store.reloadKubeconfig()
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-b", "same-file reloadKubeconfig must follow rewritten current-context ctx-b, got \(store.connectionState) / \(String(describing: store.selectedContext?.name))")
+        precondition(store.searchText.isEmpty && store.labelSelector.isEmpty && store.fieldSelector.isEmpty, "implicit context switch on reloadKubeconfig must clear stale searchText and selectors")
+        precondition(store.customNamespaces.isEmpty, "implicit context switch on reloadKubeconfig must clear stale customNamespaces")
+        precondition(store.selectedNamespace == "team-a", "implicit context switch to ctx-b must settle ctx-b default namespace team-a, got \(store.selectedNamespace)")
+        precondition(store.selectedResourceType?.gvr == "v1/pods", "fresh ctx-b after implicit reload switch must land on v1/pods")
+        precondition(!store.canNavigateBack && !store.canNavigateForward, "fresh ctx-b after implicit reload switch must start at Entry 0")
+        precondition(
+            store.recentResourceNavigation.count == 1 &&
+                store.recentResourceNavigation.first?.contextName == "ctx-b" &&
+                store.recentResourceNavigation.first?.resource == "pods" &&
+                store.recentResourceNavigation.first?.labelSelector.isEmpty == true &&
+                store.recentResourceNavigation.first?.fieldSelector.isEmpty == true,
+            "fresh ctx-b Entry 0 must have empty selectors and zero leakage from ctx-a, got \(store.recentResourceNavigation)"
+        )
+        try navContextsYAML.write(to: navContextsPath, atomically: true, encoding: .utf8)
+
+        // 5) Navigation history persistence round-trip drops legacy nil-context entries, starts cold launch on default v1/pods, and keeps contexts isolated.
+        do {
+            let roundTripConfig = AppRuntimeConfiguration(
+                isDisposableOnly: true,
+                initialKubeconfigPath: navContextsPath.path,
+                initialReadOnlyOverride: false
+            )
+            let roundTripDefaults = roundTripConfig.makeUserDefaults()
+            let seededHistory: [ResourceNavigationEntry] = [
+                ResourceNavigationEntry(
+                    resourceTypeID: "/v1/events",
+                    kind: "Event",
+                    resource: "events",
+                    namespace: "team-a",
+                    labelSelector: "",
+                    fieldSelector: "",
+                    contextName: nil,
+                    visitedAt: Date(timeIntervalSince1970: 1_700_000_000)
+                ),
+                ResourceNavigationEntry(
+                    resourceTypeID: "apps/v1/deployments",
+                    kind: "Deployment",
+                    resource: "deployments",
+                    namespace: "team-a",
+                    labelSelector: "",
+                    fieldSelector: "",
+                    contextName: "ctx-a",
+                    visitedAt: Date(timeIntervalSince1970: 1_700_000_100)
+                ),
+                ResourceNavigationEntry(
+                    resourceTypeID: "apps/v1/replicasets",
+                    kind: "ReplicaSet",
+                    resource: "replicasets",
+                    namespace: "team-a",
+                    labelSelector: "",
+                    fieldSelector: "",
+                    contextName: "ctx-b",
+                    visitedAt: Date(timeIntervalSince1970: 1_700_000_200)
+                ),
+            ]
+            let encodedHistory = try JSONEncoder().encode(seededHistory)
+            roundTripDefaults.set(encodedHistory, forKey: "k9k.resourceNavigationHistory.v1")
+
+            let roundTripStore = ClusterStore(configuration: roundTripConfig)
+            defer {
+                roundTripStore.shutdown()
+                AppRuntimeConfiguration.setActivePreferences(store.preferencesStore)
+                CoreClient.setApplicationSelectedContext(store.selectedContext?.name)
+            }
+            await roundTripStore.connect()
+            precondition(roundTripStore.connectionState == .ready && roundTripStore.selectedContext?.name == "ctx-a", "round-trip store must connect to ctx-a, got \(roundTripStore.connectionState) / \(String(describing: roundTripStore.selectedContext?.name))")
+            precondition(roundTripStore.selectedResourceType?.gvr == "v1/pods", "cold launch on ctx-a must land on default v1/pods even with persisted Deployment history, got \(String(describing: roundTripStore.selectedResourceType?.gvr))")
+            precondition(roundTripStore.canNavigateBack && !roundTripStore.canNavigateForward, "persisted ctx-a history must survive cold launch so Back returns to persisted Deployment")
+            precondition(
+                roundTripStore.recentResourceNavigation.count == 2 &&
+                    roundTripStore.recentResourceNavigation.allSatisfy { $0.contextName == "ctx-a" } &&
+                    !roundTripStore.recentResourceNavigation.contains(where: { $0.resource == "events" || $0.resource == "replicasets" }),
+                "cold launch ctx-a recentResourceNavigation must drop legacy nil-context entries and never leak ctx-b, got \(roundTripStore.recentResourceNavigation)"
+            )
+            guard let persistedData = roundTripDefaults.data(forKey: "k9k.resourceNavigationHistory.v1"),
+                  let persistedEntries = try? JSONDecoder().decode([ResourceNavigationEntry].self, from: persistedData) else {
+                fatalError("expected persisted navigation history in ephemeral defaults suite")
+            }
+            precondition(!persistedEntries.contains(where: { $0.contextName == nil || $0.resource == "events" }), "re-persisted history must drop legacy nil-context entries, got \(persistedEntries)")
+            precondition(persistedEntries.contains(where: { $0.contextName == "ctx-b" && $0.resource == "replicasets" }), "persisting ctx-a must preserve ctx-b history in storage, got \(persistedEntries)")
+
+            await roundTripStore.navigateBack()
+            precondition(roundTripStore.selectedResourceType?.gvr == "apps/v1/deployments" && roundTripStore.selectedNamespace == "team-a", "navigateBack on round-trip store must restore persisted ctx-a Deployment in team-a")
+        }
 
         // 11. Verify disposable-only mode never mutated personal UserDefaults.standard (including ImageScanPreferences)!
         ImageScanPreferences.save(ImageScanConfiguration(executablePath: "/usr/bin/true", argumentTemplate: "{{image}}", reportFormat: .raw))

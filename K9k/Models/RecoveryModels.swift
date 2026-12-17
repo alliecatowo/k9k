@@ -730,6 +730,15 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable {
             subresource: "",
             summary: "Check update access for Deployment \(history.workloadName)"
         )
+        let recoveryHint: String
+        switch category {
+        case .forbidden:
+            recoveryHint = "Rolling back replaces the Deployment template via Kubernetes `update` on `apps/v1/deployments`."
+        case .readOnly:
+            recoveryHint = "Use Cluster → Read-only Mode (⌥⌘L) or Settings (⌘,) to disable Read-only Mode before rolling back this Deployment."
+        default:
+            recoveryHint = "Review the error details and verify the target ReplicaSet is still inactive."
+        }
         return OperationalDiagnostic(
             id: "rollback-\(category.rawValue)-\(history.namespace)-\(history.workloadName)",
             category: category,
@@ -737,9 +746,7 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable {
             explanation: category == .forbidden
                 ? "Your active identity cannot update Deployment “\(history.workloadName)” in namespace “\(history.namespace)”."
                 : (category == .readOnly ? "Disable Read-only Mode before rolling back a Deployment." : "K9k could not roll back Deployment “\(history.workloadName)”."),
-            recoveryHint: category == .forbidden
-                ? "Rolling back replaces the Deployment template via Kubernetes `update` on `apps/v1/deployments`."
-                : "Review the error details and verify the target ReplicaSet is still inactive.",
+            recoveryHint: recoveryHint,
             rawDetail: message,
             accessCheckPrefill: category == .forbidden ? prefill : nil,
             suggestedNamespace: nil,

@@ -7,7 +7,6 @@ struct K9kRootView: View {
     @State private var inspectorIsPresented = true
     @State private var inspectorSection: ResourceInspectorView.InspectorSection = .overview
     @State private var inspectorRevealGeneration = 0
-    @State private var focusFilterNonce = 0
     @State private var workspaceWidth = WorkspaceGeometry.defaultWindowWidth
     @State private var renderedSidebarWidth = WorkspaceGeometry.sidebarMinimumWidth
     @State private var renderedInspectorWidth = WorkspaceGeometry.inspectorMinimumWidth
@@ -195,9 +194,6 @@ struct K9kRootView: View {
         switch command {
         case .openCommandPalette:
             paletteIsPresented = true
-        case .focusFilter:
-            guard store.connectionState == .ready else { return }
-            focusFilterNonce &+= 1
         case .openSelectors:
             guard store.connectionState == .ready else { return }
             resourceSelectorsPresented = true
@@ -291,7 +287,7 @@ struct K9kRootView: View {
                 inspectorIsPresented: inspectorPresentation,
                 destructiveConfirmation: $destructiveConfirmation,
                 availableColumnWidth: availableBrowserWidth,
-                focusFilterNonce: focusFilterNonce,
+                focusFilterNonce: commandRouter.resourceFilterFocusCount,
                 openCustomNamespace: { customNamespacePresented = true },
                 openContextManager: { contextManagerPresented = true }
             )
