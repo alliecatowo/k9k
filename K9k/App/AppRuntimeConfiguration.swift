@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Explicit runtime boundary for K9k sessions, local previews, and offline
@@ -12,6 +13,8 @@ import Foundation
 /// - Propagates `K9K_DISPOSABLE_ONLY=1` into every launched `k9k-core` helper
 ///   so both Swift and Go enforce the exact same boundary independently.
 struct AppRuntimeConfiguration: Equatable, Sendable {
+    static let disposableDefaultsSuitePrefix = "com.k9k.app.disposable."
+
     let isDisposableOnly: Bool
     let initialKubeconfigPath: String?
     let initialReadOnlyOverride: Bool?
@@ -30,7 +33,7 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         if let suite = ephemeralDefaultsSuiteName, !suite.isEmpty {
             self.ephemeralDefaultsSuiteName = suite
         } else if isDisposableOnly {
-            self.ephemeralDefaultsSuiteName = "com.k9k.app.disposable.\(UUID().uuidString)"
+            self.ephemeralDefaultsSuiteName = "\(Self.disposableDefaultsSuitePrefix)\(UUID().uuidString)"
         } else {
             self.ephemeralDefaultsSuiteName = nil
         }
@@ -44,8 +47,24 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
             isDisposableOnly: true,
             initialKubeconfigPath: kubeconfigPath,
             initialReadOnlyOverride: initialReadOnly,
-            ephemeralDefaultsSuiteName: "com.k9k.app.disposable.\(UUID().uuidString)"
+            ephemeralDefaultsSuiteName: "\(Self.disposableDefaultsSuitePrefix)\(UUID().uuidString)"
         )
+    }
+
+    static func isValidDisposableSuiteName(_ suite: String) -> Bool {
+        guard suite.hasPrefix(disposableDefaultsSuitePrefix) else { return false }
+        let suffix = String(suite.dropFirst(disposableDefaultsSuitePrefix.count))
+        guard suffix.count == 36, let uuid = UUID(uuidString: suffix) else { return false }
+        return uuid.uuidString.caseInsensitiveCompare(suffix) == .orderedSame
+    }
+
+    var validatedDisposableSuiteName: String? {
+        guard isDisposableOnly,
+              let suite = ephemeralDefaultsSuiteName,
+              Self.isValidDisposableSuiteName(suite) else {
+            return nil
+        }
+        return suite
     }
 
     static func fromProcess(
@@ -76,10 +95,24 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
     }
 
     @MainActor private static var activePreferencesOverride: UserDefaults?
+    @MainActor private static var activePreferencesSealed = false
 
     @MainActor
     static func setActivePreferences(_ defaults: UserDefaults?) {
         activePreferencesOverride = defaults
+        activePreferencesSealed = false
+    }
+
+    @MainActor
+    static func sealActivePreferencesIfMatching(_ defaults: UserDefaults) {
+        if activePreferencesOverride === defaults {
+            activePreferencesSealed = true
+        }
+    }
+
+    @MainActor
+    static var canWriteActivePreferences: Bool {
+        !activePreferencesSealed
     }
 
     @MainActor
@@ -88,15 +121,22 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
     }
 
     func makeUserDefaults() -> UserDefaults {
-        if let suite = ephemeralDefaultsSuiteName, let isolated = UserDefaults(suiteName: suite) {
-            return isolated
+        guard isDisposableOnly else {
+            return .standard
         }
-        return .standard
+        guard let suite = validatedDisposableSuiteName, let isolated = UserDefaults(suiteName: suite) else {
+            preconditionFailure("Disposable configuration requires a valid com.k9k.app.disposable.<UUID> suite name.")
+        }
+        return isolated
     }
 
-    func cleanupEphemeralDefaults() {
-        guard let suite = ephemeralDefaultsSuiteName else { return }
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+    @discardableResult
+    func cleanupEphemeralDefaults(isolatedDefaults: UserDefaults? = nil) -> Bool {
+        guard let suite = validatedDisposableSuiteName else { return false }
+        let target = isolatedDefaults ?? UserDefaults(suiteName: suite)
+        target?.removePersistentDomain(forName: suite)
+        _ = CFPreferencesAppSynchronize(suite as CFString)
+        return true
     }
 
     /// Returns `true` when `rawPath` is safe to open under this configuration.

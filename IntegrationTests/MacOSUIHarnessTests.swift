@@ -628,6 +628,26 @@ struct MacOSUIHarnessTests {
         )
         store.isReadOnly = true
 
+        // Synchronous disposable quit cleanup contract (U4) via injected synthetic NotificationCenter.
+        do {
+            let quitCenter = NotificationCenter()
+            let quitConfig = AppRuntimeConfiguration.disposable(initialReadOnly: true)
+            guard let quitSuite = quitConfig.validatedDisposableSuiteName else {
+                fatalError("disposable configuration must produce a valid disposable suite name")
+            }
+            defer {
+                quitConfig.cleanupEphemeralDefaults()
+                AppRuntimeConfiguration.setActivePreferences(store.preferencesStore)
+            }
+            let quitStore = ClusterStore(configuration: quitConfig, notificationCenter: quitCenter)
+            quitStore.selectedNamespace = "team-a"
+            precondition(!quitStore.isShutDown && UserDefaults(suiteName: quitSuite)?.persistentDomain(forName: quitSuite)?["k9k.selectedNamespace"] as? String == "team-a", "expected synthetic disposable preference before termination")
+            quitCenter.post(name: NSApplication.willTerminateNotification, object: nil)
+            precondition(quitStore.isShutDown, "willTerminateNotification must synchronously shut down disposable ClusterStore")
+            precondition((UserDefaults(suiteName: quitSuite)?.persistentDomain(forName: quitSuite) ?? [:]).isEmpty, "willTerminateNotification must synchronously remove disposable persistent domain")
+            precondition(!AppRuntimeConfiguration.canWriteActivePreferences, "disposable shutdown must seal activePreferences")
+        }
+
         // Final invariants: zero windows opened, personal UserDefaults untouched.
         precondition(app.windows.isEmpty, "harness must never open any visible window")
         let standardReadOnlyAfter = UserDefaults.standard.object(forKey: "k9k.readOnly") as? Bool

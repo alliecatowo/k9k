@@ -93,6 +93,7 @@ enum ImageScanPreferences {
     }
 
     static func save(_ configuration: ImageScanConfiguration) {
+        guard AppRuntimeConfiguration.canWriteActivePreferences else { return }
         guard let data = try? JSONEncoder().encode(configuration) else { return }
         AppRuntimeConfiguration.activePreferences.set(data, forKey: key)
     }
