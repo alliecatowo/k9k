@@ -113,6 +113,12 @@ struct OnboardingRecoveryTests {
           - name: expired-user
             user:
               token: expired-token
+          - name: blocked-plugin-user
+            user:
+              exec:
+                apiVersion: client.authentication.k8s.io/v1
+                command: ./missing-test-credential-plugin
+                interactiveMode: Never
           - name: flaky-user
             user:
               token: flaky-token-recovery
@@ -141,6 +147,11 @@ struct OnboardingRecoveryTests {
             context:
               cluster: unreachable-cluster
               user: admin-user
+              namespace: team-a
+          - name: blocked-plugin
+            context:
+              cluster: local-fake
+              user: blocked-plugin-user
               namespace: team-a
           - name: flaky
             context:
@@ -277,23 +288,32 @@ struct OnboardingRecoveryTests {
         // 3. Unset current-context with selectable contexts
         await store.reloadKubeconfig(path: multiPersonaPath.path)
         precondition(store.connectionState == .needsContextSelection, "expected .needsContextSelection, got \(store.connectionState)")
-        precondition(store.contexts.count == 7, "expected 7 synthetic contexts, got \(store.contexts.count)")
+        precondition(store.contexts.count == 8, "expected 8 synthetic contexts, got \(store.contexts.count)")
         precondition(store.selectedContext == nil, "unset current-context must not falsely select contexts.first")
 
         // Attempting to connect to broken-ref from onboarding surfaces inline contextSelectionError (no modal alert!).
         guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
+              let blockedPlugin = store.contexts.first(where: { $0.name == "blocked-plugin" }),
               let restricted = store.contexts.first(where: { $0.name == "restricted" }),
               let rolloutGetDenied = store.contexts.first(where: { $0.name == "rollout-get-denied" }),
               let expired = store.contexts.first(where: { $0.name == "expired" }),
               let unreachable = store.contexts.first(where: { $0.name == "unreachable" }),
               let flaky = store.contexts.first(where: { $0.name == "flaky" }),
               let admin = store.contexts.first(where: { $0.name == "admin" }) else {
-            fatalError("expected broken-ref, restricted, rollout-get-denied, expired, unreachable, flaky, and admin contexts")
+            fatalError("expected broken-ref, blocked-plugin, restricted, rollout-get-denied, expired, unreachable, flaky, and admin contexts")
         }
         await store.selectContext(brokenRef)
         precondition(store.connectionState == .needsContextSelection, "broken-ref selection from onboarding must stay on onboarding, got \(store.connectionState)")
         precondition(store.contextSelectionError != nil, "broken-ref failure must populate inline contextSelectionError")
         precondition(store.errorMessage == nil, "broken-ref failure on onboarding must not raise modal errorMessage")
+
+        // Even for a loopback cluster, disposable sessions must reject exec credentials
+        // before invoking a plugin. A missing executable error would be a different failure.
+        let pluginDenial = "disposable-only mode prohibits exec authentication plugins"
+        await store.selectContext(blockedPlugin)
+        precondition(store.connectionState == .needsContextSelection && store.selectedContext == nil)
+        precondition(store.contextSelectionError?.contains(pluginDenial) == true, "explain the disposable restriction inline")
+        precondition(store.errorMessage == nil, "onboarding selection failure must not open a modal")
 
         // 4. Enable Read-Only mode BEFORE selecting restricted context (must remain allowed!)
         store.isReadOnly = true
@@ -532,6 +552,13 @@ struct OnboardingRecoveryTests {
                 store.recentResourceNavigation.first?.namespace == "team-a",
             "fresh admin context must seed v1/pods in team-a only, got \(store.recentResourceNavigation)"
         )
+
+        // A refused switch must also restore the usable workspace, including resource data.
+        await store.selectContext(blockedPlugin)
+        precondition(store.errorMessage?.contains(pluginDenial) == true, "identify a blocked plugin on context switch")
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "admin")
+        precondition(store.resources.contains(where: { $0.name == "web-0" }), "restore the previous context's pods")
+        store.errorMessage = nil
 
         // Attempting to switch from connected admin to broken-ref must keep admin connected!
         await store.selectContext(brokenRef)
