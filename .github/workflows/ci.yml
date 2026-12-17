@@ -28,9 +28,19 @@ jobs:
       - name: Test with race detector
         working-directory: Backend
         run: |
+          gopath=$(go env GOPATH)
+          gomodcache=$(go env GOMODCACHE)
+          gocache=$(go env GOCACHE)
           iso=$(mktemp -d)
-          trap 'rm -rf "$iso"' EXIT
-          HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" go test -p 2 -race ./...
+          cleanup() {
+            chmod -R u+w "$iso" 2>/dev/null || true
+            rm -rf "$iso"
+          }
+          trap cleanup EXIT HUP INT TERM
+          mkdir -p "$iso/.config"
+          HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
+            GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" \
+            go test -p 2 -race ./...
       - name: Vet
         working-directory: Backend
         run: go vet ./...
