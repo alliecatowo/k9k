@@ -1,3 +1,43 @@
 {% extends "base.html" %}
-{% block title %}{{ page.title }} - K9k{% endblock %}
-{% block content %}<h1>{{ page.title }}</h1>{{ page.content | safe }}{% endblock %}
+{% block title %}{{ page.title }} - {{ config.title }}{% endblock %}
+{% block content %}
+<h1>{{ page.title }}</h1>
+{{ page.content | safe }}
+{% set root = get_section(path="_index.md") %}
+{% set_global found_current = false %}
+{% set_global prev_title = "" %}
+{% set_global prev_url = "" %}
+{% set_global next_title = "" %}
+{% set_global next_url = "" %}
+{% set_global last_title = "" %}
+{% set_global last_url = "" %}
+{% for p in root.pages %}
+  {% if found_current and next_url == "" %}
+    {% set_global next_title = p.title %}
+    {% set_global next_url = p.permalink %}
+  {% endif %}
+  {% if p.permalink == page.permalink %}
+    {% set_global found_current = true %}
+    {% set_global prev_title = last_title %}
+    {% set_global prev_url = last_url %}
+  {% endif %}
+  {% set_global last_title = p.title %}
+  {% set_global last_url = p.permalink %}
+{% endfor %}
+{% if prev_url != "" or next_url != "" %}
+<nav class="pager" aria-label="Page navigation">
+  {% if prev_url != "" %}
+  <a class="pager-prev" href="{{ prev_url }}">
+    <span class="pager-label">&larr; Previous</span>
+    <span class="pager-title">{{ prev_title }}</span>
+  </a>
+  {% endif %}
+  {% if next_url != "" %}
+  <a class="pager-next" href="{{ next_url }}">
+    <span class="pager-label">Next &rarr;</span>
+    <span class="pager-title">{{ next_title }}</span>
+  </a>
+  {% endif %}
+</nav>
+{% endif %}
+{% endblock %}
