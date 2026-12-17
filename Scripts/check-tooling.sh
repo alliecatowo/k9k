@@ -62,10 +62,6 @@ if "$root/Scripts/package-release.sh" "not-a-version" "$scratch/dist" >/dev/null
   echo "package-release.sh failed to reject invalid version" >&2
   exit 1
 fi
-"$root/Scripts/package-preview.sh" --dry-run "$scratch/preview" >/dev/null
-if "$root/Scripts/package-preview.sh" --configuration Invalid "$scratch/preview" >/dev/null 2>&1; then
-  echo "package-preview.sh failed to reject invalid configuration" >&2
-  exit 1
-fi
+"$root/Scripts/test-preview-safety.sh" >/dev/null
 
 echo "Installer and fixture tooling audit passed."
