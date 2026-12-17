@@ -205,3 +205,111 @@ func TestReloadKubeconfigPicksUpNewlyCreatedFileOnDisk(t *testing.T) {
 		t.Fatalf("reloaded status = %#v, want ready/local-dev", reloaded)
 	}
 }
+
+func TestDisposableOnlyModeRefusesDefaultAndUserKubePaths(t *testing.T) {
+	home := t.TempDir()
+	userKubeDir := filepath.Join(home, ".kube")
+	if err := os.MkdirAll(userKubeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userConfigPath := filepath.Join(userKubeDir, "config")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "personal-prod",
+		Contexts:       map[string]*clientcmdapi.Context{"personal-prod": {Cluster: "prod", AuthInfo: "prod-user"}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"prod": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"prod-user": {Token: "personal-secret"}},
+	}, userConfigPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink outside ~/.kube pointing into ~/.kube/config must also be rejected.
+	symlinkPath := filepath.Join(t.TempDir(), "aliased.yaml")
+	if err := os.Symlink(userConfigPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	disposablePath := filepath.Join(t.TempDir(), "disposable.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "kind-k9k-test",
+		Contexts:       map[string]*clientcmdapi.Context{"kind-k9k-test": {Cluster: "kind-k9k-test", AuthInfo: "kind-k9k-test", Namespace: "k9k-fixtures"}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"kind-k9k-test": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"kind-k9k-test": {Token: "disposable-token"}},
+	}, disposablePath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := cluster.KubeconfigStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != "missing" || status.Source != "disposable" || status.ContextCount != 0 {
+		t.Fatalf("disposable status with unset KUBECONFIG = %#v, want missing/disposable", status)
+	}
+	if contexts, err := cluster.Contexts(); err != nil || len(contexts) != 0 {
+		t.Fatalf("disposable contexts = %#v err=%v, want empty", contexts, err)
+	}
+
+	if _, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{UseDefault: true}); err == nil {
+		t.Fatal("ReloadKubeconfig(UseDefault: true) unexpectedly succeeded in disposable-only mode")
+	}
+	if _, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: userConfigPath}); err == nil {
+		t.Fatal("ReloadKubeconfig(userConfigPath) unexpectedly succeeded in disposable-only mode")
+	}
+	if _, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: symlinkPath}); err == nil {
+		t.Fatal("ReloadKubeconfig(symlinkPath -> ~/.kube/config) unexpectedly succeeded in disposable-only mode")
+	}
+
+	ready, err := cluster.ReloadKubeconfig(api.KubeconfigReloadRequest{Path: disposablePath})
+	if err != nil {
+		t.Fatalf("ReloadKubeconfig(disposablePath) = %v", err)
+	}
+	if ready.State != "ready" || ready.ActiveContext != "kind-k9k-test" {
+		t.Fatalf("disposable ready status = %#v", ready)
+	}
+}
+
+func TestContextMutationsWorkWhenConfigIsNilAfterUnsetReload(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "unset.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		Contexts: map[string]*clientcmdapi.Context{
+			"alpha": {Cluster: "c1", AuthInfo: "u1", Namespace: "ns1"},
+			"beta":  {Cluster: "c1", AuthInfo: "u1", Namespace: "ns2"},
+		},
+		Clusters:  map[string]*clientcmdapi.Cluster{"c1": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{"u1": {Token: "tok"}},
+	}, configPath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", configPath)
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate nil c.config (e.g. before any successful reload or after an invalid reload).
+	cluster.mu.Lock()
+	cluster.config = nil
+	cluster.mu.Unlock()
+
+	if err := cluster.CopyContext("alpha", "gamma", "ns3"); err != nil {
+		t.Fatalf("CopyContext with nil config = %v", err)
+	}
+	if err := cluster.RenameContext("gamma", "delta"); err != nil {
+		t.Fatalf("RenameContext with nil config = %v", err)
+	}
+	if err := cluster.UpdateContextNamespace("delta", "ns4"); err != nil {
+		t.Fatalf("UpdateContextNamespace with nil config = %v", err)
+	}
+	if err := cluster.DeleteContext("delta"); err != nil {
+		t.Fatalf("DeleteContext with nil config = %v", err)
+	}
+}

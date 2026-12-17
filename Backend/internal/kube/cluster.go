@@ -241,15 +241,21 @@ func (c *Cluster) SelectContext(name string) error {
 func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[name]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", name)
 	}
 	contextValue.Namespace = namespace
@@ -257,7 +263,7 @@ func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 	if err := clientcmd.ModifyConfig(rules, raw, true); err != nil {
 		return err
 	}
-	if name == active {
+	if name == active && active != "" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.reload(active)
@@ -272,15 +278,21 @@ func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 func (c *Cluster) RenameContext(name, newName string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[name]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", name)
 	}
 	if _, exists := raw.Contexts[newName]; exists {
@@ -294,7 +306,7 @@ func (c *Cluster) RenameContext(name, newName string) error {
 	if err := clientcmd.ModifyConfig(rules, raw, true); err != nil {
 		return err
 	}
-	if active == name {
+	if active == name && active != "" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.reload(newName)
@@ -309,14 +321,21 @@ func (c *Cluster) RenameContext(name, newName string) error {
 func (c *Cluster) CopyContext(source, newName, namespace string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
+	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[source]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", source)
 	}
 	if _, exists := raw.Contexts[newName]; exists {
@@ -334,10 +353,16 @@ func (c *Cluster) CopyContext(source, newName, namespace string) error {
 func (c *Cluster) DeleteContext(name string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}

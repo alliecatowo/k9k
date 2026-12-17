@@ -13,21 +13,121 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
+// isDisposableOnlyMode returns true when the helper is launched under K9k's
+// explicit disposable-only safety boundary. In this mode K9k never falls back
+// to ~/.kube/config and refuses to read or modify paths inside $HOME/.kube.
+func isDisposableOnlyMode() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("K9K_DISPOSABLE_ONLY")))
+	return value == "1" || value == "true" || value == "yes"
+}
+
+func resolveCanonicalPath(raw string) string {
+	cleaned := filepath.Clean(raw)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	var tail []string
+	cursor := cleaned
+	for {
+		if resolved, err := filepath.EvalSymlinks(cursor); err == nil {
+			if len(tail) == 0 {
+				return filepath.Clean(resolved)
+			}
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cursor)
+		if parent == cursor {
+			return cleaned
+		}
+		tail = append([]string{filepath.Base(cursor)}, tail...)
+		cursor = parent
+	}
+}
+
+func isPathWithinDir(candidate, dir string) bool {
+	if candidate == "" || dir == "" {
+		return false
+	}
+	if candidate == dir {
+		return true
+	}
+	return strings.HasPrefix(candidate, dir+string(filepath.Separator))
+}
+
+func isPathWithinUserKubeDir(candidate string) bool {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" || strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	lexicalUserKube := filepath.Clean(filepath.Join(home, ".kube"))
+	canonicalUserKube := resolveCanonicalPath(lexicalUserKube)
+	lexicalCandidate := filepath.Clean(candidate)
+	if abs, err := filepath.Abs(lexicalCandidate); err == nil {
+		lexicalCandidate = abs
+	}
+	canonicalCandidate := resolveCanonicalPath(candidate)
+
+	return isPathWithinDir(lexicalCandidate, lexicalUserKube) ||
+		isPathWithinDir(canonicalCandidate, lexicalUserKube) ||
+		isPathWithinDir(canonicalCandidate, canonicalUserKube)
+}
+
+func validateDisposablePath(path string) error {
+	if !isDisposableOnlyMode() {
+		return nil
+	}
+	if isPathWithinUserKubeDir(path) {
+		return fmt.Errorf("%w: disposable-only mode prohibits kubeconfig paths inside ~/.kube", api.ErrKubeconfigInvalid)
+	}
+	return nil
+}
+
+func validateDisposableRules(rules *clientcmd.ClientConfigLoadingRules) error {
+	if !isDisposableOnlyMode() {
+		return nil
+	}
+	candidates := candidateKubeconfigPaths(rules)
+	if len(candidates) == 0 {
+		return fmt.Errorf("%w: disposable-only mode requires an explicit kubeconfig outside ~/.kube", api.ErrKubeconfigMissing)
+	}
+	for _, path := range candidates {
+		if err := validateDisposablePath(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // defaultLoadingRules resolves kubeconfig paths from the current environment.
 // When KUBECONFIG is set and non-empty, only its listed paths are used; K9k
 // never silently falls back to ~/.kube/config when an explicit KUBECONFIG path
-// is missing or invalid.
+// is missing or invalid. Under K9K_DISPOSABLE_ONLY=1, ~/.kube paths are never
+// used even when KUBECONFIG is unset.
 func defaultLoadingRules() (*clientcmd.ClientConfigLoadingRules, string) {
+	disposable := isDisposableOnlyMode()
 	if envValue, ok := os.LookupEnv(clientcmd.RecommendedConfigPathEnvVar); ok {
 		var paths []string
 		for _, entry := range filepath.SplitList(envValue) {
-			if trimmed := strings.TrimSpace(entry); trimmed != "" {
-				paths = append(paths, filepath.Clean(trimmed))
+			trimmed := strings.TrimSpace(entry)
+			if trimmed == "" {
+				continue
 			}
+			cleaned := filepath.Clean(trimmed)
+			if disposable && isPathWithinUserKubeDir(cleaned) {
+				continue
+			}
+			paths = append(paths, cleaned)
 		}
 		if len(paths) > 0 {
 			return &clientcmd.ClientConfigLoadingRules{Precedence: paths}, "env"
 		}
+		if disposable {
+			return &clientcmd.ClientConfigLoadingRules{Precedence: []string{}}, "disposable"
+		}
+	}
+	if disposable {
+		return &clientcmd.ClientConfigLoadingRules{Precedence: []string{}}, "disposable"
 	}
 	return clientcmd.NewDefaultClientConfigLoadingRules(), "default"
 }
@@ -97,6 +197,9 @@ func inspectKubeconfigPaths(rules *clientcmd.ClientConfigLoadingRules) []api.Kub
 
 func loadRawKubeconfig(rules *clientcmd.ClientConfigLoadingRules, fallback clientcmd.ClientConfig, selected string) (clientcmdapi.Config, error) {
 	if rules != nil {
+		if len(candidateKubeconfigPaths(rules)) == 0 {
+			return clientcmdapi.Config{}, api.ErrKubeconfigMissing
+		}
 		config := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(cloneLoadingRules(rules), &clientcmd.ConfigOverrides{CurrentContext: selected})
 		return config.RawConfig()
 	}
@@ -149,6 +252,16 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 				fmt.Sprintf("Kubeconfig path %q cannot be read: %s.", entry.Path, entry.Error),
 			))
 		}
+	}
+
+	if source == "disposable" && len(paths) == 0 {
+		status.State = "missing"
+		status.Error = "Disposable-only mode is active. Choose an explicit disposable kubeconfig file outside ~/.kube."
+		status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
+			"disposable_kubeconfig_required", "warning",
+			"Disposable-only mode does not read ~/.kube/config. Select an isolated disposable kubeconfig file.",
+		))
+		return status, nil
 	}
 
 	if rules != nil && len(paths) > 0 && !anyExists && !anyFileErr {
@@ -250,11 +363,23 @@ func (c *Cluster) ReloadKubeconfig(request api.KubeconfigReloadRequest) (api.Kub
 	trimmedPath := strings.TrimSpace(request.Path)
 	switch {
 	case trimmedPath != "":
+		if err := validateDisposablePath(trimmedPath); err != nil {
+			c.mu.Unlock()
+			return api.KubeconfigStatus{}, err
+		}
 		nextRules = &clientcmd.ClientConfigLoadingRules{ExplicitPath: filepath.Clean(trimmedPath)}
 		nextSource = "explicit"
 	case request.UseDefault:
+		if isDisposableOnlyMode() {
+			c.mu.Unlock()
+			return api.KubeconfigStatus{}, fmt.Errorf("%w: disposable-only mode prohibits falling back to ~/.kube/config", api.ErrKubeconfigInvalid)
+		}
 		nextRules, nextSource = defaultLoadingRules()
 	case previousSource == "explicit" && previousRules != nil && previousRules.ExplicitPath != "":
+		if err := validateDisposablePath(previousRules.ExplicitPath); err != nil {
+			c.mu.Unlock()
+			return api.KubeconfigStatus{}, err
+		}
 		nextRules = &clientcmd.ClientConfigLoadingRules{ExplicitPath: previousRules.ExplicitPath}
 		nextSource = "explicit"
 	default:
