@@ -18,6 +18,11 @@ private struct PortForwardReconnectRequest {
     let localPort: Int
 }
 
+private struct PortForwardSession: Sendable {
+    let streamID: String
+    let binding: PortForwardBinding
+}
+
 private struct PulseMetricsCollectionResult {
     let resource: String
     let items: [ResourceMetrics]
@@ -152,6 +157,10 @@ final class ClusterStore {
     private let maximumPortForwardReconnectAttempts = 3
     private var portForwardReconnectRequests: [ActivePortForward.ID: PortForwardReconnectRequest] = [:]
     private var portForwardReconnectTasks: [ActivePortForward.ID: Task<Void, Never>] = [:]
+    // Decides which reconnect attempt may attach to a forward. A superseded
+    // attempt (Retry Now, Stop, context switch) still settles, and its late
+    // stream is cancelled rather than abandoned with the local port bound.
+    private let portForwardAttempts = PortForwardAttemptCoordinator<ActivePortForward.ID, PortForwardSession>()
     private var portForwardFailureMessages: [String: String] = [:]
     private let maximumLogLines = 10_000
 
@@ -1973,7 +1982,7 @@ final class ClusterStore {
         }
     }
 
-    private func startPortForward(_ request: PortForwardReconnectRequest) async throws -> (streamID: String, binding: PortForwardBinding) {
+    private func startPortForward(_ request: PortForwardReconnectRequest, streamID: String = UUID().uuidString) async throws -> (streamID: String, binding: PortForwardBinding) {
         guard let namespace = request.resource.namespace else {
             throw NSError(domain: "K9k", code: 5, userInfo: [NSLocalizedDescriptionKey: "The selected resource has no namespace for a port forward."])
         }
@@ -1985,7 +1994,6 @@ final class ClusterStore {
         } else {
             throw NSError(domain: "K9k", code: 6, userInfo: [NSLocalizedDescriptionKey: "K9k can only port forward a Pod or Service."])
         }
-        let streamID = UUID().uuidString
         let result = try await client.request("portforward.open", parameters: .object([
             "streamID": .string(streamID),
             "namespace": .string(namespace),
@@ -2036,21 +2044,33 @@ final class ClusterStore {
         return (pod, servicePort)
     }
 
-    func closePortForward(streamID: String) async {
-        guard let forward = activePortForwards.first(where: { $0.streamID == streamID }) else {
-            await client.cancel(streamID: streamID)
+    /// Stops a forward by its stable identity rather than a captured stream ID.
+    /// A reconnect can commit a newer stream between a Stop button tap and this
+    /// task running on the main actor; looking up by `ActivePortForward.ID`
+    /// removes the forward, relinquishes any in-flight open, and cancels the
+    /// latest committed stream.
+    func closePortForward(id: ActivePortForward.ID) async {
+        portForwardReconnectTasks.removeValue(forKey: id)?.cancel()
+        // An in-flight reconnect keeps running; once it settles it sees it no
+        // longer owns this forward and cancels its own stream, releasing the
+        // local port it may have bound.
+        portForwardAttempts.relinquish(id)
+        portForwardReconnectRequests.removeValue(forKey: id)
+        guard let index = activePortForwards.firstIndex(where: { $0.id == id }) else {
             return
         }
-        portForwardReconnectTasks.removeValue(forKey: forward.id)?.cancel()
-        portForwardReconnectRequests.removeValue(forKey: forward.id)
-        portForwardFailureMessages.removeValue(forKey: streamID)
-        activePortForwards.removeAll { $0.id == forward.id }
-        await client.cancel(streamID: streamID)
+        let forward = activePortForwards.remove(at: index)
+        portForwardFailureMessages.removeValue(forKey: forward.streamID)
+        await client.cancel(streamID: forward.streamID)
     }
 
+    /// Retry Now supersedes any pending or in-flight reconnect. The new attempt
+    /// waits for an in-flight open to settle (and cancels it if it succeeded
+    /// late) before opening, so exactly one stream ends up owning the forward.
     func retryPortForward(id: ActivePortForward.ID) {
+        guard let index = activePortForwards.firstIndex(where: { $0.id == id }),
+              !activePortForwards[index].connectionState.isConnected else { return }
         portForwardReconnectTasks.removeValue(forKey: id)?.cancel()
-        guard let index = activePortForwards.firstIndex(where: { $0.id == id }) else { return }
         activePortForwards[index].connectionState = .reconnecting(attempt: 0, maximumAttempts: maximumPortForwardReconnectAttempts)
         schedulePortForwardReconnect(id: id)
     }
@@ -2059,6 +2079,7 @@ final class ClusterStore {
         let forwards = activePortForwards
         portForwardReconnectTasks.values.forEach { $0.cancel() }
         portForwardReconnectTasks.removeAll()
+        portForwardAttempts.relinquishAll()
         portForwardReconnectRequests.removeAll()
         portForwardFailureMessages.removeAll()
         activePortForwards.removeAll()
@@ -2103,44 +2124,69 @@ final class ClusterStore {
         activePortForwards[index].connectionState = .reconnecting(attempt: nextAttempt, maximumAttempts: maximumPortForwardReconnectAttempts)
         let delay = UInt64(nextAttempt * nextAttempt) * 500_000_000
         portForwardReconnectTasks[id]?.cancel()
+        // Every scheduled attempt supersedes the previous one, including one
+        // whose helper request is already in flight.
+        let token = portForwardAttempts.supersede(id)
         portForwardReconnectTasks[id] = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay) }
             catch { return }
             guard !Task.isCancelled else { return }
-            await self?.reconnectPortForward(id: id)
+            await self?.reconnectPortForward(id: id, token: token)
         }
     }
 
-    private func reconnectPortForward(id: ActivePortForward.ID) async {
+    private func reconnectPortForward(id: ActivePortForward.ID, token: UUID) async {
         guard let request = portForwardReconnectRequests[id],
               activePortForwards.contains(where: { $0.id == id }) else { return }
         let contextGeneration = self.contextGeneration
-        do {
-            let session = try await startPortForward(request)
-            guard contextGeneration == self.contextGeneration else {
+        let client = self.client
+        let streamID = UUID().uuidString
+        await portForwardAttempts.attempt(
+            id,
+            token: token,
+            open: { [weak self] in
+                guard let self else { throw CancellationError() }
+                let session = try await self.startPortForward(request, streamID: streamID)
+                return PortForwardSession(streamID: session.streamID, binding: session.binding)
+            },
+            // Best effort: a helper that has registered the stream resolves the
+            // open as cancelled promptly. If the cancel races ahead of
+            // registration it is lost, and `discard` below still cleans up.
+            abort: {
+                Task { await client.cancel(streamID: streamID) }
+            },
+            commit: { [weak self] session in
+                guard let self,
+                      contextGeneration == self.contextGeneration,
+                      let currentIndex = self.activePortForwards.firstIndex(where: { $0.id == id }) else { return false }
+                let previousStreamID = self.activePortForwards[currentIndex].streamID
+                self.portForwardFailureMessages.removeValue(forKey: previousStreamID)
+                self.activePortForwards[currentIndex].streamID = session.streamID
+                self.activePortForwards[currentIndex].binding = session.binding
+                self.activePortForwards[currentIndex].connectionState = .connected
+                self.portForwardReconnectTasks.removeValue(forKey: id)
+                return true
+            },
+            fail: { [weak self] error in
+                guard let self,
+                      contextGeneration == self.contextGeneration,
+                      let currentIndex = self.activePortForwards.firstIndex(where: { $0.id == id }) else { return }
+                let message = error.localizedDescription
+                if case let .reconnecting(attempt, _) = self.activePortForwards[currentIndex].connectionState,
+                   attempt >= self.maximumPortForwardReconnectAttempts {
+                    self.activePortForwards[currentIndex].connectionState = .failed(message: message)
+                    self.portForwardReconnectTasks.removeValue(forKey: id)
+                } else {
+                    self.schedulePortForwardReconnect(id: id, reason: message)
+                }
+            },
+            // Runs in the coordinator's uncancelled task, so the cancel request
+            // is actually sent even when the retry task that started it was
+            // cancelled by Retry Now or Stop.
+            discard: { session in
                 await client.cancel(streamID: session.streamID)
-                return
             }
-            guard let currentIndex = activePortForwards.firstIndex(where: { $0.id == id }) else {
-                await client.cancel(streamID: session.streamID)
-                return
-            }
-            activePortForwards[currentIndex].streamID = session.streamID
-            activePortForwards[currentIndex].binding = session.binding
-            activePortForwards[currentIndex].connectionState = .connected
-            portForwardReconnectTasks.removeValue(forKey: id)
-        } catch {
-            guard contextGeneration == self.contextGeneration else { return }
-            guard let currentIndex = activePortForwards.firstIndex(where: { $0.id == id }) else { return }
-            let message = error.localizedDescription
-            if case let .reconnecting(attempt, _) = activePortForwards[currentIndex].connectionState,
-               attempt >= maximumPortForwardReconnectAttempts {
-                activePortForwards[currentIndex].connectionState = .failed(message: message)
-                portForwardReconnectTasks.removeValue(forKey: id)
-            } else {
-                schedulePortForwardReconnect(id: id, reason: message)
-            }
-        }
+        )
     }
 
     func resource(for id: ResourceSummary.ID?) -> ResourceSummary? { guard let id else { return nil }; return resources.first(where: { $0.id == id }) }
@@ -2312,6 +2358,7 @@ final class ClusterStore {
                 activePortForwards.removeAll { $0.id == forward.id }
                 portForwardReconnectRequests.removeValue(forKey: forward.id)
                 portForwardReconnectTasks.removeValue(forKey: forward.id)?.cancel()
+                portForwardAttempts.relinquish(forward.id)
                 return
             }
             schedulePortForwardReconnect(id: forward.id, reason: failureMessage ?? "The port-forward connection closed unexpectedly.")

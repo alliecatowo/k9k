@@ -33,7 +33,7 @@ struct PortForwardListView: View {
                                         if !forward.connectionState.isConnected {
                                             Button("Retry Now") { store.retryPortForward(id: forward.id) }
                                         }
-                                        Button("Stop", role: .destructive) { Task { await store.closePortForward(streamID: forward.streamID) } }
+                                        Button("Stop", role: .destructive) { Task { await store.closePortForward(id: forward.id) } }
                                     }
                                     .accessibilityElement(children: .contain)
                                 }

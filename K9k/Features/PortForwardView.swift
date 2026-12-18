@@ -47,7 +47,7 @@ struct PortForwardView: View {
                     if !active.connectionState.isConnected {
                         Button("Retry Now") { store.retryPortForward(id: active.id) }
                     }
-                    Button("Stop Forward", role: .destructive) { Task { await store.closePortForward(streamID: active.streamID) } }
+                    Button("Stop Forward", role: .destructive) { Task { await store.closePortForward(id: active.id) } }
                     Button("Done") { isPresented = false }
                         .keyboardShortcut(.defaultAction)
                 }
