@@ -1,5 +1,11 @@
 # K9k
 
+[![CI](https://github.com/alliecatowo/k9k/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/k9k/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alliecatowo/k9k?include_prereleases&sort=semver)](https://github.com/alliecatowo/k9k/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Docs](https://github.com/alliecatowo/k9k/actions/workflows/docs.yml/badge.svg?branch=main)](https://alliecatowo.github.io/k9k/)
+![macOS 26+](https://img.shields.io/badge/macOS-26%2B-lightgrey)
+
 **[Docs](https://alliecatowo.github.io/k9k/)** · pre-release, build from source
 
 **K9s operational depth, designed as a native macOS app.**
