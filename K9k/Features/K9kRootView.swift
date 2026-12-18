@@ -531,24 +531,27 @@ struct K9kRootView: View {
             } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .disabled(store.isLoading || store.isSelectingContext)
                 .help("Refresh resource list or retry connection (⌘R)")
+            let namespaceMenu = NamespaceFavoritesMenu(selectedNamespace: store.selectedNamespace, favoriteNamespaces: store.favoriteNamespaces)
             Menu("Namespace") {
                 Button("Enter Namespace…") { customNamespacePresented = true }
                     .disabled(!store.connectionState.isConnected)
                 Button("Reload Namespaces") { Task { await store.loadNamespaces() } }
                     .disabled(!store.connectionState.isConnected)
-                if store.selectedNamespace != "All Namespaces" {
+                if let toggle = namespaceMenu.toggle {
                     Divider()
-                    Button(store.favoriteNamespaces.contains(store.selectedNamespace) ? "Remove Current Favourite" : "Favourite Current Namespace") {
-                        store.toggleFavoriteNamespace(store.selectedNamespace)
-                    }
+                    Button(toggle.title) { store.toggleFavoriteNamespace(toggle.namespace) }
                 }
-                if !store.favoriteNamespaces.isEmpty {
+                if !namespaceMenu.favorites.isEmpty {
                     Divider()
-                    ForEach(store.favoriteNamespaces, id: \.self) { namespace in
+                    ForEach(namespaceMenu.favorites, id: \.self) { namespace in
                         Button(namespace) { store.selectedNamespace = namespace }
                     }
                 }
             }
+            .disabled(!store.connectionState.isConnected && namespaceMenu.isEmpty)
+            .help(!store.connectionState.isConnected && namespaceMenu.isEmpty
+                  ? "Connect to a cluster to enter or reload namespaces."
+                  : "Enter or reload namespaces, or manage favourites")
             Button { resourceSelectorsPresented = true } label: { Label("Filter Resources", systemImage: "line.3.horizontal.decrease.circle") }
                 .disabled(!store.connectionState.isConnected)
                 .help("Filter the current Kubernetes resource list with label or field selectors (⇧⌘F)")
