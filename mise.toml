@@ -44,13 +44,17 @@ run = "Scripts/test-benchmark-history.sh"
 description = "Test app-wide helper read-only policy replay"
 run = "Scripts/test-core-client-policy.sh"
 
+[tasks.test-port-forward-retry]
+description = "Test Retry Now reconciliation of in-flight port-forward reconnects"
+run = "sh Scripts/test-port-forward-retry.sh"
+
 [tasks.test-workspace-geometry]
 description = "Test native three-column workspace geometry"
 run = "Scripts/check-workspace-geometry.sh"
 
 [tasks.test]
 description = "Run K9k unit tests"
-run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-workspace-geometry && mise run test-swift"
+run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-workspace-geometry && mise run test-swift"
 
 [tasks.format]
 description = "Format Go sources"
