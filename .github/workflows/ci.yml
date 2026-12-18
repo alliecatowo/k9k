@@ -68,6 +68,9 @@ jobs:
         run: Scripts/test-benchmark-history.sh
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
+      - name: Test port-forward retry and shutdown races
+        timeout-minutes: 3
+        run: sh Scripts/test-port-forward-retry.sh
       - name: Test onboarding and permission-error recovery
         env:
           K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
