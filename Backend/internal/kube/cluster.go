@@ -2,9 +2,11 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +47,7 @@ const maxManualCronJobNamePrefix = 42
 type Cluster struct {
 	mu        sync.RWMutex
 	context   string
+	source    string
 	rules     *clientcmd.ClientConfigLoadingRules
 	config    clientcmd.ClientConfig
 	rest      *rest.Config
@@ -55,16 +58,18 @@ type Cluster struct {
 }
 
 func New() (*Cluster, error) {
-	c := &Cluster{rules: clientcmd.NewDefaultClientConfigLoadingRules()}
+	rules, source := defaultLoadingRules()
+	c := &Cluster{rules: rules, source: source}
 	// A missing/invalid current context must not prevent the GUI from opening:
-	// context.list remains usable and the user can select a valid context later.
+	// kubeconfig.status and context.list remain usable so the user can select
+	// a valid context or reload kubeconfig later.
 	_ = c.reload("")
 	return c, nil
 }
 
 func (c *Cluster) reload(selected string) error {
 	overrides := &clientcmd.ConfigOverrides{CurrentContext: selected}
-	config := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(c.rules, overrides)
+	config := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(cloneLoadingRules(c.rules), overrides)
 	restConfig, err := config.ClientConfig()
 	if err != nil {
 		// Keep the first deferred config so context.list still works when K9k
@@ -72,9 +77,27 @@ func (c *Cluster) reload(selected string) error {
 		// a failed context selection must leave every live client and the displayed
 		// active context untouched.
 		if c.config == nil {
-			c.config, c.context = config, selected
+			c.config, c.context = config, ""
+		}
+		if selected != "" {
+			return fmt.Errorf("%w: %v", api.ErrContextInvalid, err)
 		}
 		return err
+	}
+	if isDisposableOnlyMode() {
+		raw, rawErr := config.RawConfig()
+		if rawErr != nil {
+			if c.config == nil {
+				c.config, c.context = config, ""
+			}
+			return fmt.Errorf("%w: %v", api.ErrContextInvalid, rawErr)
+		}
+		if dispErr := validateDisposableClientConfig(&raw, selected, restConfig); dispErr != nil {
+			if c.config == nil {
+				c.config, c.context = config, ""
+			}
+			return dispErr
+		}
 	}
 	dyn, err := dynamic.NewForConfig(restConfig)
 	if err != nil {
@@ -102,12 +125,16 @@ func (c *Cluster) reload(selected string) error {
 
 func (c *Cluster) Contexts() ([]api.Context, error) {
 	c.mu.RLock()
+	rules := cloneLoadingRules(c.rules)
 	config := c.config
 	selected := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	raw, err := loadRawKubeconfig(rules, config, selected)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, api.ErrKubeconfigMissing) {
+			return []api.Context{}, nil
+		}
+		return nil, fmt.Errorf("%w: %v", api.ErrKubeconfigInvalid, err)
 	}
 	active := raw.CurrentContext
 	if selected != "" {
@@ -133,18 +160,23 @@ func (c *Cluster) Contexts() ([]api.Context, error) {
 // authentication configuration, or credentials.
 func (c *Cluster) InspectContext(name string) (api.KubeconfigContextInspection, error) {
 	c.mu.RLock()
+	rules := cloneLoadingRules(c.rules)
 	config := c.config
 	selected := c.context
 	c.mu.RUnlock()
 
 	inspection := api.KubeconfigContextInspection{Diagnostics: []api.KubeconfigDiagnostic{}}
-	if config == nil {
+	if config == nil && rules == nil {
 		inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("kubeconfig_unavailable", "error", "K9k could not load kubeconfig relationships."))
 		return inspection, nil
 	}
-	raw, err := config.RawConfig()
+	raw, err := loadRawKubeconfig(rules, config, selected)
 	if err != nil {
-		return inspection, err
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, api.ErrKubeconfigMissing) {
+			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("kubeconfig_missing", "error", "No kubeconfig file was found at the configured location."))
+			return inspection, nil
+		}
+		return inspection, fmt.Errorf("%w: %v", api.ErrKubeconfigInvalid, err)
 	}
 
 	active := raw.CurrentContext
@@ -187,6 +219,14 @@ func (c *Cluster) InspectContext(name string) (api.KubeconfigContextInspection, 
 			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("current_context_missing", "warning", fmt.Sprintf("kubeconfig current-context %q is not defined.", raw.CurrentContext)))
 		}
 	}
+	if isDisposableOnlyMode() && !hasErrorDiagnostic(inspection.Diagnostics) {
+		if dispErr := validateDisposableClientConfig(&raw, name, nil); dispErr != nil {
+			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic(
+				"disposable_policy_blocked", "error",
+				disposablePolicyMessage(dispErr),
+			))
+		}
+	}
 	return inspection, nil
 }
 
@@ -224,15 +264,21 @@ func (c *Cluster) SelectContext(name string) error {
 func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[name]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", name)
 	}
 	contextValue.Namespace = namespace
@@ -240,7 +286,7 @@ func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 	if err := clientcmd.ModifyConfig(rules, raw, true); err != nil {
 		return err
 	}
-	if name == active {
+	if name == active && active != "" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.reload(active)
@@ -255,15 +301,21 @@ func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 func (c *Cluster) RenameContext(name, newName string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[name]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", name)
 	}
 	if _, exists := raw.Contexts[newName]; exists {
@@ -277,7 +329,7 @@ func (c *Cluster) RenameContext(name, newName string) error {
 	if err := clientcmd.ModifyConfig(rules, raw, true); err != nil {
 		return err
 	}
-	if active == name {
+	if active == name && active != "" {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.reload(newName)
@@ -292,14 +344,21 @@ func (c *Cluster) RenameContext(name, newName string) error {
 func (c *Cluster) CopyContext(source, newName, namespace string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
+	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
 	contextValue, exists := raw.Contexts[source]
-	if !exists {
+	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", source)
 	}
 	if _, exists := raw.Contexts[newName]; exists {
@@ -317,10 +376,16 @@ func (c *Cluster) CopyContext(source, newName, namespace string) error {
 func (c *Cluster) DeleteContext(name string) error {
 	c.mu.RLock()
 	config := c.config
-	rules := c.rules
+	rules := cloneLoadingRules(c.rules)
 	active := c.context
 	c.mu.RUnlock()
-	raw, err := config.RawConfig()
+	if rules == nil {
+		return api.ErrKubeconfigMissing
+	}
+	if err := validateDisposableRules(rules); err != nil {
+		return err
+	}
+	raw, err := loadRawKubeconfig(rules, config, active)
 	if err != nil {
 		return err
 	}
@@ -338,7 +403,7 @@ func (c *Cluster) Namespaces(ctx context.Context) ([]string, error) {
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	list, err := typed.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -357,7 +422,7 @@ func (c *Cluster) Discovery(ctx context.Context) ([]api.ResourceType, error) {
 	disc := c.discovery
 	c.mu.RUnlock()
 	if disc == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	lists, err := disc.ServerPreferredResources()
 	if err != nil {
@@ -396,7 +461,7 @@ func (c *Cluster) resource(gvr schema.GroupVersionResource, namespace string, na
 	dyn := c.dynamic
 	c.mu.RUnlock()
 	if dyn == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	r := dyn.Resource(gvr)
 	if namespaced {
@@ -471,13 +536,16 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.RolloutHistory{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.RolloutHistory{}, api.ErrNoActiveContext
 	}
 	switch request.Resource {
 	case "deployments":
 		deployment, err := typed.AppsV1().Deployments(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "deployments",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(deployment.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -486,7 +554,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "replicasets":
 		replicaSet, err := typed.AppsV1().ReplicaSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "replicasets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(replicaSet.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -497,7 +568,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 		}
 		deployment, err := typed.AppsV1().Deployments(request.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "deployments",
+				Namespace: request.Namespace, Name: owner.Name, Err: err,
+			}
 		}
 		if string(deployment.UID) != string(owner.UID) {
 			return api.RolloutHistory{}, fmt.Errorf("ReplicaSet controller no longer matches the Deployment")
@@ -506,7 +580,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "statefulsets":
 		workload, err := typed.AppsV1().StatefulSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "statefulsets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(workload.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -515,7 +592,10 @@ func (c *Cluster) RolloutHistory(ctx context.Context, request api.RolloutHistory
 	case "daemonsets":
 		workload, err := typed.AppsV1().DaemonSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "get", Group: "apps", Version: "v1", Resource: "daemonsets",
+				Namespace: request.Namespace, Name: request.Name, Err: err,
+			}
 		}
 		if string(workload.UID) != request.ExpectedUID {
 			return api.RolloutHistory{}, api.ErrManifestIdentityMismatch
@@ -543,7 +623,10 @@ func (c *Cluster) deploymentRolloutHistory(ctx context.Context, typed kubernetes
 		}
 		list, err := typed.AppsV1().ReplicaSets(deployment.Namespace).List(ctx, metav1.ListOptions{Limit: limit, Continue: continueToken})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "list", Group: "apps", Version: "v1", Resource: "replicasets",
+				Namespace: deployment.Namespace, Name: "", Err: err,
+			}
 		}
 		scanned += len(list.Items)
 		for index := range list.Items {
@@ -599,7 +682,10 @@ func (c *Cluster) controllerRevisionHistory(ctx context.Context, typed kubernete
 		}
 		list, err := typed.AppsV1().ControllerRevisions(namespace).List(ctx, metav1.ListOptions{Limit: limit, Continue: continueToken})
 		if err != nil {
-			return api.RolloutHistory{}, err
+			return api.RolloutHistory{}, &api.ResourceActionError{
+				Verb: "list", Group: "apps", Version: "v1", Resource: "controllerrevisions",
+				Namespace: namespace, Name: "", Err: err,
+			}
 		}
 		scanned += len(list.Items)
 		for index := range list.Items {
@@ -751,7 +837,7 @@ func (c *Cluster) PodLogs(ctx context.Context, request api.PodLogRequest) (io.Re
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	options := &corev1.PodLogOptions{
 		Container: request.Container, Previous: request.Previous, Follow: request.Follow, Timestamps: request.Timestamps,
@@ -775,7 +861,7 @@ func (c *Cluster) PodExec(ctx context.Context, request api.PodExecRequest, strea
 	}
 	c.mu.RUnlock()
 	if typed == nil || restConfig == nil {
-		return fmt.Errorf("no usable Kubernetes context is selected")
+		return api.ErrNoActiveContext
 	}
 
 	endpointRequest := typed.CoreV1().RESTClient().Post().
@@ -817,7 +903,7 @@ func (c *Cluster) PortForward(ctx context.Context, request api.PortForwardReques
 	}
 	c.mu.RUnlock()
 	if typed == nil || restConfig == nil {
-		return fmt.Errorf("no usable Kubernetes context is selected")
+		return api.ErrNoActiveContext
 	}
 
 	transport, upgrader, err := spdy.RoundTripperFor(restConfig)
@@ -876,7 +962,7 @@ func (c *Cluster) Events(ctx context.Context, namespace, involvedUID string) ([]
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	options := metav1.ListOptions{}
 	if involvedUID != "" {
@@ -909,7 +995,7 @@ func (c *Cluster) Metrics(ctx context.Context, query api.MetricsQuery) ([]api.Re
 	client := c.metrics
 	c.mu.RUnlock()
 	if client == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 
 	switch query.Resource {
@@ -962,7 +1048,7 @@ func (c *Cluster) DrainNode(ctx context.Context, request api.NodeDrainRequest) (
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.NodeDrainResult{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.NodeDrainResult{}, api.ErrNoActiveContext
 	}
 	node, err := typed.CoreV1().Nodes().Get(ctx, request.Node, metav1.GetOptions{})
 	if err != nil {
@@ -1030,7 +1116,7 @@ func (c *Cluster) ResolveNodeShell(ctx context.Context, node, namespace, daemonS
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.NodeShellTarget{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.NodeShellTarget{}, api.ErrNoActiveContext
 	}
 
 	daemonSet, err := typed.AppsV1().DaemonSets(namespace).Get(ctx, daemonSetName, metav1.GetOptions{})
@@ -1100,7 +1186,7 @@ func (c *Cluster) DebugPod(ctx context.Context, request api.PodDebugRequest) (ap
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.PodDebugResult{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.PodDebugResult{}, api.ErrNoActiveContext
 	}
 	pod, err := typed.CoreV1().Pods(request.Namespace).Get(ctx, request.Pod, metav1.GetOptions{})
 	if err != nil {
@@ -1133,7 +1219,7 @@ func (c *Cluster) TriggerCronJob(ctx context.Context, request api.CronJobTrigger
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.CronJobTriggerResult{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.CronJobTriggerResult{}, api.ErrNoActiveContext
 	}
 	cronJob, err := typed.BatchV1().CronJobs(request.Namespace).Get(ctx, request.CronJob, metav1.GetOptions{})
 	if err != nil {
@@ -1173,7 +1259,7 @@ func (c *Cluster) RollbackDeployment(ctx context.Context, request api.Deployment
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.DeploymentRollbackResult{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.DeploymentRollbackResult{}, api.ErrNoActiveContext
 	}
 	replicaSet, err := typed.AppsV1().ReplicaSets(request.Namespace).Get(ctx, request.ReplicaSet, metav1.GetOptions{})
 	if err != nil {
@@ -1300,7 +1386,7 @@ func (c *Cluster) CheckAccess(ctx context.Context, check api.AccessCheck) (api.A
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.AccessReview{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.AccessReview{}, api.ErrNoActiveContext
 	}
 	review, err := typed.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{
 		Spec: authorizationv1.SelfSubjectAccessReviewSpec{

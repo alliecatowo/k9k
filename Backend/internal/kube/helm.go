@@ -48,7 +48,7 @@ type helmRESTClientGetter struct {
 
 func (g helmRESTClientGetter) ToRESTConfig() (*rest.Config, error) {
 	if g.restConfig == nil {
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	return rest.CopyConfig(g.restConfig), nil
 }
@@ -82,7 +82,7 @@ func (c *Cluster) helmActionConfiguration(namespace string) (*action.Configurati
 	c.mu.RLock()
 	if c.rest == nil || c.discovery == nil || c.config == nil {
 		c.mu.RUnlock()
-		return nil, fmt.Errorf("no usable Kubernetes context is selected")
+		return nil, api.ErrNoActiveContext
 	}
 	config := rest.CopyConfig(c.rest)
 	discoveryClient := c.discovery

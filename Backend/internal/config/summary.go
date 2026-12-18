@@ -133,8 +133,17 @@ type Summary struct {
 
 // DefaultDirectory resolves the K9s configuration directory without reading
 // any configuration. K9S_CONFIG_DIR matches K9s' explicit override; otherwise
-// K9s follows XDG_CONFIG_HOME and finally ~/.config/k9s.
+// K9s follows XDG_CONFIG_HOME and finally ~/.config/k9s. Under
+// K9K_DISPOSABLE_ONLY=1, K9k never reads K9S_CONFIG_DIR or falls back to the
+// user's real ~/.config/k9s when XDG_CONFIG_HOME is unset.
 func DefaultDirectory() (string, error) {
+	disposable := strings.ToLower(strings.TrimSpace(os.Getenv("K9K_DISPOSABLE_ONLY")))
+	if disposable == "1" || disposable == "true" || disposable == "yes" {
+		if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
+			return filepath.Join(filepath.Clean(base), "k9s"), nil
+		}
+		return "", errors.New("disposable-only mode disables reading personal ~/.config/k9s without an isolated XDG_CONFIG_HOME")
+	}
 	if directory := strings.TrimSpace(os.Getenv("K9S_CONFIG_DIR")); directory != "" {
 		return filepath.Clean(directory), nil
 	}

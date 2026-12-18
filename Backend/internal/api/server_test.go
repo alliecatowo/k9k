@@ -32,6 +32,8 @@ type fakeCluster struct {
 	mu sync.Mutex
 
 	contexts       []Context
+	kubeStatus     KubeconfigStatus
+	kubeReloaded   []KubeconfigReloadRequest
 	inspection     KubeconfigContextInspection
 	namespaces     []string
 	discovery      []ResourceType
@@ -43,12 +45,14 @@ type fakeCluster struct {
 	objects        map[string]*unstructured.Unstructured
 	watcher        *contextWatch
 
+	kubeStatusErr, kubeReloadErr                                           error
 	contextsErr, inspectContextErr, selectErr, namespacesErr, discoveryErr error
 	updateContextErr                                                       error
 	renameContextErr                                                       error
 	copyContextErr                                                         error
 	deleteContextErr                                                       error
 	listErr, getErr, watchErr, deleteErr, patchErr                         error
+	logsErr, eventsErr                                                     error
 	rolloutHistoryErr, effectiveRBACErr                                    error
 	accessErr, portForwardErr                                              error
 	metricsErr                                                             error
@@ -114,6 +118,33 @@ type resourceCall struct {
 type patchCall struct {
 	resourceCall
 	patch []byte
+}
+
+func (f *fakeCluster) KubeconfigStatus() (KubeconfigStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	status := f.kubeStatus
+	if status.Paths == nil {
+		status.Paths = []KubeconfigFileStatus{}
+	}
+	if status.Diagnostics == nil {
+		status.Diagnostics = []KubeconfigDiagnostic{}
+	}
+	return status, f.kubeStatusErr
+}
+
+func (f *fakeCluster) ReloadKubeconfig(request KubeconfigReloadRequest) (KubeconfigStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kubeReloaded = append(f.kubeReloaded, request)
+	status := f.kubeStatus
+	if status.Paths == nil {
+		status.Paths = []KubeconfigFileStatus{}
+	}
+	if status.Diagnostics == nil {
+		status.Diagnostics = []KubeconfigDiagnostic{}
+	}
+	return status, f.kubeReloadErr
 }
 
 func (f *fakeCluster) Contexts() ([]Context, error) {
@@ -302,12 +333,18 @@ func (f *fakeCluster) ApplyManifest(_ context.Context, request ManifestApplyRequ
 func (f *fakeCluster) PodLogs(_ context.Context, request PodLogRequest) (io.ReadCloser, error) {
 	f.mu.Lock()
 	f.logs = append(f.logs, request)
+	err := f.logsErr
 	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
 func (f *fakeCluster) Events(context.Context, string, string) ([]ClusterEvent, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.eventsErr
 }
 
 func (f *fakeCluster) Metrics(_ context.Context, query MetricsQuery) ([]ResourceMetrics, error) {
@@ -509,7 +546,8 @@ func TestServerReadOnlyPolicyRejectsProtectedOperationsBeforeKubernetes(t *testi
 	client := &fakeCluster{list: []ResourceSummary{{Name: "api", Kind: "Deployment"}}}
 	requests := []protocol.Request{
 		request("delete", "resource.delete", map[string]any{"gvr": "apps/v1/deployments", "namespace": "demo", "name": "api", "confirm": true}),
-		request("context", "context.select", map[string]any{"name": "production"}),
+		request("context-write", "context.update", map[string]any{"name": "production", "namespace": "ops", "confirm": true}),
+		request("context-select", "context.select", map[string]any{"name": "production"}),
 		request("list", "resource.list", map[string]any{"gvr": "apps/v1/deployments", "namespaced": true, "namespace": "demo"}),
 	}
 	var input strings.Builder
@@ -529,18 +567,23 @@ func TestServerReadOnlyPolicyRejectsProtectedOperationsBeforeKubernetes(t *testi
 	}
 
 	responses := decodeEnvelopes(t, output.String())
-	for _, id := range []string{"delete", "context"} {
+	for _, id := range []string{"delete", "context-write"} {
 		if got := envelopeByID(t, responses, id).Error; got == nil || got.Code != "read_only" {
 			t.Errorf("%s error = %#v, want read_only", id, got)
 		}
 	}
-	if got := envelopeByID(t, responses, "list").Error; got != nil {
-		t.Errorf("read-only list error = %#v", got)
+	for _, id := range []string{"context-select", "list"} {
+		if got := envelopeByID(t, responses, id).Error; got != nil {
+			t.Errorf("read-only %s error = %#v", id, got)
+		}
 	}
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	if len(client.deletes) != 0 || len(client.selected) != 0 {
-		t.Errorf("protected calls reached cluster: deletes=%#v selected=%#v", client.deletes, client.selected)
+	if len(client.deletes) != 0 || len(client.contextUpdates) != 0 {
+		t.Errorf("protected calls reached cluster: deletes=%#v contextUpdates=%#v", client.deletes, client.contextUpdates)
+	}
+	if len(client.selected) != 1 || client.selected[0] != "production" {
+		t.Errorf("in-memory context.select should remain usable in read-only mode: selected=%#v", client.selected)
 	}
 }
 
@@ -692,7 +735,7 @@ func TestServerRejectsStreamWhileSecondContextSelectIsQueued(t *testing.T) {
 // relying on the originating SwiftUI button to be disabled.
 func TestProtectedReadOnlyOperationCoversMutatingAndInteractiveRoutes(t *testing.T) {
 	protected := []string{
-		"context.select", "context.update", "context.rename", "context.copy", "context.delete", "config.write",
+		"context.update", "context.rename", "context.copy", "context.delete", "config.write",
 		"resource.patch", "resource.delete", "resource.scale",
 		"manifest.apply", "manifest.applyBatch", "manifest.applyMixed", "manifest.deleteBatch",
 		"node.drain", "pod.debug", "cronjob.trigger", "deployment.rollback",
@@ -704,7 +747,7 @@ func TestProtectedReadOnlyOperationCoversMutatingAndInteractiveRoutes(t *testing
 			t.Errorf("%q must be blocked by the read-only helper policy", operation)
 		}
 	}
-	for _, operation := range []string{"policy.readOnly", "resource.listPage", "resource.get", "resource.events", "logs.open", "helm.history", "helm.inspect"} {
+	for _, operation := range []string{"policy.readOnly", "kubeconfig.status", "kubeconfig.reload", "context.select", "resource.listPage", "resource.get", "resource.events", "logs.open", "rollout.history", "helm.history", "helm.inspect"} {
 		if protectedReadOnlyOperation(operation) {
 			t.Errorf("%q must remain usable in read-only mode", operation)
 		}
@@ -2303,6 +2346,187 @@ func equalJSON(left, right any) bool {
 	a, errA := json.Marshal(left)
 	b, errB := json.Marshal(right)
 	return errA == nil && errB == nil && bytes.Equal(a, b)
+}
+
+func TestServerKubeconfigStatusAndReloadCancelStreams(t *testing.T) {
+	cancelled := make(chan string, 2)
+	client := &fakeCluster{
+		kubeStatus: KubeconfigStatus{
+			State:         "ready",
+			Source:        "explicit",
+			ActiveContext: "dev",
+			ContextCount:  1,
+			Paths:         []KubeconfigFileStatus{{Path: "/tmp/synth.yaml", Exists: true, Readable: true}},
+		},
+	}
+	var output lockedBuffer
+	server := NewServer(client, strings.NewReader(""), &output)
+	for _, id := range []string{"watch-1", "logs-1"} {
+		streamID := id
+		if got := server.registerStream(streamID, func() { cancelled <- streamID }); got != streamRegistered {
+			t.Fatalf("register %q = %v", streamID, got)
+		}
+	}
+
+	statusResult, opErr := server.handle(context.Background(), request("status", "kubeconfig.status", nil))
+	if opErr != nil {
+		t.Fatalf("kubeconfig.status error = %#v", opErr)
+	}
+	status, ok := statusResult.(KubeconfigStatus)
+	if !ok || status.State != "ready" || status.ActiveContext != "dev" {
+		t.Fatalf("kubeconfig.status = %#v", statusResult)
+	}
+
+	reloadResult, reloadErr := server.handle(context.Background(), request("reload", "kubeconfig.reload", map[string]any{"path": "/tmp/synth.yaml"}))
+	if reloadErr != nil {
+		t.Fatalf("kubeconfig.reload error = %#v", reloadErr)
+	}
+	if _, ok := reloadResult.(KubeconfigStatus); !ok {
+		t.Fatalf("kubeconfig.reload result = %#v", reloadResult)
+	}
+	if len(cancelled) != 2 {
+		t.Fatalf("kubeconfig.reload cancelled %d streams, want 2", len(cancelled))
+	}
+	if len(client.kubeReloaded) != 1 || client.kubeReloaded[0].Path != "/tmp/synth.yaml" {
+		t.Fatalf("kubeReloaded = %#v", client.kubeReloaded)
+	}
+	if _, bothErr := server.handle(context.Background(), request("bad", "kubeconfig.reload", map[string]any{"path": "/tmp/a", "useDefault": true})); bothErr == nil || bothErr.code != "invalid_params" {
+		t.Fatalf("conflicting reload params = %#v, want invalid_params", bothErr)
+	}
+}
+
+func TestServerClassifiesPermissionAndAuthErrorsWithStructuredDetails(t *testing.T) {
+	forbiddenPods := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("cluster pods denied"))
+	forbiddenPodGet := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "web-0", errors.New("pod get denied"))
+	forbiddenEvents := apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("events denied"))
+	forbiddenLogs := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "web-0", errors.New("pods/log denied"))
+	forbiddenRS := apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "", errors.New("replicasets denied"))
+	unauthorized := apierrors.NewUnauthorized("token expired")
+
+	client := &fakeCluster{
+		namespacesErr:     apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("namespaces denied")),
+		listErr:           forbiddenPods,
+		getErr:            forbiddenPodGet,
+		eventsErr:         forbiddenEvents,
+		logsErr:           forbiddenLogs,
+		rolloutHistoryErr: forbiddenRS,
+		discoveryErr:      unauthorized,
+	}
+
+	responses := runRequests(t, client,
+		request("ns", "namespace.list", map[string]any{}),
+		request("disc", "discovery.list", map[string]any{}),
+		request("list", "resource.listPage", map[string]any{"gvr": "v1/pods", "namespaced": true, "namespace": ""}),
+		request("get", "resource.get", map[string]any{"gvr": "v1/pods", "namespaced": true, "namespace": "team-a", "name": "web-0"}),
+		request("events", "resource.events", map[string]any{"namespace": "team-a", "uid": "pod-uid"}),
+		request("logs", "logs.open", map[string]any{"streamID": "s-logs", "namespace": "team-a", "pod": "web-0"}),
+		request("rollout", "rollout.history", map[string]any{"group": "apps", "version": "v1", "resource": "deployments", "namespace": "team-a", "name": "web", "expectedUID": "dep-uid"}),
+	)
+
+	assertDetail := func(id, wantCategory, wantVerb, wantResource, wantSubresource, wantScope string) {
+		t.Helper()
+		env := envelopeByID(t, responses, id)
+		if env.Error == nil {
+			t.Fatalf("%s unexpectedly succeeded", id)
+		}
+		if env.Error.Code != "kubernetes_error" {
+			t.Errorf("%s code = %q, want kubernetes_error", id, env.Error.Code)
+		}
+		details, ok := env.Error.Details.(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing structured details: %#v", id, env.Error)
+		}
+		if details["category"] != wantCategory {
+			t.Errorf("%s category = %v, want %q", id, details["category"], wantCategory)
+		}
+		if wantVerb != "" && details["verb"] != wantVerb {
+			t.Errorf("%s verb = %v, want %q", id, details["verb"], wantVerb)
+		}
+		if wantResource != "" && details["resource"] != wantResource {
+			t.Errorf("%s resource = %v, want %q", id, details["resource"], wantResource)
+		}
+		if wantSubresource != "" && details["subresource"] != wantSubresource {
+			t.Errorf("%s subresource = %v, want %q", id, details["subresource"], wantSubresource)
+		}
+		if wantScope != "" && details["scope"] != wantScope {
+			t.Errorf("%s scope = %v, want %q", id, details["scope"], wantScope)
+		}
+	}
+
+	assertDetail("ns", "forbidden", "list", "namespaces", "", "cluster")
+	assertDetail("disc", "unauthorized", "get", "discovery", "", "cluster")
+	assertDetail("list", "forbidden", "list", "pods", "", "cluster")
+	assertDetail("get", "forbidden", "get", "pods", "", "namespace")
+	assertDetail("events", "forbidden", "list", "events", "", "namespace")
+	assertDetail("logs", "forbidden", "get", "pods", "log", "namespace")
+	assertDetail("rollout", "forbidden", "list", "replicasets", "", "namespace")
+}
+
+func TestServerRolloutHistoryDistinguishesGetWorkloadFromListRevisions403(t *testing.T) {
+	t.Run("get deployment 403 emits verb get and target name", func(t *testing.T) {
+		client := &fakeCluster{
+			rolloutHistoryErr: &ResourceActionError{
+				Verb:      "get",
+				Group:     "apps",
+				Version:   "v1",
+				Resource:  "deployments",
+				Namespace: "team-a",
+				Name:      "web",
+				Err:       apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", errors.New("get deployment denied")),
+			},
+		}
+		responses := runRequests(t, client,
+			request("rollout-get", "rollout.history", map[string]any{
+				"group": "apps", "version": "v1", "resource": "deployments",
+				"namespace": "team-a", "name": "web", "expectedUID": "dep-uid",
+			}),
+		)
+		env := envelopeByID(t, responses, "rollout-get")
+		if env.Error == nil || env.Error.Code != "kubernetes_error" {
+			t.Fatalf("rollout-get error = %#v, want kubernetes_error", env.Error)
+		}
+		details, ok := env.Error.Details.(map[string]any)
+		if !ok {
+			t.Fatalf("rollout-get missing details: %#v", env.Error)
+		}
+		if details["category"] != "forbidden" || details["verb"] != "get" || details["resource"] != "deployments" || details["name"] != "web" || details["namespace"] != "team-a" {
+			t.Fatalf("rollout-get details = %#v, want forbidden/get/deployments/web/team-a", details)
+		}
+	})
+
+	t.Run("list replicasets 403 emits verb list and empty name", func(t *testing.T) {
+		client := &fakeCluster{
+			rolloutHistoryErr: &ResourceActionError{
+				Verb:      "list",
+				Group:     "apps",
+				Version:   "v1",
+				Resource:  "replicasets",
+				Namespace: "team-a",
+				Name:      "",
+				Err:       apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "", errors.New("list replicasets denied")),
+			},
+		}
+		responses := runRequests(t, client,
+			request("rollout-list", "rollout.history", map[string]any{
+				"group": "apps", "version": "v1", "resource": "deployments",
+				"namespace": "team-a", "name": "web", "expectedUID": "dep-uid",
+			}),
+		)
+		env := envelopeByID(t, responses, "rollout-list")
+		if env.Error == nil || env.Error.Code != "kubernetes_error" {
+			t.Fatalf("rollout-list error = %#v, want kubernetes_error", env.Error)
+		}
+		details, ok := env.Error.Details.(map[string]any)
+		if !ok {
+			t.Fatalf("rollout-list missing details: %#v", env.Error)
+		}
+		if details["category"] != "forbidden" || details["verb"] != "list" || details["resource"] != "replicasets" || details["namespace"] != "team-a" {
+			t.Fatalf("rollout-list details = %#v, want forbidden/list/replicasets/team-a", details)
+		}
+		if name, exists := details["name"]; exists && name != "" {
+			t.Fatalf("rollout-list details.name = %#v, want empty/omitted", name)
+		}
+	})
 }
 
 var _ ClusterClient = (*fakeCluster)(nil)

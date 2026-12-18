@@ -5,26 +5,29 @@
 <h1>K9s operational depth, as a native macOS app.</h1>
 <p class="lede">K9k is a SwiftUI Kubernetes manager for macOS Tahoe 26+. It talks directly to your kubeconfig context through a bundled Go <code>client-go</code> helper. No Electron shell, no webview, no embedded TUI, and <code>kubectl</code> is not required for normal cluster operations.</p>
 <div class="cta">
-<a class="btn primary" href="{{ get_url(path='getting-started/') }}">Build from source</a>
-<a class="btn" href="{{ get_url(path='usage/') }}">Read the docs</a>
+<a class="btn primary" href="{{ get_url(path='getting-started/') }}">Install &amp; Safe Preview</a>
+<a class="btn" href="{{ get_url(path='safety/') }}">Safety &amp; Isolation</a>
 <a class="btn" href="{{ config.extra.repo }}">GitHub</a>
 </div>
-<p><small>Pre-release. There is no packaged build yet; see <a href="#install">Install</a>.</small></p>
+<div class="callout warn" role="note" aria-label="Ad-Hoc Local Preview Status">
+<p class="callout-title"><span class="badge warn">Ad-Hoc Local Preview Status</span> Locally ad-hoc signed only &mdash; not Developer ID signed or notarized</p>
+<p>K9k preview builds are signed locally with ad-hoc code signing only (<code>Signature=adhoc</code> via <code>codesign --sign -</code>, <code>TeamIdentifier=not set</code>) and verified with <code>codesign --verify --deep --strict</code>. They are <strong>not</strong> Developer ID signed and <strong>not</strong> notarized. Build and verify K9k from source on your Mac &mdash; never bypass macOS Gatekeeper or quarantine protections.</p>
+</div>
 </div>
 
 <figure>
 <img src="{{ get_url(path='media/k9k-workspace-final.png') }}" alt="K9k inspecting a live Pod in a local Kind fixture cluster" width="2560" height="1320">
-<figcaption>Capture of the running app against a local Kind fixture cluster: sidebar, Pod table, RBAC preflight, metrics and metadata in one window.</figcaption>
+<figcaption>Capture of the running app against a local Kind fixture cluster: sidebar, Pod table, RBAC preflight, metrics, and metadata in one window.</figcaption>
 </figure>
 
 <h2>What it does</h2>
 <div class="grid">
 <div><h3>Live resources</h3><p>Browse built-in resources and CRDs through discovery, with list/watch updates. Filter, sort, export, and save named per-context query scopes.</p></div>
-<div><h3>Inspector</h3><p>Raw JSON, metadata, owners, events, RBAC, rollout state and metrics for the selected object.</p></div>
+<div><h3>Inspector</h3><p>Raw JSON, metadata, owners, events, RBAC, rollout state, and metrics for the selected object.</p></div>
 <div><h3>Pod terminal and logs</h3><p>Stream logs, open an ANSI/VT terminal over <code>pods/exec</code>, attach, or add a confirmed ephemeral debug container.</p></div>
 <div><h3>Port-forwards and transfers</h3><p>Loopback-only Pod and Service port-forwards, plus file and directory transfer through bounded, traversal-safe tar streams.</p></div>
 <div><h3>Safe changes</h3><p>Scale, restart, roll back, trigger CronJobs, cordon and drain Nodes, apply UID-protected manifests. Mutating actions are access-reviewed and confirmed.</p></div>
-<div><h3>K9s compatible</h3><p>See K9s aliases, custom views, hotkeys and plugins, and edit K9s-compatible configuration safely.</p></div>
+<div><h3>K9s compatible</h3><p>See K9s aliases, custom views, hotkeys, and plugins, and edit K9s-compatible configuration safely.</p></div>
 </div>
 
 <figure>
@@ -32,16 +35,23 @@
 <figcaption>Raw object view from the same fixture cluster.</figcaption>
 </figure>
 
-<h2 id="install">Install</h2>
-<p>There is no packaged release: no signed or notarized build, no Homebrew cask, and no GitHub release. K9k is built from source. You need macOS Tahoe 26+, Xcode 26+ and <a href="https://mise.jdx.dev/">mise</a>.</p>
-<pre><code>git clone https://github.com/alliecatowo/k9k
+<h2 id="install">Install &amp; Quick Start</h2>
+<p>You need macOS Tahoe 26+, Xcode 26+ (with matching Metal Toolchain), and <a href="https://mise.jdx.dev/">mise</a>. Release automation publishes Apple Silicon archives and renders the Homebrew cask, but builds remain ad-hoc signed only until Developer ID signing and notarization are configured. Building and verifying locally from source is the recommended path.</p>
+
+<h3>Build from source (normal macOS environment)</h3>
+<p>This compiles a Debug bundle at <code>DerivedData/Build/Products/Debug/K9k.app</code> with <code>k9k-core</code> embedded and launches it against your normal macOS environment and kubeconfig:</p>
+<pre><code class="language-sh">git clone https://github.com/alliecatowo/k9k
 cd k9k
 mise trust
 mise install
 mise run bootstrap
 mise run build
 mise run run</code></pre>
-<p>The Debug app is built at <code>DerivedData/Build/Products/Debug/K9k.app</code>. To try it without touching a real cluster, run <code>mise run cluster:create</code> and <code>mise run cluster:seed</code> first. More in <a href="{{ get_url(path='getting-started/') }}">Getting started</a>.</p>
+
+<div class="callout safe">
+<p class="callout-title"><span class="badge safe">Safe Disposable Preview</span> Want to evaluate K9k without touching <code>~/.kube/config</code> or personal preferences?</p>
+<p><code>mise run run</code> uses your normal environment. For an isolated preview that blocks <code>~/.kube</code> fallback, isolates preferences into an ephemeral suite, restricts connectivity strictly to loopback HTTPS clusters, and starts in Read-only Mode (<code>--disposable-only --read-only</code>), follow the verified archive, isolated launch, and optional disposable Kind walkthrough in <a href="{{ get_url(path='getting-started/') }}">Getting started</a>.</p>
+</div>
 
 <h2>Documentation</h2>
 <ul>

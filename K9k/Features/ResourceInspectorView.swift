@@ -9,11 +9,13 @@ struct ResourceInspectorView: View {
     let events: [ClusterEvent]
     let isPresented: Bool
     let presentationGeneration: Int
-    @State private var section: InspectorSection = .overview
+    @Binding var section: InspectorSection
     @State private var isLoadingEvents = false
+    @State private var eventsReloadNonce = 0
     @State private var overviewDetailsResourceID: ResourceSummary.ID?
     @State private var overviewPreparationTask: Task<Void, Never>?
     @State private var handledPresentationGeneration = 0
+    @State private var contextManagerPresented = false
 
     /// The raw-object viewer can be revisited many times while a watch is
     /// updating the resource list. Keep the expensive JSON serialization out
@@ -60,22 +62,24 @@ struct ResourceInspectorView: View {
                 ContentUnavailableView("No Selection", systemImage: "sidebar.right", description: Text("Select a \(type?.kind ?? "resource") to inspect its status, metadata, and raw Kubernetes object."))
             }
         }
-        .task(id: "\(isPresented)-\(resource?.id ?? "")-\(section.rawValue)") {
+        .task(id: "\(store.selectedContext?.id ?? "")-\(isPresented)-\(resource?.id ?? "")-\(section.rawValue)-\(eventsReloadNonce)") {
             // Event polling is valuable while reading the timeline but wastes
             // API capacity (and triggers needless view updates) on Overview,
-            // Raw JSON, and Metadata.
+            // Raw JSON, and Metadata. Including context ID and reload nonce
+            // guarantees context switches cancel polling immediately and Retry
+            // restarts the single structured loop cleanly.
             guard isPresented, section == .events, let resource else {
                 isLoadingEvents = false
                 return
             }
             isLoadingEvents = true
-            await store.loadEvents(for: resource)
+            var keepPolling = await store.loadEvents(for: resource)
             guard !Task.isCancelled else { return }
             isLoadingEvents = false
-            while !Task.isCancelled {
+            while keepPolling && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { return }
-                await store.loadEvents(for: resource)
+                keepPolling = await store.loadEvents(for: resource)
             }
         }
         .onChange(of: resource?.id, initial: true) { _, resourceID in
@@ -100,42 +104,97 @@ struct ResourceInspectorView: View {
             overviewPreparationTask?.cancel()
             overviewPreparationTask = nil
         }
+        .sheet(isPresented: $contextManagerPresented) {
+            KubeconfigContextManagerView(isPresented: $contextManagerPresented)
+        }
+    }
+
+    private var switchContextAction: (() -> Void)? {
+        store.contexts.count > 1 ? { contextManagerPresented = true } : nil
+    }
+
+    private func chooseKubeconfig() {
+        if let path = KubeconfigFilePicker.chooseFile() {
+            Task { await store.reloadKubeconfig(path: path) }
+        }
+    }
+
+    private func retryHydration(for diagnostic: OperationalDiagnostic) {
+        Task {
+            if diagnostic.category == .unauthorized {
+                await store.reloadKubeconfig()
+                guard store.connectionState == .ready else { return }
+            }
+            await store.retrySelectedResourceHydration()
+        }
     }
 
     private func inspectorHeader(_ resource: ResourceSummary) -> some View {
-        HStack(spacing: 10) {
+        let subtitle = resource.namespace?.isEmpty == false ? "\(resource.kind) · \(resource.namespace!)" : resource.kind
+        return HStack(alignment: .center, spacing: 10) {
             Image(systemName: symbol(for: resource.kind))
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(resource.name).font(.headline).lineLimit(1)
-                Text(resource.namespace?.isEmpty == false ? "\(resource.kind) · \(resource.namespace!)" : resource.kind)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(resource.name)
+                    .font(.headline)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(resource.name)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(subtitle)
+                    Spacer(minLength: 8)
+                    Text(resource.status)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor(resource.status))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 160, alignment: .trailing)
+                        .layoutPriority(1)
+                        .help(resource.status)
+                }
             }
-            .layoutPriority(1)
-            Spacer(minLength: 8)
-            Text(resource.status)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(statusColor(resource.status))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 104, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(resource.kind) \(resource.name), \(resource.namespace?.isEmpty == false ? "namespace \(resource.namespace!)" : "cluster-scoped"), status \(resource.status)")
     }
 
     @ViewBuilder private var eventList: some View {
-        if isLoadingEvents && events.isEmpty {
+        if isLoadingEvents && events.isEmpty && store.eventsDiagnostic == nil {
             ProgressView("Loading events…")
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 140, alignment: .top)
                 .padding(.top, 32)
                 .accessibilityLabel("Loading Kubernetes events")
+        } else if let diagnostic = store.eventsDiagnostic {
+            PermissionRecoveryEmptyView(
+                diagnostic: diagnostic,
+                onSwitchContext: switchContextAction,
+                onChooseKubeconfig: chooseKubeconfig,
+                onCheckAccess: { store.openAccessCheck(prefill: $0) },
+                onRetry: {
+                    if diagnostic.category == .unauthorized {
+                        Task {
+                            await store.reloadKubeconfig()
+                            if store.connectionState == .ready {
+                                eventsReloadNonce &+= 1
+                            }
+                        }
+                    } else {
+                        eventsReloadNonce &+= 1
+                    }
+                }
+            )
+            .padding(.top, 16)
         } else if events.isEmpty {
             ContentUnavailableView("No Events", systemImage: "bell.slash", description: Text("There are no Kubernetes events for this resource."))
                 .padding(.top, 48)
@@ -157,13 +216,63 @@ struct ResourceInspectorView: View {
     @ViewBuilder private func overview(_ resource: ResourceSummary) -> some View {
         Form {
             resourceSummary(resource)
+            if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
+                Section("Object Details") {
+                    let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: hydrationDiagnostic)
+                    Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                    if !guidance.isEmpty {
+                        Text(guidance)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                        Button("Retry Details") { retryHydration(for: hydrationDiagnostic) }
+                        if let prefill = hydrationDiagnostic.accessCheckPrefill {
+                            Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                        if hydrationDiagnostic.canSwitchContext, let switchContextAction {
+                            Button("Switch Context…", action: switchContextAction)
+                        }
+                        if hydrationDiagnostic.canChooseKubeconfig {
+                            Button("Choose Kubeconfig…", action: chooseKubeconfig)
+                        }
+                    }
+                    .controlSize(.small)
+                    DiagnosticTechnicalDetailsDisclosure(diagnostic: hydrationDiagnostic)
+                }
+            } else if resource.raw == nil && store.isHydratingSelectedResource {
+                Section("Object Details") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading full object details…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             if overviewDetailsResourceID == resource.id {
                 schemaFreeDetails(resource, type: type)
                 if let access = store.deleteAccess {
                     Section("Access") {
                         LabeledContent("Delete", value: access.allowed ? "Allowed" : "Not allowed")
                         if let reason = access.reason, !reason.isEmpty {
-                            Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let type {
+                            Button("Check Access…") {
+                                store.openAccessCheck(prefill: AccessCheckPrefill(
+                                    gvr: type.gvr, verb: "delete",
+                                    namespace: type.namespaced ? (resource.namespace ?? "") : "",
+                                    name: resource.name, subresource: "",
+                                    summary: "Check delete access for \(type.kind) \(resource.name)"
+                                ))
+                            }
                         }
                     }
                 } else if store.isCheckingDeleteAccess {
@@ -202,11 +311,20 @@ struct ResourceInspectorView: View {
 
     @ViewBuilder private func resourceSummary(_ resource: ResourceSummary) -> some View {
         Section("Resource") {
-            LabeledContent("Kind", value: resource.kind)
-            LabeledContent("Name", value: resource.name)
-            LabeledContent("Namespace", value: resource.namespace ?? "Cluster-scoped")
-            LabeledContent("Status", value: resource.status)
+            detailRow("Kind", value: resource.kind)
+            detailRow("Name", value: resource.name)
+            detailRow("Namespace", value: resource.namespace ?? "Cluster-scoped")
+            detailRow("Status", value: resource.status)
             LabeledContent("Age", value: resource.age)
+        }
+    }
+
+    private func detailRow(_ label: String, value: String) -> some View {
+        LabeledContent(label) {
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
         }
     }
 
@@ -298,12 +416,39 @@ struct ResourceInspectorView: View {
             }
         } else if store.isLoadingMetrics, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") { LabeledContent("Usage") { ProgressView().controlSize(.small) } }
+        } else if let diagnostic = store.metricsDiagnostic, resource.kind == "Pod" || resource.kind == "Node" {
+            Section("Metrics") {
+                let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
+                LabeledContent("Usage", value: diagnostic.category == .forbidden ? "Permission Denied" : "Unavailable")
+                if !guidance.isEmpty {
+                    Text(guidance)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                    if let prefill = diagnostic.accessCheckPrefill {
+                        Button("Check Metrics Access…") { store.openAccessCheck(prefill: prefill) }
+                    }
+                    Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
+                }
+                .controlSize(.small)
+                DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
+            }
         } else if let message = store.metricsUnavailableMessage, resource.kind == "Pod" || resource.kind == "Node" {
             Section("Metrics") {
                 LabeledContent("Usage", value: "Unavailable")
-                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
-                Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
+                    Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
+                }
+                .controlSize(.small)
             }
         }
     }
@@ -350,10 +495,10 @@ struct ResourceInspectorView: View {
         let spec = raw["spec"]?.objectValue ?? [:]
         let status = raw["status"]?.objectValue ?? [:]
         Section("Pod") {
-            if let node = spec["nodeName"]?.stringValue { LabeledContent("Node", value: node) }
-            if let serviceAccount = spec["serviceAccountName"]?.stringValue { LabeledContent("Service account", value: serviceAccount) }
-            if let podIP = status["podIP"]?.stringValue { LabeledContent("Pod IP", value: podIP) }
-            if let hostIP = status["hostIP"]?.stringValue { LabeledContent("Host IP", value: hostIP) }
+            if let node = spec["nodeName"]?.stringValue { detailRow("Node", value: node) }
+            if let serviceAccount = spec["serviceAccountName"]?.stringValue { detailRow("Service account", value: serviceAccount) }
+            if let podIP = status["podIP"]?.stringValue { detailRow("Pod IP", value: podIP) }
+            if let hostIP = status["hostIP"]?.stringValue { detailRow("Host IP", value: hostIP) }
             if let qos = status["qosClass"]?.stringValue { LabeledContent("QoS class", value: qos) }
             if let policy = spec["restartPolicy"]?.stringValue { LabeledContent("Restart policy", value: policy) }
         }
@@ -413,13 +558,13 @@ struct ResourceInspectorView: View {
         let status = raw["status"]?.objectValue ?? [:]
         Section("Service") {
             LabeledContent("Type", value: spec["type"]?.stringValue ?? "ClusterIP")
-            if let clusterIP = spec["clusterIP"]?.stringValue { LabeledContent("Cluster IP", value: clusterIP) }
+            if let clusterIP = spec["clusterIP"]?.stringValue { detailRow("Cluster IP", value: clusterIP) }
             let clusterIPs = spec["clusterIPs"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            if clusterIPs.count > 1 { LabeledContent("Cluster IPs", value: clusterIPs.joined(separator: ", ")) }
-            if let external = spec["externalName"]?.stringValue, !external.isEmpty { LabeledContent("External name", value: external) }
+            if clusterIPs.count > 1 { detailRow("Cluster IPs", value: clusterIPs.joined(separator: ", ")) }
+            if let external = spec["externalName"]?.stringValue, !external.isEmpty { detailRow("External name", value: external) }
             if let affinity = spec["sessionAffinity"]?.stringValue { LabeledContent("Session affinity", value: affinity) }
             let selector = spec["selector"]?.objectValue ?? [:]
-            if !selector.isEmpty { LabeledContent("Selector", value: selector.keys.sorted().map { "\($0)=\(selector[$0]?.stringValue ?? "")" }.joined(separator: ", ")) }
+            if !selector.isEmpty { detailRow("Selector", value: selector.keys.sorted().map { "\($0)=\(selector[$0]?.stringValue ?? "")" }.joined(separator: ", ")) }
         }
         let ports = spec["ports"]?.arrayValue ?? []
         if !ports.isEmpty {
@@ -430,14 +575,14 @@ struct ResourceInspectorView: View {
                         let number = value["port"]?.intValue.map(String.init) ?? "—"
                         let target = scalar(value["targetPort"]) ?? number
                         let nodePort = value["nodePort"]?.intValue.map { " · node \($0)" } ?? ""
-                        LabeledContent(name ?? "Port \(number)", value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)")
+                        detailRow(name ?? "Port \(number)", value: "\(value["protocol"]?.stringValue ?? "TCP") \(number) → \(target)\(nodePort)")
                     }
                 }
             }
         }
         let ingress = status["loadBalancer"]?.objectValue?["ingress"]?.arrayValue ?? []
         let endpoints = ingress.compactMap { $0.objectValue?["ip"]?.stringValue ?? $0.objectValue?["hostname"]?.stringValue }
-        if !endpoints.isEmpty { Section("Load Balancer") { LabeledContent("Ingress", value: endpoints.joined(separator: ", ")).textSelection(.enabled) } }
+        if !endpoints.isEmpty { Section("Load Balancer") { detailRow("Ingress", value: endpoints.joined(separator: ", ")) } }
         }
     }
 
@@ -447,15 +592,15 @@ struct ResourceInspectorView: View {
         let status = raw["status"]?.objectValue ?? [:]
         Section("Scheduling") {
             LabeledContent("Scheduling", value: spec["unschedulable"]?.boolValue == true ? "Cordoned" : "Schedulable")
-            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { LabeledContent("Pod CIDR", value: podCIDR) }
+            if let podCIDR = spec["podCIDR"]?.stringValue, !podCIDR.isEmpty { detailRow("Pod CIDR", value: podCIDR) }
             let taints = spec["taints"]?.arrayValue ?? []
-            if !taints.isEmpty { LabeledContent("Taints", value: taints.compactMap { taintSummary($0.objectValue) }.joined(separator: ", ")).textSelection(.enabled) }
+            if !taints.isEmpty { detailRow("Taints", value: taints.compactMap { taintSummary($0.objectValue) }.joined(separator: ", ")) }
         }
         let addresses = status["addresses"]?.arrayValue ?? []
         if !addresses.isEmpty {
             Section("Addresses") {
                 ForEach(Array(addresses.enumerated()), id: \.offset) { _, address in
-                    if let value = address.objectValue { LabeledContent(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—").textSelection(.enabled) }
+                    if let value = address.objectValue { detailRow(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—") }
                 }
             }
         }
@@ -632,7 +777,42 @@ struct ResourceInspectorView: View {
                 LabeledContent("Created", value: resource.createdAt.formatted(date: .abbreviated, time: .shortened))
                 LabeledContent("Age", value: resource.age)
             }
-            if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
+            if let hydrationDiagnostic = store.selectedResourceHydrationDiagnostic, resource.raw == nil {
+                Section("Annotations & Owners") {
+                    let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: hydrationDiagnostic)
+                    Label(hydrationDiagnostic.title, systemImage: hydrationDiagnostic.category == .forbidden ? "hand.raised.fill" : "exclamationmark.triangle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                    if !guidance.isEmpty {
+                        Text(guidance)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                        Button("Retry Details") { retryHydration(for: hydrationDiagnostic) }
+                        if let prefill = hydrationDiagnostic.accessCheckPrefill {
+                            Button("Check Access…") { store.openAccessCheck(prefill: prefill) }
+                        }
+                        if hydrationDiagnostic.canSwitchContext, let switchContextAction {
+                            Button("Switch Context…", action: switchContextAction)
+                        }
+                        if hydrationDiagnostic.canChooseKubeconfig {
+                            Button("Choose Kubeconfig…", action: chooseKubeconfig)
+                        }
+                    }
+                    .controlSize(.small)
+                    DiagnosticTechnicalDetailsDisclosure(diagnostic: hydrationDiagnostic)
+                }
+            } else if resource.raw == nil && store.isHydratingSelectedResource {
+                Section("Annotations & Owners") {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading full object metadata…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
                 let annotations = metadata["annotations"]?.objectValue ?? [:]
                 if !annotations.isEmpty {
                     Section("Annotations") {
@@ -659,31 +839,48 @@ struct ResourceInspectorView: View {
     }
 
     @ViewBuilder private func rawJSON(_ resource: ResourceSummary) -> some View {
-        let source = prettyJSON(resource)
-        VStack(spacing: 0) {
-            HStack {
-                Text("Sorted, API-faithful object JSON")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Copy JSON") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(source, forType: .string)
+        if resource.raw == nil, store.isHydratingSelectedResource {
+            ProgressView("Loading full Kubernetes object…")
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
+        } else if resource.raw == nil, let diagnostic = store.selectedResourceHydrationDiagnostic {
+            PermissionRecoveryEmptyView(
+                diagnostic: diagnostic,
+                onSwitchContext: switchContextAction,
+                onChooseKubeconfig: chooseKubeconfig,
+                onCheckAccess: { store.openAccessCheck(prefill: $0) },
+                onRetry: { retryHydration(for: diagnostic) }
+            )
+            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            let source = prettyJSON(resource)
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Sorted, API-faithful object JSON")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Copy JSON") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(source, forType: .string)
+                    }
+                    .disabled(resource.raw == nil)
+                    .help("Copy the full Kubernetes object as sorted JSON")
+                    .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
                 }
-                .help("Copy the full Kubernetes object as sorted JSON")
-                .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                Divider()
+                SyntaxHighlightedTextView(source: source, language: .json)
+                    .accessibilityLabel("Raw JSON for \(resource.kind) \(resource.name)")
             }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
-            Divider()
-            SyntaxHighlightedTextView(source: source, language: .json)
-                .accessibilityLabel("Raw JSON for \(resource.kind) \(resource.name)")
+            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func prettyJSON(_ resource: ResourceSummary) -> String {
-        let cacheKey = "\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
+        let contextKey = store.selectedContext?.id ?? ""
+        let cacheKey = "\(contextKey)|\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
         if let cached = Self.rawJSONCache.object(forKey: cacheKey) {
             return cached as String
         }
@@ -754,7 +951,11 @@ struct ResourceInspectorView: View {
         switch kind {
         case "Pod": "shippingbox"
         case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob": "cube.box"
-        case "Service", "Ingress": "point.3.connected.trianglepath.dotted"
+        case "Service", "Ingress", "EndpointSlice": "point.3.connected.trianglepath.dotted"
+        case "NetworkPolicy": "shield.lefthalf.filled"
+        case "ConfigMap", "Secret": "doc.text"
+        case "PersistentVolume", "PersistentVolumeClaim", "StorageClass": "externaldrive"
+        case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding", "ServiceAccount": "lock.shield"
         case "Node": "server.rack"
         default: "cube"
         }

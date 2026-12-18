@@ -10,6 +10,7 @@ struct CoreClientPolicyTests {
             .appendingPathComponent("k9k-core-client-policy-\(UUID().uuidString)", isDirectory: true)
         let helper = directory.appendingPathComponent("fake-core")
         let trace = directory.appendingPathComponent("trace.log")
+        let envAudit = directory.appendingPathComponent("env-audit.log")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -17,6 +18,15 @@ struct CoreClientPolicyTests {
         #!/bin/sh
         set -eu
         : "${K9K_POLICY_TEST_LOG:?}"
+        if [ -n "${K9K_ENV_AUDIT_LOG:-}" ]; then
+          printf 'disposable=%s|http_proxy=%s|https_proxy=%s|k8s_master=%s|k9s_dir=%s|kubeconfig=%s\n' \
+            "${K9K_DISPOSABLE_ONLY:-}" \
+            "${HTTP_PROXY:-}" \
+            "${HTTPS_PROXY:-}" \
+            "${KUBERNETES_MASTER:-}" \
+            "${K9S_CONFIG_DIR:-}" \
+            "${KUBECONFIG:-}" >> "$K9K_ENV_AUDIT_LOG"
+        fi
         while IFS= read -r line; do
           case "$line" in
             *'"operation":"policy.readOnly"'*)
@@ -45,6 +55,38 @@ struct CoreClientPolicyTests {
         }
 
         try await runAssertions(trace: trace)
+        try await runDisposableEnvironmentAssertions(envAudit: envAudit)
+    }
+
+    @MainActor
+    private static func runDisposableEnvironmentAssertions(envAudit: URL) async throws {
+        setenv("K9K_ENV_AUDIT_LOG", envAudit.path, 1)
+        setenv("HTTP_PROXY", "http://127.0.0.1:8888", 1)
+        setenv("HTTPS_PROXY", "http://127.0.0.1:8889", 1)
+        setenv("KUBERNETES_MASTER", "https://api.prod.example.com:6443", 1)
+        setenv("K9S_CONFIG_DIR", "/tmp/decoy-k9s", 1)
+        setenv("KUBECONFIG", "/tmp/a.yaml:/tmp/b.yaml", 1)
+        defer {
+            unsetenv("K9K_ENV_AUDIT_LOG")
+            unsetenv("HTTP_PROXY")
+            unsetenv("HTTPS_PROXY")
+            unsetenv("KUBERNETES_MASTER")
+            unsetenv("K9S_CONFIG_DIR")
+            unsetenv("KUBECONFIG")
+            CoreClient.resetApplicationSessionStateForTesting(readOnly: false, disposableOnly: false)
+        }
+
+        CoreClient.resetApplicationSessionStateForTesting(readOnly: true, disposableOnly: true)
+        let disposableClient = CoreClient()
+        defer { disposableClient.stop() }
+        _ = try await disposableClient.request("health")
+
+        let envLine = (try? String(contentsOf: envAudit, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        precondition(
+            envLine == "disposable=1|http_proxy=|https_proxy=|k8s_master=|k9s_dir=|kubeconfig=",
+            "disposable CoreClient must set K9K_DISPOSABLE_ONLY=1 and strip proxy/master/k9s/multi-path kubeconfig env vars; got: \(envLine)"
+        )
     }
 
     @MainActor

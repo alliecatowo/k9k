@@ -74,3 +74,24 @@ func TestSaveDocumentValidatesAndGuardsConcurrentEdits(t *testing.T) {
 		t.Fatal("invalid YAML save unexpectedly succeeded")
 	}
 }
+
+func TestDefaultDirectoryRefusesPersonalConfigInDisposableOnlyMode(t *testing.T) {
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+	t.Setenv("K9S_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	if dir, err := DefaultDirectory(); err == nil {
+		t.Fatalf("DefaultDirectory() under disposable-only without XDG_CONFIG_HOME = %q, want error", dir)
+	}
+
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	dir, err := DefaultDirectory()
+	if err != nil {
+		t.Fatalf("DefaultDirectory() with isolated XDG_CONFIG_HOME = %v", err)
+	}
+	want := filepath.Join(xdg, "k9s")
+	if dir != want {
+		t.Fatalf("DefaultDirectory() = %q, want %q", dir, want)
+	}
+}

@@ -80,11 +80,12 @@ enum ImageScanReportFormat: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
 enum ImageScanPreferences {
     private static let key = "k9k.imageScanConfiguration.v1"
 
     static func load() -> ImageScanConfiguration {
-        guard let data = UserDefaults.standard.data(forKey: key),
+        guard let data = AppRuntimeConfiguration.activePreferences.data(forKey: key),
               let configuration = try? JSONDecoder().decode(ImageScanConfiguration.self, from: data) else {
             return ImageScanConfiguration()
         }
@@ -92,8 +93,9 @@ enum ImageScanPreferences {
     }
 
     static func save(_ configuration: ImageScanConfiguration) {
+        guard AppRuntimeConfiguration.canWriteActivePreferences else { return }
         guard let data = try? JSONEncoder().encode(configuration) else { return }
-        UserDefaults.standard.set(data, forKey: key)
+        AppRuntimeConfiguration.activePreferences.set(data, forKey: key)
     }
 }
 

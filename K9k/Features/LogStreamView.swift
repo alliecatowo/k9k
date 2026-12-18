@@ -3,8 +3,10 @@ import SwiftUI
 
 struct LogStreamView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(WorkspaceCommandRouter.self) private var commandRouter: WorkspaceCommandRouter?
     let resource: ResourceSummary
     @Environment(\.dismiss) private var dismiss
+    @State private var filterScopeID = UUID()
     @State private var isFollowing = true
     @State private var selectedContainerID = ""
     @State private var previous = false
@@ -15,9 +17,15 @@ struct LogStreamView: View {
     @State private var wrapsLines = false
     @State private var hasStarted = false
     @State private var pendingLineCount = 0
+    @State private var accessCheckPrefill: AccessCheckPrefill?
+    @FocusState private var filterFieldFocused: Bool
+
+    private var liveResource: ResourceSummary {
+        store.resource(for: resource.id) ?? resource
+    }
 
     private var containers: [LogContainerChoice] {
-        let spec = resource.raw?.objectValue?["spec"]?.objectValue ?? [:]
+        let spec = liveResource.raw?.objectValue?["spec"]?.objectValue ?? [:]
         return LogContainerChoice.choices(in: spec)
     }
 
@@ -77,17 +85,35 @@ struct LogStreamView: View {
                 Toggle("Timestamps", isOn: $timestamps).toggleStyle(.switch)
                 Toggle("Follow", isOn: $isFollowing).toggleStyle(.switch)
                 Button("Reload") { reload() }
+                    .keyboardShortcut("r", modifiers: .command)
                 Toggle("Wrap", isOn: $wrapsLines).toggleStyle(.switch)
                 Button("Copy") { copyVisibleLines() }.disabled(visibleLines.isEmpty)
                 Button("Save…") { saveVisibleLines() }.disabled(visibleLines.isEmpty)
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()
-            TextField("Filter log lines", text: $filter)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+            HStack(spacing: 8) {
+                TextField("Filter log lines", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($filterFieldFocused)
+                    .accessibilityLabel("Filter log lines")
+                    .onKeyPress(.escape) {
+                        if !filter.isEmpty {
+                            filter = ""
+                        } else {
+                            filterFieldFocused = false
+                        }
+                        return .handled
+                    }
+                if !filter.isEmpty {
+                    Button("Clear") { filter = "" }
+                        .buttonStyle(.borderless)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
             if store.droppedLogLineCount > 0 {
                 Text("K9k kept the newest 10,000 streamed lines; \(store.droppedLogLineCount) earlier line\(store.droppedLogLineCount == 1 ? "" : "s") were discarded from this view.")
                     .font(.caption)
@@ -95,50 +121,97 @@ struct LogStreamView: View {
                     .padding(.horizontal)
                     .padding(.bottom, 6)
             }
-            ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView([.vertical, .horizontal]) {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(visibleLines.enumerated()), id: \.offset) { offset, line in
-                                Text(line)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .lineLimit(wrapsLines ? nil : 1)
-                                    .fixedSize(horizontal: !wrapsLines, vertical: true)
-                                    .frame(maxWidth: wrapsLines ? .infinity : nil, alignment: .leading)
-                                    .id(offset)
-                            }
+            if let diagnostic = store.logDiagnostic, !store.logLines.isEmpty {
+                InlineRecoveryBanner(
+                    diagnostic: diagnostic,
+                    secondaryActionTitle: diagnostic.canSwitchToCurrentLogs ? "Current Logs" : nil,
+                    onSecondaryAction: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
+                    onCheckAccess: { accessCheckPrefill = $0 },
+                    onRetry: { retry(for: diagnostic) }
+                )
+            }
+            if store.isLoadingLogs && store.logLines.isEmpty {
+                ProgressView("Opening pod logs…")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let diagnostic = store.logDiagnostic, store.logLines.isEmpty {
+                PermissionRecoveryEmptyView(
+                    diagnostic: diagnostic,
+                    onSwitchToCurrentLogs: diagnostic.canSwitchToCurrentLogs ? { previous = false } : nil,
+                    onChooseKubeconfig: {
+                        if let path = KubeconfigFilePicker.chooseFile() {
+                            Task { await store.reloadKubeconfig(path: path) }
                         }
-                        .padding()
+                    },
+                    onCheckAccess: { accessCheckPrefill = $0 },
+                    onRetry: { retry(for: diagnostic) }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visibleLines.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView {
+                    Label("No Matching Log Lines", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("No streamed lines match “\(filter)”.")
+                } actions: {
+                    Button("Clear Filter") { filter = "" }
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visibleLines.isEmpty && store.activeLogStreamID == nil {
+                ContentUnavailableView(
+                    "No Log Output",
+                    systemImage: "doc.text",
+                    description: Text("This container has not emitted log lines for the selected window.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView([.vertical, .horizontal]) {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(visibleLines.enumerated()), id: \.offset) { offset, line in
+                                    Text(line)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .lineLimit(wrapsLines ? nil : 1)
+                                        .fixedSize(horizontal: !wrapsLines, vertical: true)
+                                        .frame(maxWidth: wrapsLines ? .infinity : nil, alignment: .leading)
+                                        .id(offset)
+                                }
+                            }
+                            .padding()
+                        }
+                        if pendingLineCount > 0 {
+                            Button {
+                                isFollowing = true
+                                pendingLineCount = 0
+                                scrollToLatest(with: proxy)
+                            } label: {
+                                Label("Jump to latest (\(pendingLineCount))", systemImage: "arrow.down.to.line.compact")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .padding(16)
+                            .accessibilityLabel("Jump to latest log output")
+                            .accessibilityHint("Resumes following \(pendingLineCount) new log line\(pendingLineCount == 1 ? "" : "s")")
+                        }
                     }
-                    if pendingLineCount > 0 {
-                        Button {
-                            isFollowing = true
+                    .onChange(of: store.logLines.count) { previousCount, count in
+                        guard count > previousCount else { return }
+                        if isFollowing {
                             pendingLineCount = 0
                             scrollToLatest(with: proxy)
-                        } label: {
-                            Label("Jump to latest (\(pendingLineCount))", systemImage: "arrow.down.to.line.compact")
+                        } else {
+                            pendingLineCount += count - previousCount
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .padding(16)
-                        .accessibilityLabel("Jump to latest log output")
-                        .accessibilityHint("Resumes following \(pendingLineCount) new log line\(pendingLineCount == 1 ? "" : "s")")
                     }
-                }
-                .onChange(of: store.logLines.count) { previousCount, count in
-                    guard count > previousCount else { return }
-                    if isFollowing {
+                    .onChange(of: isFollowing) { _, following in
+                        guard following else { return }
                         pendingLineCount = 0
-                        scrollToLatest(with: proxy)
-                    } else {
-                        pendingLineCount += count - previousCount
+                        if store.activeLogStreamID != nil {
+                            scrollToLatest(with: proxy)
+                        }
                     }
-                }
-                .onChange(of: isFollowing) { _, following in
-                    guard following else { return }
-                    pendingLineCount = 0
-                    scrollToLatest(with: proxy)
                 }
             }
         }
@@ -148,14 +221,44 @@ struct LogStreamView: View {
             hasStarted = true
             await openSelectedLogs()
         }
-        .onChange(of: selectedContainerID) { previousID, _ in
+        .onChange(of: containers.map(\.id)) { _, ids in
+            if selectedContainerID.isEmpty, let first = ids.first {
+                selectedContainerID = first
+            }
+        }
+        .onChange(of: selectedContainerID) { previousID, newID in
             if selectedContainer?.supportsPrevious == false { previous = false }
             // The initial selection is established by the task above; do not
-            // immediately cancel and reopen that first stream.
-            guard hasStarted, !previousID.isEmpty else { return }
-            reload()
+            // immediately cancel and reopen that first stream unless it failed
+            // or finished (for example when container metadata hydrated late).
+            guard hasStarted, !newID.isEmpty else { return }
+            if !previousID.isEmpty || store.logDiagnostic != nil || store.activeLogStreamID == nil {
+                reload()
+            }
         }
-        .onDisappear { Task { await store.closeLogs() } }
+        .onChange(of: isFollowing) { _, following in
+            guard following else { return }
+            pendingLineCount = 0
+            if hasStarted && store.activeLogStreamID == nil {
+                reload()
+            }
+        }
+        .onChange(of: previous) { _, _ in guard hasStarted else { return }; reload() }
+        .onChange(of: timestamps) { _, _ in guard hasStarted else { return }; reload() }
+        .onChange(of: tailLines) { _, _ in guard hasStarted else { return }; reload() }
+        .onChange(of: sinceSeconds) { _, _ in guard hasStarted else { return }; reload() }
+        .onAppear { commandRouter?.registerLogFilterScope(filterScopeID) }
+        .onChange(of: commandRouter?.logFilterFocusCount ?? 0) { oldValue, newValue in
+            guard newValue != oldValue else { return }
+            filterFieldFocused = true
+        }
+        .sheet(item: $accessCheckPrefill) { prefill in
+            AccessCheckView(initialType: store.selectedResourceType, initialResource: liveResource, prefill: prefill)
+        }
+        .onDisappear {
+            commandRouter?.unregisterLogFilterScope(filterScopeID)
+            Task { await store.closeLogs() }
+        }
     }
 
     private var sinceLabel: String {
@@ -167,6 +270,20 @@ struct LogStreamView: View {
         case .some(21_600): "Last 6h"
         case .some(86_400): "Last day"
         default: "Recent"
+        }
+    }
+
+    private func retry(for diagnostic: OperationalDiagnostic) {
+        if diagnostic.category == .unauthorized {
+            pendingLineCount = 0
+            Task {
+                await store.reloadKubeconfig()
+                if store.connectionState == .ready {
+                    reload()
+                }
+            }
+        } else {
+            reload()
         }
     }
 
@@ -186,7 +303,7 @@ struct LogStreamView: View {
 
     private func openSelectedLogs() async {
         await store.openLogs(
-            for: resource,
+            for: liveResource,
             container: selectedContainer?.name ?? "",
             previous: previous,
             timestamps: timestamps,

@@ -30,11 +30,11 @@ run = "mise run build-app"
 
 [tasks.test-go]
 description = "Run Go unit tests"
-run = "cd Backend && go test ./..."
+run = "cd Backend && go test -p 2 ./..."
 
 [tasks.test-swift]
 description = "Build the app as a Swift smoke test"
-run = "xcodebuild -project K9k.xcodeproj -scheme K9k -configuration Debug -sdk macosx build CODE_SIGNING_ALLOWED=NO"
+run = "xcodebuild -project K9k.xcodeproj -scheme K9k -configuration Debug -sdk macosx -jobs 2 build CODE_SIGNING_ALLOWED=NO"
 
 [tasks.test-benchmark-history]
 description = "Test bounded, local-only benchmark history"
@@ -48,13 +48,25 @@ run = "Scripts/test-core-client-policy.sh"
 description = "Test Retry Now reconciliation of in-flight port-forward reconnects"
 run = "sh Scripts/test-port-forward-retry.sh"
 
+[tasks.test-onboarding-recovery]
+description = "Test first-run kubeconfig onboarding and permission-error recovery"
+run = "Scripts/test-onboarding-recovery.sh"
+
+[tasks.test-macos-ui-harness]
+description = "Test headless macOS SwiftUI views, keyboard palette, and disposable-only isolation"
+run = "Scripts/test-macos-ui-harness.sh"
+
 [tasks.test-workspace-geometry]
 description = "Test native three-column workspace geometry"
 run = "Scripts/check-workspace-geometry.sh"
 
+[tasks.check-tooling]
+description = "Audit installer, packaging, and disposable fixture tooling"
+run = "Scripts/check-tooling.sh"
+
 [tasks.test]
 description = "Run K9k unit tests"
-run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-workspace-geometry && mise run test-swift"
+run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
 
 [tasks.format]
 description = "Format Go sources"
@@ -77,13 +89,17 @@ description = "Build and open K9k"
 run = "mise run build && open DerivedData/Build/Products/Debug/K9k.app"
 
 [tasks."cluster:create"]
-description = "Create an isolated kind test cluster"
-run = "kind create cluster --name k9k-test --config TestCluster/kind.yaml"
+description = "Create an isolated kind test cluster (never touches ~/.kube/config)"
+run = "Scripts/kind-up.sh"
 
 [tasks."cluster:seed"]
-description = "Seed the K9k test cluster"
-run = "kubectl apply -f TestCluster/fixtures.yaml"
+description = "Seed fixtures and least-privilege test personas into the isolated kind cluster"
+run = "Scripts/kind-seed.sh"
+
+[tasks."cluster:smoke"]
+description = "Run isolated helper smoke checks against the disposable kind cluster"
+run = "Scripts/kind-smoke.sh"
 
 [tasks."cluster:destroy"]
-description = "Destroy the isolated kind test cluster"
-run = "kind delete cluster --name k9k-test"
+description = "Destroy the isolated kind test cluster and clean up .local/kind-test"
+run = "Scripts/kind-down.sh"
