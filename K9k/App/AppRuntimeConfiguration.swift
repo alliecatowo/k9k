@@ -185,6 +185,35 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         return false
     }
 
+    /// The real account home from the user database (`getpwuid`), which
+    /// deliberately ignores `$HOME`: isolated fixtures override `HOME`, but an
+    /// inherited `XDG_CONFIG_HOME` may still point at the account's ~/.config.
+    static func accountHomeDirectory() -> String? {
+        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return nil }
+        let path = String(cString: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.isEmpty ? nil : path
+    }
+
+    /// Disposable-only gate for an inherited `XDG_CONFIG_HOME` before it is
+    /// passed to `k9k-core`. Returns `false` for relative paths, an unknown
+    /// account home, or a K9s directory that lexically or via symlinks lies
+    /// inside the real account home. Isolated temporary roots (including the
+    /// `HOME=$iso XDG_CONFIG_HOME=$iso/.config` fixture layout) are permitted.
+    static func isDisposableConfigHomePermitted(_ rawPath: String, accountHome: String? = accountHomeDirectory()) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), let accountHome, !accountHome.isEmpty else { return false }
+        let lexicalCandidate = URL(fileURLWithPath: trimmed).appendingPathComponent("k9s").standardizedFileURL.path
+        let canonicalCandidate = canonicalPath(for: lexicalCandidate)
+        let lexicalHome = URL(fileURLWithPath: accountHome).standardizedFileURL.path
+        let canonicalHome = canonicalPath(for: lexicalHome)
+        for candidate in [lexicalCandidate, canonicalCandidate] {
+            for home in [lexicalHome, canonicalHome] where isWithin(candidate.lowercased(), directory: home.lowercased()) {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func isWithin(_ candidate: String, directory: String) -> Bool {
         candidate == directory || candidate.hasPrefix(directory.hasSuffix("/") ? directory : "\(directory)/")
     }

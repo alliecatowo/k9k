@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -251,6 +253,72 @@ func runCoreSequential(t *testing.T, requests []string) (responses []string, std
 		t.Fatalf("read k9k-core stdout: %v (stderr: %s)", scanErr, stderr)
 	}
 	return responses, stderr, nil
+}
+
+// runCoreDisposableConfigSummary launches the real helper binary in
+// disposable-only mode with an isolated HOME and the given XDG_CONFIG_HOME
+// and returns the decoded config.summary response.
+func runCoreDisposableConfigSummary(t *testing.T, isolatedHome, xdg string) map[string]any {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe)
+	// exec.Cmd keeps the last value for a duplicated key.
+	cmd.Env = append(coreTestEnv(t), "HOME="+isolatedHome, "XDG_CONFIG_HOME="+xdg, "K9K_DISPOSABLE_ONLY=1")
+	cmd.Stdin = strings.NewReader(`{"version":1,"id":"cfg","operation":"config.summary"}` + "\n")
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+	case <-time.After(20 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatal("k9k-core did not exit after stdin closed")
+	}
+	if err != nil {
+		t.Fatalf("k9k-core exited with %v (stderr: %s)", err, errOut.String())
+	}
+	var reply map[string]any
+	line := strings.TrimSpace(strings.SplitN(out.String(), "\n", 2)[0])
+	if err := json.Unmarshal([]byte(line), &reply); err != nil {
+		t.Fatalf("invalid JSON %q: %v", out.String(), err)
+	}
+	return reply
+}
+
+func TestDisposableHelperRefusesInheritedPersonalXDGConfigHome(t *testing.T) {
+	account, err := user.Current()
+	if err != nil || strings.TrimSpace(account.HomeDir) == "" {
+		t.Skipf("account home unavailable: %v", err)
+	}
+	isolatedHome := t.TempDir()
+	// The helper must refuse before reading anything below the real account
+	// home; the test itself never reads or writes there.
+	reply := runCoreDisposableConfigSummary(t, isolatedHome, filepath.Join(account.HomeDir, ".config"))
+	if reply["id"] != "cfg" || reply["error"] == nil || reply["result"] != nil {
+		t.Fatalf("disposable config.summary with personal XDG_CONFIG_HOME = %#v, want config_error", reply)
+	}
+	if errorBody, _ := reply["error"].(map[string]any); errorBody["code"] != "config_error" {
+		t.Fatalf("error = %#v, want config_error", reply["error"])
+	}
+
+	resolvedTemp, _ := filepath.EvalSymlinks(isolatedHome)
+	resolvedAccount, _ := filepath.EvalSymlinks(account.HomeDir)
+	if strings.HasPrefix(resolvedTemp+"/", resolvedAccount+"/") {
+		t.Skip("temporary directory is inside the account home; isolated-fixture check not meaningful here")
+	}
+	reply = runCoreDisposableConfigSummary(t, isolatedHome, filepath.Join(isolatedHome, ".config"))
+	result, _ := reply["result"].(map[string]any)
+	if reply["error"] != nil || result == nil || result["directory"] != filepath.Join(isolatedHome, ".config", "k9s") {
+		t.Fatalf("disposable config.summary with isolated fixture = %#v, want directory under isolated HOME", reply)
+	}
 }
 
 func TestHealthPingWithoutUsableKubeconfig(t *testing.T) {

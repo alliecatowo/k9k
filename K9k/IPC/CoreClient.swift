@@ -130,6 +130,13 @@ final class CoreClient {
             for key in Array(environment.keys) where key.lowercased().hasPrefix("kubectl_") {
                 environment.removeValue(forKey: key)
             }
+            // An inherited XDG_CONFIG_HOME inside the real account home would
+            // make the helper read and rewrite personal ~/.config/k9s files.
+            // Isolated roots (e.g. HOME=$iso XDG_CONFIG_HOME=$iso/.config) pass.
+            if let xdgConfigHome = environment["XDG_CONFIG_HOME"],
+               !AppRuntimeConfiguration.isDisposableConfigHomePermitted(xdgConfigHome) {
+                environment.removeValue(forKey: "XDG_CONFIG_HOME")
+            }
             if let envKubeconfig = environment["KUBECONFIG"], !envKubeconfig.isEmpty {
                 let disposableBoundary = AppRuntimeConfiguration.disposable()
                 if !disposableBoundary.isPathPermitted(envKubeconfig) {

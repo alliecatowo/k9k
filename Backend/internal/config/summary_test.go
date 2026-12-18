@@ -75,7 +75,23 @@ func TestSaveDocumentValidatesAndGuardsConcurrentEdits(t *testing.T) {
 	}
 }
 
+// useOwnedAccountHome replaces the account-home lookup with a temporary
+// directory the test owns, so no assertion depends on (or touches) the host
+// account. It also points HOME at a separate isolated directory, mirroring the
+// fixtures in CI and Scripts/*.sh.
+func useOwnedAccountHome(t *testing.T) (accountHome, isolatedHome string) {
+	t.Helper()
+	accountHome = t.TempDir()
+	isolatedHome = t.TempDir()
+	previous := accountHomeDirectory
+	accountHomeDirectory = func() (string, error) { return accountHome, nil }
+	t.Cleanup(func() { accountHomeDirectory = previous })
+	t.Setenv("HOME", isolatedHome)
+	return accountHome, isolatedHome
+}
+
 func TestDefaultDirectoryRefusesPersonalConfigInDisposableOnlyMode(t *testing.T) {
+	useOwnedAccountHome(t)
 	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
 	t.Setenv("K9S_CONFIG_DIR", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
