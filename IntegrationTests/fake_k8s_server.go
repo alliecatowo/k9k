@@ -30,6 +30,16 @@ func main() {
 		failedOnce[key] = true
 		return true
 	}
+	// The watch-closing persona counts its team-a pod lists and stamps the
+	// count into resourceVersion, so tests can see how often K9k relisted.
+	var watchClosingMu sync.Mutex
+	watchClosingLists := 0
+	nextWatchClosingList := func() int {
+		watchClosingMu.Lock()
+		defer watchClosingMu.Unlock()
+		watchClosingLists++
+		return watchClosingLists
+	}
 
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -46,6 +56,7 @@ func main() {
 		isRestricted := auth == "Bearer restricted-token"
 		isRolloutGetDenied := auth == "Bearer rollout-get-denied-token"
 		isFlaky := strings.HasPrefix(auth, "Bearer flaky-token")
+		isWatchClosing := auth == "Bearer watch-closing-token"
 
 		switch {
 		case r.URL.Path == "/api":
@@ -93,11 +104,22 @@ func main() {
 					writeStatus(w, http.StatusServiceUnavailable, "ServiceUnavailable", "synthetic transient 503 starting pods watch", "", "pods", "")
 					return
 				}
+				if isWatchClosing {
+					// Accept the watch, then end it at once with no events,
+					// like an API server or proxy dropping the stream.
+					w.WriteHeader(http.StatusOK)
+					return
+				}
 				holdWatch(w, r, shutdown)
 				return
 			}
 			if isFlaky && failOnce(auth, "pods-list") {
 				writeStatus(w, http.StatusServiceUnavailable, "ServiceUnavailable", "synthetic transient 503 listing pods", "", "pods", "")
+				return
+			}
+			if isWatchClosing {
+				list := nextWatchClosingList()
+				_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"%d"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"team-a","uid":"pod-uid-1","resourceVersion":"%d","creationTimestamp":"2026-12-16T00:00:00Z"},"status":{"phase":"Running"}}]}`, list, list)
 				return
 			}
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"11"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"team-a","uid":"pod-uid-1","creationTimestamp":"2026-12-16T00:00:00Z"},"status":{"phase":"Running"}}]}`))

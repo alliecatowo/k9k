@@ -924,6 +924,76 @@ struct OnboardingRecoveryTests {
             precondition(roundTripStore.selectedResourceType?.gvr == "apps/v1/deployments" && roundTripStore.selectedNamespace == "team-a", "navigateBack on round-trip store must restore persisted ctx-a Deployment in team-a")
         }
 
+        // 10c. Watch reconnect cap: the fake server ends every watch for this
+        // persona as soon as it starts. K9k must relist at most 3 times, then
+        // stop with an inline watch_closed diagnostic, and a manual Retry must
+        // reset the attempt counter. Pod web-0's resourceVersion is the
+        // server-side count of pod lists for this persona.
+        let watchClosingPath = scratch.appendingPathComponent("watch-closing.yaml")
+        let watchClosingYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: watch-closing
+        clusters:
+          - name: local-fake
+            cluster:
+              server: \(serverURL)
+              insecure-skip-tls-verify: true
+        users:
+          - name: watch-closing-user
+            user:
+              token: watch-closing-token
+        contexts:
+          - name: watch-closing
+            context:
+              cluster: local-fake
+              user: watch-closing-user
+              namespace: team-a
+        """
+        try watchClosingYAML.write(to: watchClosingPath, atomically: true, encoding: .utf8)
+
+        func watchClosingListCount() -> Int? {
+            store.resources.first(where: { $0.name == "web-0" })?.resourceVersion.flatMap { Int($0) }
+        }
+        func isWatchClosedDiagnostic(_ diagnostic: OperationalDiagnostic?) -> Bool {
+            diagnostic?.rawDetail.contains("stopped reconnecting the resource watch") == true
+        }
+        // Backoff is 0.5s + 2s + 4.5s before the cap; allow generous slack.
+        func waitForWatchClosedDiagnostic(_ message: String) async throws {
+            for _ in 0..<400 where !isWatchClosedDiagnostic(store.watchDiagnostic) {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            precondition(
+                isWatchClosedDiagnostic(store.watchDiagnostic),
+                "\(message), got watchDiagnostic=\(String(describing: store.watchDiagnostic)), lists=\(String(describing: watchClosingListCount()))"
+            )
+        }
+
+        await store.reloadKubeconfig(path: watchClosingPath.path)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "watch-closing", "watch-closing.yaml must connect, got \(store.connectionState) / \(String(describing: store.selectedContext?.name))")
+        precondition(store.selectedResourceType?.gvr == "v1/pods" && store.selectedNamespace == "team-a", "watch-closing must land on v1/pods in team-a, got \(String(describing: store.selectedResourceType?.gvr)) / \(store.selectedNamespace)")
+
+        // The automatic load's reconnect chain must end at the cap instead of relisting forever.
+        try await waitForWatchClosedDiagnostic("repeated watch closes must stop reconnecting with a watch_closed diagnostic")
+        precondition(store.watchDiagnostic?.canRetry == true, "watch_closed diagnostic must offer Retry")
+        precondition(store.resourceListDiagnostic == nil && store.errorMessage == nil, "watch_closed must stay inline without list or modal errors")
+
+        // Manual Retry (the banner calls loadResources()) resets the counter: exactly 3 more relists, then the cap again.
+        await store.loadResources()
+        guard let retryList = watchClosingListCount() else {
+            fatalError("expected web-0 with a numeric list count after Retry, got \(store.resources)")
+        }
+        precondition(store.watchDiagnostic == nil, "manual Retry must clear the watch_closed diagnostic")
+        try await waitForWatchClosedDiagnostic("watch reconnects after manual Retry must stop at the cap again")
+        precondition(
+            watchClosingListCount() == retryList + 3,
+            "expected exactly 3 relists after manual Retry (counter reset, then capped), got \(String(describing: watchClosingListCount())) from \(retryList)"
+        )
+        try await Task.sleep(for: .seconds(1))
+        precondition(watchClosingListCount() == retryList + 3, "no relist may follow the cap, got \(String(describing: watchClosingListCount())) from \(retryList)")
+        precondition(isWatchClosedDiagnostic(store.watchDiagnostic), "watch_closed diagnostic must persist after the cap")
+        precondition(store.resources.contains(where: { $0.name == "web-0" }), "capped watch must keep the last listed resources visible")
+
         // 11. Verify disposable-only mode never mutated personal UserDefaults.standard (including ImageScanPreferences)!
         ImageScanPreferences.save(ImageScanConfiguration(executablePath: "/usr/bin/true", argumentTemplate: "{{image}}", reportFormat: .raw))
         precondition(ImageScanPreferences.load().executablePath == "/usr/bin/true", "disposable ImageScanPreferences must round-trip in ephemeral suite")

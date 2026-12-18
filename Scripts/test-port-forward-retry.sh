@@ -4,6 +4,9 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-port-forward-retry.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+mkdir -p "$scratch/home/.config"
+export HOME="$scratch/home"
+export XDG_CONFIG_HOME="$scratch/home/.config"
 
 xcrun swiftc \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
