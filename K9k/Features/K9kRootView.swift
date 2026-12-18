@@ -409,19 +409,20 @@ struct K9kRootView: View {
                 .help("Go to the next resource list")
             Button { Task { await store.loadResources() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Refresh resource list")
+            let namespaceMenu = NamespaceFavoritesMenu(selectedNamespace: store.selectedNamespace, favoriteNamespaces: store.favoriteNamespaces)
             Menu("Namespace") {
-                if store.selectedNamespace != "All Namespaces" {
-                    Button(store.favoriteNamespaces.contains(store.selectedNamespace) ? "Remove Current Favourite" : "Favourite Current Namespace") {
-                        store.toggleFavoriteNamespace(store.selectedNamespace)
-                    }
+                if let toggle = namespaceMenu.toggle {
+                    Button(toggle.title) { store.toggleFavoriteNamespace(toggle.namespace) }
                 }
-                if !store.favoriteNamespaces.isEmpty {
-                    Divider()
-                    ForEach(store.favoriteNamespaces, id: \.self) { namespace in
-                        Button(namespace) { store.selectedNamespace = namespace }
-                    }
+                if namespaceMenu.showsDivider { Divider() }
+                ForEach(namespaceMenu.favorites, id: \.self) { namespace in
+                    Button(namespace) { store.selectedNamespace = namespace }
                 }
             }
+            // Issue #36: never open an empty menu on first launch.
+            .disabled(namespaceMenu.isEmpty)
+            .help(namespaceMenu.help)
+            .accessibilityHint(namespaceMenu.isEmpty ? NamespaceFavoritesMenu.unavailableExplanation : "")
             Button { resourceSelectorsPresented = true } label: { Label("Filter Resources", systemImage: "line.3.horizontal.decrease.circle") }
                 .help("Filter the current Kubernetes resource list with label or field selectors")
             Button { manifestImportPresented = true } label: { Label("Import Manifest", systemImage: "square.and.arrow.down") }
