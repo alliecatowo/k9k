@@ -68,6 +68,9 @@ jobs:
         run: Scripts/test-benchmark-history.sh
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
+      - name: Test disposable preference cleanup on quit
+        timeout-minutes: 3
+        run: sh Scripts/test-disposable-quit-cleanup.sh
       - name: Test port-forward retry and shutdown races
         timeout-minutes: 3
         run: sh Scripts/test-port-forward-retry.sh

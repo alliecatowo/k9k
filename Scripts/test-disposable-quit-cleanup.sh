@@ -26,6 +26,7 @@ xcrun swiftc \
   "$root/K9k/Models/K9sViewColumns.swift" \
   "$root/K9k/Models/ImageScanConfiguration.swift" \
   "$root/K9k/IPC/CoreClient.swift" \
+  "$root/K9k/Services/PortForwardAttemptCoordinator.swift" \
   "$root/K9k/Services/ClusterStore.swift" \
   "$root/IntegrationTests/DisposableQuitCleanupTests.swift" \
   -o "$scratch/disposable-quit-cleanup-tests"
