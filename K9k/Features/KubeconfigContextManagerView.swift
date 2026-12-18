@@ -32,16 +32,65 @@ struct KubeconfigContextManagerView: View {
                 }
                 Spacer()
                 Button("Close") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()
+
+            if let selectionError = store.contextSelectionError, !selectionError.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(selectionError)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { store.contextSelectionError = nil }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                .accessibilityIdentifier("contextManager.selectionError")
+                Divider()
+            } else if store.connectionState != .ready, let diagnostic = store.connectionDiagnostic {
+                let guidance = OperationalDiagnosticPresentation.conciseGuidance(for: diagnostic)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(diagnostic.title)
+                            .font(.caption.weight(.semibold))
+                        if !guidance.isEmpty, guidance.caseInsensitiveCompare(diagnostic.title) != .orderedSame {
+                            Text(guidance)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                .accessibilityIdentifier("contextManager.connectionDiagnostic")
+                Divider()
+            }
 
             HSplitView {
                 List(store.contexts, selection: $selectedContextID) { context in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text(context.name).fontWeight(context.active ? .semibold : .regular)
-                            if context.active { Text("Active").font(.caption).foregroundStyle(.green) }
+                            Text(context.name).fontWeight(isConnectedActive(context) ? .semibold : .regular)
+                            if isConnectedActive(context) {
+                                Text("Active").font(.caption).foregroundStyle(.green)
+                            } else if isInvalidCurrent(context) {
+                                Text(isDisposablePolicyBlocked ? "Blocked" : "Invalid").font(.caption).foregroundStyle(.orange)
+                            }
                         }
                         Text("Cluster: \(context.cluster) · User: \(context.user)")
                             .font(.caption)
@@ -58,10 +107,29 @@ struct KubeconfigContextManagerView: View {
                                 LabeledContent("Cluster", value: context.cluster)
                                 LabeledContent("User", value: context.user)
                                 LabeledContent("Default namespace", value: context.namespace?.isEmpty == false ? context.namespace! : "Kubernetes default")
+                                HStack(spacing: 8) {
+                                    Button(isConnectedActive(context) ? "Connected" : "Use Context") {
+                                        Task {
+                                            isWorking = true
+                                            defer { isWorking = false }
+                                            await store.selectContext(context)
+                                            if store.connectionState == .ready, store.selectedContext?.id == context.id {
+                                                isPresented = false
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(isWorking || store.isSelectingContext || isConnectedActive(context))
+                                    if store.isReadOnly {
+                                        Text("Switching contexts remains available in Read-only Mode.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                             Section("Reference relationships") {
                                 KubeconfigReferenceGraph(inspection: inspection, isLoading: isInspecting) {
-                                    refreshInspection()
+                                    Task { await refreshInspection(for: context) }
                                 }
                             }
                             Section("Rename") {
@@ -107,7 +175,9 @@ struct KubeconfigContextManagerView: View {
             copiedContextNamespace = selectedContext?.namespace ?? ""
             inspection = nil
         }
-        .task(id: selectedContextID) { refreshInspection() }
+        .task(id: selectedContextID) {
+            await refreshInspection(for: selectedContext)
+        }
         .confirmationDialog("Rename kubeconfig context?", isPresented: $confirmRename, titleVisibility: .visible) {
             Button("Rename") { rename() }
         } message: {
@@ -125,22 +195,40 @@ struct KubeconfigContextManagerView: View {
         }
     }
 
+    private var isDisposablePolicyBlocked: Bool {
+        store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true
+    }
+
+    private func isConnectedActive(_ context: KubeContext) -> Bool {
+        store.connectionState == .ready && store.selectedContext?.id == context.id
+    }
+
+    private func isInvalidCurrent(_ context: KubeContext) -> Bool {
+        store.connectionState == .invalidContext && store.kubeconfigStatus?.currentContext == context.name
+    }
+
     private func selectInitialContext() {
-        selectedContextID = store.selectedContext?.id ?? store.contexts.first?.id
+        let currentContextID = store.kubeconfigStatus?.currentContext.flatMap { name in
+            store.contexts.first(where: { $0.name == name })?.id
+        }
+        selectedContextID = store.selectedContext?.id ?? currentContextID ?? store.contexts.first?.id
         renamedContext = selectedContext?.name ?? ""
         copiedContextNamespace = selectedContext?.namespace ?? ""
     }
 
-    private func refreshInspection() {
-        guard let context = selectedContext else {
+    private func refreshInspection(for context: KubeContext?) async {
+        guard let context else {
             inspection = nil
+            isInspecting = false
             return
         }
         isInspecting = true
-        Task {
-            defer { isInspecting = false }
-            inspection = await store.inspectKubeconfigContext(context)
+        defer {
+            if selectedContextID == context.id { isInspecting = false }
         }
+        let result = await store.inspectKubeconfigContext(context)
+        guard !Task.isCancelled, selectedContextID == context.id else { return }
+        inspection = result
     }
 
     private func rename() {

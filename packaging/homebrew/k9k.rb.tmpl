@@ -17,17 +17,6 @@ cask "k9k" do
 
   app "K9k.app"
 
-  # K9k is ad-hoc signed but not notarized (no paid Apple Developer Program
-  # account behind it yet). Casks quarantine installed apps, so Gatekeeper would
-  # block first launch. Clear the flag for K9k.app only.
-  # TODO(notarization): once releases are notarized and stapled, delete this
-  # postflight block and the caveat below.
-  postflight_steps do
-    run "/usr/bin/xattr",
-        args:           ["-dr", "com.apple.quarantine", "{{appdir}}/K9k.app"],
-        writable_paths: ["{{appdir}}/K9k.app"]
-  end
-
   zap trash: [
     "~/Library/Application Support/K9k",
     "~/Library/Caches/com.k9k.app",
@@ -36,11 +25,10 @@ cask "k9k" do
   ]
 
   caveats <<~EOS
-    K9k is ad-hoc signed but not notarized by Apple. This cask clears the
-    com.apple.quarantine flag on #{appdir}/K9k.app so Gatekeeper does not block
-    first launch with "Apple could not verify K9k is free of malware".
-    To see that warning and decide yourself, install from the zip on the
-    Releases page instead:
-      https://github.com/alliecatowo/k9k/releases
+    Until distribution signing credentials are configured, K9k release builds
+    are ad-hoc signed only — they are not Developer ID signed and not notarized
+    by Apple. Do not bypass macOS Gatekeeper or quarantine protections; build
+    and verify locally from source (see Docs/LOCAL_PREVIEW_DEMO.md) until
+    Developer ID signing and notarization are enabled.
   EOS
 end

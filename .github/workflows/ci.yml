@@ -27,7 +27,20 @@ jobs:
         run: Scripts/check-go-format.sh
       - name: Test with race detector
         working-directory: Backend
-        run: go test -race ./...
+        run: |
+          gopath=$(go env GOPATH)
+          gomodcache=$(go env GOMODCACHE)
+          gocache=$(go env GOCACHE)
+          iso=$(mktemp -d)
+          cleanup() {
+            chmod -R u+w "$iso" 2>/dev/null || true
+            rm -rf "$iso"
+          }
+          trap cleanup EXIT HUP INT TERM
+          mkdir -p "$iso/.config"
+          HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
+            GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" \
+            go test -p 2 -race ./...
       - name: Vet
         working-directory: Backend
         run: go vet ./...
@@ -55,12 +68,35 @@ jobs:
         run: Scripts/test-benchmark-history.sh
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
+      - name: Test disposable preference cleanup on quit
+        timeout-minutes: 3
+        run: sh Scripts/test-disposable-quit-cleanup.sh
+      - name: Test port-forward retry and shutdown races
+        timeout-minutes: 3
+        run: sh Scripts/test-port-forward-retry.sh
+      - name: Test onboarding and permission-error recovery
+        env:
+          K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
+        run: Scripts/test-onboarding-recovery.sh
+      - name: Test macOS SwiftUI and AppKit UI harness
+        env:
+          K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
+          K9K_GO_JOBS: "1"
+        run: ./Scripts/test-macos-ui-harness.sh
       - name: Test workspace geometry
         run: Scripts/check-workspace-geometry.sh
+      - name: Audit installer and fixture tooling
+        run: Scripts/check-tooling.sh
       - name: Verify bundled helper
         run: |
+          iso=$(mktemp -d)
+          trap 'rm -rf "$iso"' EXIT
           test -x DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
-          printf '%s\n' '{"version":1,"id":"ci-health","operation":"health.ping"}' \
-            | DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core \
-            | grep '"status":"ok"'
+          printf '%s\n%s\n' \
+            '{"version":1,"id":"ci-health","operation":"health.ping"}' \
+            '{"version":1,"id":"ci-status","operation":"kubeconfig.status"}' \
+            | env HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
+                DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core serve > "$iso/out.jsonl"
+          grep -q '"status":"ok"' "$iso/out.jsonl"
+          grep -q '"state":"missing"' "$iso/out.jsonl"
           codesign --verify --deep --strict DerivedData/Build/Products/Debug/K9k.app

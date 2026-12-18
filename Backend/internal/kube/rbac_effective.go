@@ -30,7 +30,7 @@ func (c *Cluster) EffectiveRBAC(ctx context.Context, request api.EffectiveRBACRe
 	typed := c.typed
 	c.mu.RUnlock()
 	if typed == nil {
-		return api.EffectiveRBACAnalysis{}, fmt.Errorf("no usable Kubernetes context is selected")
+		return api.EffectiveRBACAnalysis{}, api.ErrNoActiveContext
 	}
 
 	analysis := api.EffectiveRBACAnalysis{

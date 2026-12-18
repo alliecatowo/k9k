@@ -1,0 +1,101 @@
+# Least-privilege synthetic RBAC personas inside the disposable k9k-fixtures
+# namespace for verifying permission-error recovery across context/namespace,
+# inspector, logs, and rollout workflows. Zero cluster-admin bindings.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k9k-ns-scoped
+  namespace: k9k-fixtures
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k9k-ns-scoped-role
+  namespace: k9k-fixtures
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k9k-ns-scoped-binding
+  namespace: k9k-fixtures
+subjects:
+  - kind: ServiceAccount
+    name: k9k-ns-scoped
+    namespace: k9k-fixtures
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k9k-ns-scoped-role
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k9k-logs-denied
+  namespace: k9k-fixtures
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k9k-logs-denied-role
+  namespace: k9k-fixtures
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets", "controllerrevisions"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k9k-logs-denied-binding
+  namespace: k9k-fixtures
+subjects:
+  - kind: ServiceAccount
+    name: k9k-logs-denied
+    namespace: k9k-fixtures
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k9k-logs-denied-role
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k9k-rollout-readonly
+  namespace: k9k-fixtures
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k9k-rollout-readonly-role
+  namespace: k9k-fixtures
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets", "controllerrevisions"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k9k-rollout-readonly-binding
+  namespace: k9k-fixtures
+subjects:
+  - kind: ServiceAccount
+    name: k9k-rollout-readonly
+    namespace: k9k-fixtures
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k9k-rollout-readonly-role

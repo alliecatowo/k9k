@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -38,6 +40,9 @@ func LoadDocument(directory, name string) (Document, error) {
 		}
 	}
 	path := filepath.Join(filepath.Clean(directory), name+".yaml")
+	if err := checkDisposablePath(path); err != nil {
+		return Document{}, err
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return document(name, path, false, nil), nil
@@ -131,10 +136,114 @@ type Summary struct {
 	Jumps     []Jump                `json:"jumps"`
 }
 
+func disposableOnly() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("K9K_DISPOSABLE_ONLY")))
+	return value == "1" || value == "true" || value == "yes"
+}
+
+// accountHomeDirectory reports the real account home from the operating
+// system's user database. It deliberately ignores $HOME: isolated fixtures set
+// HOME to a temporary directory, and an inherited XDG_CONFIG_HOME may still
+// point at the real account's ~/.config. Tests replace it with an owned
+// temporary directory so they never depend on the host account.
+var accountHomeDirectory = func() (string, error) {
+	current, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(current.HomeDir) == "" {
+		return "", errors.New("account home directory is empty")
+	}
+	return current.HomeDir, nil
+}
+
+// resolveExisting resolves symlinks in the longest existing prefix of path and
+// re-appends any components that do not exist yet. A dangling symlink is
+// followed to its (not yet existing) target rather than skipped.
+func resolveExisting(path string) string {
+	return resolveExistingDepth(path, 0)
+}
+
+func resolveExistingDepth(path string, depth int) string {
+	cursor := filepath.Clean(path)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cursor); err == nil {
+			return filepath.Join(append([]string{resolved}, tail...)...)
+		}
+		if info, err := os.Lstat(cursor); err == nil && info.Mode()&os.ModeSymlink != 0 && depth < 40 {
+			if target, err := os.Readlink(cursor); err == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cursor), target)
+				}
+				return resolveExistingDepth(filepath.Join(append([]string{target}, tail...)...), depth+1)
+			}
+		}
+		parent := filepath.Dir(cursor)
+		if parent == cursor {
+			return filepath.Clean(path)
+		}
+		tail = append([]string{filepath.Base(cursor)}, tail...)
+		cursor = parent
+	}
+}
+
+func pathWithin(candidate, directory string) bool {
+	if runtime.GOOS == "darwin" {
+		// The default APFS volume is case-insensitive.
+		candidate, directory = strings.ToLower(candidate), strings.ToLower(directory)
+	}
+	if candidate == directory {
+		return true
+	}
+	return strings.HasPrefix(candidate, strings.TrimSuffix(directory, string(filepath.Separator))+string(filepath.Separator))
+}
+
+// checkDisposablePath rejects, only under K9K_DISPOSABLE_ONLY, any K9s
+// configuration path that lexically or through symlinks lies inside the real
+// account home. Ordinary mode is unaffected.
+func checkDisposablePath(path string) error {
+	if !disposableOnly() {
+		return nil
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("disposable-only mode requires an absolute K9s configuration path, got %q", path)
+	}
+	home, err := accountHomeDirectory()
+	if err != nil {
+		return fmt.Errorf("disposable-only mode cannot verify K9s configuration isolation: %w", err)
+	}
+	homes := []string{filepath.Clean(home), resolveExisting(home)}
+	candidates := []string{filepath.Clean(path), resolveExisting(path)}
+	for _, candidate := range candidates {
+		for _, protected := range homes {
+			if pathWithin(candidate, protected) {
+				return fmt.Errorf("disposable-only mode refuses K9s configuration %q inside the personal home directory", path)
+			}
+		}
+	}
+	return nil
+}
+
 // DefaultDirectory resolves the K9s configuration directory without reading
 // any configuration. K9S_CONFIG_DIR matches K9s' explicit override; otherwise
-// K9s follows XDG_CONFIG_HOME and finally ~/.config/k9s.
+// K9s follows XDG_CONFIG_HOME and finally ~/.config/k9s. Under
+// K9K_DISPOSABLE_ONLY=1, K9k never reads K9S_CONFIG_DIR, never falls back to
+// the user's real ~/.config/k9s when XDG_CONFIG_HOME is unset, and refuses an
+// XDG_CONFIG_HOME that is relative or lies (lexically or via symlinks) inside
+// the real account home.
 func DefaultDirectory() (string, error) {
+	if disposableOnly() {
+		base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+		if base == "" {
+			return "", errors.New("disposable-only mode disables reading personal ~/.config/k9s without an isolated XDG_CONFIG_HOME")
+		}
+		directory := filepath.Join(filepath.Clean(base), "k9s")
+		if err := checkDisposablePath(directory); err != nil {
+			return "", err
+		}
+		return directory, nil
+	}
 	if directory := strings.TrimSpace(os.Getenv("K9S_CONFIG_DIR")); directory != "" {
 		return filepath.Clean(directory), nil
 	}
@@ -160,6 +269,9 @@ func LoadSummary(directory string) (Summary, error) {
 		}
 	}
 	directory = filepath.Clean(directory)
+	if err := checkDisposablePath(directory); err != nil {
+		return Summary{}, err
+	}
 
 	summary := Summary{
 		Directory: directory,
@@ -213,6 +325,10 @@ func LoadSummary(directory string) (Summary, error) {
 
 func fileStatus(directory, name string) FileStatus {
 	path := filepath.Join(directory, name)
+	if err := checkDisposablePath(path); err != nil {
+		// A file symlinked into the personal home is reported, never read.
+		return FileStatus{Path: path, Error: err.Error()}
+	}
 	_, err := os.Stat(path)
 	if err == nil {
 		return FileStatus{Path: path, Present: true}

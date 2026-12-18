@@ -208,7 +208,8 @@ struct PortForwardRetryTests {
     @MainActor
     static func clusterStoreStopByStableIDCancelsLatestStreamAfterReconnectCommit(root: URL) async throws {
         let fixture = try Fixture(root: root, name: "store-stop-after-commit", plan: ["0.01 okwatch", "0.01 okgated"])
-        let store = ClusterStore()
+        let store = makeIsolatedStore()
+        defer { store.shutdown() }
         guard let opened = await store.openPortForward(for: fixturePod(), remotePort: 8080, localPort: 18080) else {
             preconditionFailure("expected initial port forward to open, error=\(store.errorMessage ?? "nil")")
         }
@@ -249,7 +250,8 @@ struct PortForwardRetryTests {
     @MainActor
     static func clusterStoreStopByStableIDDiscardsInFlightReconnect(root: URL, outcome: String) async throws {
         let fixture = try Fixture(root: root, name: "store-stop-inflight-\(outcome)", plan: ["0.01 okwatch", "0.01 \(outcome)"])
-        let store = ClusterStore()
+        let store = makeIsolatedStore()
+        defer { store.shutdown() }
         guard let opened = await store.openPortForward(for: fixturePod(), remotePort: 8080, localPort: 18080) else {
             preconditionFailure("expected initial port forward to open, error=\(store.errorMessage ?? "nil")")
         }
@@ -287,6 +289,20 @@ struct PortForwardRetryTests {
         precondition(store.activePortForwards.isEmpty, "a stopped forward must not re-appear after late settlement")
         precondition(store.errorMessage == nil, "unexpected store error: \(store.errorMessage ?? "")")
         fixture.expectLiveStreams([])
+    }
+
+    /// A store on an ephemeral disposable defaults suite with a clean,
+    /// writable starting state, so the host's saved K9k preferences
+    /// (`k9k.selectedNamespace`, `k9k.readOnly`) never leak into these
+    /// scenarios or become the process's active preferences.
+    @MainActor
+    private static func makeIsolatedStore() -> ClusterStore {
+        let configuration = AppRuntimeConfiguration.disposable(initialReadOnly: false)
+        let store = ClusterStore(configuration: configuration)
+        precondition(store.isDisposableOnly, "port-forward scenarios must run in a disposable-only store")
+        precondition(AppRuntimeConfiguration.activePreferences !== UserDefaults.standard, "active preferences must not be UserDefaults.standard")
+        precondition(store.selectedNamespace == "All Namespaces" && !store.isReadOnly, "isolated store must start from clean defaults")
+        return store
     }
 
     private static func fixturePod() -> ResourceSummary {

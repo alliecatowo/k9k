@@ -44,6 +44,7 @@ struct EffectiveRBACView: View {
                 }
                 Spacer()
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             .padding()
             Divider()

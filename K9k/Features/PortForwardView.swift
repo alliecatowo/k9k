@@ -60,6 +60,7 @@ struct PortForwardView: View {
                 .formStyle(.grouped)
                 HStack {
                     Button("Cancel") { isPresented = false }
+                        .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("Start Forward") { start() }
                         .keyboardShortcut(.defaultAction)

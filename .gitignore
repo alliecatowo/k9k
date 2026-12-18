@@ -1,6 +1,9 @@
 .DS_Store
 .build/
+.local/
 DerivedData/
+DerivedData-release/
+dist/
 .mise/
 .vendor/
 Backend/bin/

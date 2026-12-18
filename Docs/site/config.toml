@@ -5,8 +5,5 @@ compile_sass = false
 build_search_index = false
 generate_feeds = false
 
-[markdown]
-highlight_code = false
-
 [extra]
 repo = "https://github.com/alliecatowo/k9k"
