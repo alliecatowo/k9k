@@ -265,6 +265,8 @@ func TestRollbackDeploymentRejectsCurrentRevisionAtZeroReplicas(t *testing.T) {
 	cluster := &Cluster{typed: typed}
 	if _, err := cluster.RollbackDeployment(context.Background(), api.DeploymentRollbackRequest{Namespace: "demo", ReplicaSet: "web-current", ExpectedRSUID: "rs-uid"}); err == nil {
 		t.Fatal("current revision at zero replicas was accepted")
+	} else if want := `cannot roll back to current revision "4" of ReplicaSet "web-current"`; err.Error() != want {
+		t.Fatalf("RollbackDeployment error = %q, want %q", err.Error(), want)
 	}
 	got, err := typed.AppsV1().Deployments("demo").Get(context.Background(), "web", metav1.GetOptions{})
 	if err != nil {
