@@ -250,6 +250,33 @@ func TestRollbackDeploymentRejectsActiveOrStaleReplicaSet(t *testing.T) {
 	}
 }
 
+func TestRollbackDeploymentRejectsCurrentRevisionAtZeroReplicas(t *testing.T) {
+	controller := true
+	const revisionKey = "deployment.kubernetes.io/revision"
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-current", Namespace: "demo", UID: types.UID("rs-uid"), Annotations: map[string]string{revisionKey: "4"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", Controller: &controller}}},
+		Spec:       appsv1.ReplicaSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.27"}}}}},
+	}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo", Annotations: map[string]string{revisionKey: "4"}},
+		Spec:       appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:new"}}}}},
+	}
+	typed := fake.NewSimpleClientset(replicaSet, deployment)
+	cluster := &Cluster{typed: typed}
+	if _, err := cluster.RollbackDeployment(context.Background(), api.DeploymentRollbackRequest{Namespace: "demo", ReplicaSet: "web-current", ExpectedRSUID: "rs-uid"}); err == nil {
+		t.Fatal("current revision at zero replicas was accepted")
+	} else if want := `cannot roll back to current revision "4" of ReplicaSet "web-current"`; err.Error() != want {
+		t.Fatalf("RollbackDeployment error = %q, want %q", err.Error(), want)
+	}
+	got, err := typed.AppsV1().Deployments("demo").Get(context.Background(), "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image := got.Spec.Template.Spec.Containers[0].Image; image != "nginx:new" {
+		t.Errorf("deployment template was modified: image = %q", image)
+	}
+}
+
 func TestRolloutHistoryReturnsOnlyBoundedDeploymentOwnedReplicaSets(t *testing.T) {
 	controller := true
 	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
@@ -275,6 +302,40 @@ func TestRolloutHistoryReturnsOnlyBoundedDeploymentOwnedReplicaSets(t *testing.T
 	}
 	if _, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "demo", Name: "web", ExpectedUID: "stale"}); err == nil {
 		t.Fatal("stale workload UID was accepted")
+	}
+}
+
+func TestRolloutHistoryExcludesCurrentRevisionAtZeroReplicas(t *testing.T) {
+	controller := true
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: "web", Namespace: "demo", UID: types.UID("deployment-uid"), Annotations: map[string]string{"deployment.kubernetes.io/revision": "4"},
+	}}
+	owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: deployment.UID, Controller: &controller}
+	template := appsv1.ReplicaSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx"}}}}}
+	newRS := func(name, revision string) *appsv1.ReplicaSet {
+		annotations := map[string]string{}
+		if revision != "" {
+			annotations["deployment.kubernetes.io/revision"] = revision
+		}
+		return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "demo", UID: types.UID(name), Annotations: annotations, OwnerReferences: []metav1.OwnerReference{owner}}, Spec: template}
+	}
+	cluster := &Cluster{typed: fake.NewSimpleClientset(deployment, newRS("web-current", "4"), newRS("web-old", "3"), newRS("web-unannotated", ""))}
+	history, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "demo", Name: "web", ExpectedUID: "deployment-uid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, revision := range history.Revisions {
+		got[revision.Name] = revision.RollbackEligible
+	}
+	want := map[string]bool{"web-current": false, "web-old": true, "web-unannotated": true}
+	if len(got) != len(want) {
+		t.Fatalf("revisions = %#v", history.Revisions)
+	}
+	for name, eligible := range want {
+		if got[name] != eligible {
+			t.Errorf("%s RollbackEligible = %v, want %v", name, got[name], eligible)
+		}
 	}
 }
 

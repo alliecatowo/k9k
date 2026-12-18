@@ -554,6 +554,8 @@ func (c *Cluster) deploymentRolloutHistory(ctx context.Context, typed kubernetes
 			}
 			revision := item.Annotations["deployment.kubernetes.io/revision"]
 			active := item.Status.Replicas > 0
+			// The live revision is never a rollback target, even scaled to zero or mid-rollout.
+			isCurrent := revision != "" && revision == history.CurrentRevision
 			status := "Inactive"
 			if active {
 				status = "Active"
@@ -561,7 +563,7 @@ func (c *Cluster) deploymentRolloutHistory(ctx context.Context, typed kubernetes
 			history.Revisions = append(history.Revisions, api.RolloutRevision{
 				Kind: "ReplicaSet", Name: item.Name, UID: string(item.UID), Revision: revision,
 				CreatedAt: item.CreationTimestamp.Time, Age: humanDuration(item.CreationTimestamp.Time), Status: status, Active: active,
-				RollbackEligible: !active && item.Spec.Template.Spec.Containers != nil,
+				RollbackEligible: !active && !isCurrent && item.Spec.Template.Spec.Containers != nil,
 			})
 			if len(history.Revisions) >= maxRolloutHistoryItems {
 				history.Truncated = true
@@ -1190,6 +1192,9 @@ func (c *Cluster) RollbackDeployment(ctx context.Context, request api.Deployment
 	deployment, err := typed.AppsV1().Deployments(request.Namespace).Get(ctx, deploymentName, metav1.GetOptions{})
 	if err != nil {
 		return api.DeploymentRollbackResult{}, err
+	}
+	if revision := replicaSet.Annotations["deployment.kubernetes.io/revision"]; revision != "" && revision == deployment.Annotations["deployment.kubernetes.io/revision"] {
+		return api.DeploymentRollbackResult{}, fmt.Errorf("cannot roll back to current revision %q of ReplicaSet %q", revision, request.ReplicaSet)
 	}
 	deployment.Spec.Template = *replicaSet.Spec.Template.DeepCopy()
 	if _, err := typed.AppsV1().Deployments(request.Namespace).Update(ctx, deployment, metav1.UpdateOptions{}); err != nil {
