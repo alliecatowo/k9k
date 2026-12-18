@@ -994,6 +994,97 @@ struct OnboardingRecoveryTests {
         precondition(isWatchClosedDiagnostic(store.watchDiagnostic), "watch_closed diagnostic must persist after the cap")
         precondition(store.resources.contains(where: { $0.name == "web-0" }), "capped watch must keep the last listed resources visible")
 
+        // 10d. Log streams superseded, closed or abandoned while logs.open is
+        // still pending must not stay open in the helper. The fake server
+        // delays follow=true log headers by 1s, holds the body until the
+        // client disconnects, and stamps the number it is holding into web-0's
+        // resourceVersion.
+        let logFollowPath = scratch.appendingPathComponent("log-follow.yaml")
+        let logFollowYAML = """
+        apiVersion: v1
+        kind: Config
+        current-context: log-follow
+        clusters:
+          - name: local-fake
+            cluster:
+              server: \(serverURL)
+              insecure-skip-tls-verify: true
+        users:
+          - name: log-follow-user
+            user:
+              token: log-follow-token
+        contexts:
+          - name: log-follow
+            context:
+              cluster: local-fake
+              user: log-follow-user
+              namespace: team-a
+        """
+        try logFollowYAML.write(to: logFollowPath, atomically: true, encoding: .utf8)
+
+        await store.reloadKubeconfig(path: logFollowPath.path)
+        precondition(store.connectionState == .ready && store.selectedContext?.name == "log-follow", "log-follow.yaml must connect, got \(store.connectionState) / \(String(describing: store.selectedContext?.name))")
+        store.selectedNamespace = "team-a"
+        await store.loadResources()
+        guard let logFollowPod = store.resources.first(where: { $0.name == "web-0" }) else {
+            fatalError("expected pod web-0 on log-follow persona, got \(store.resources)")
+        }
+
+        func heldLogFollowStreams() async -> Int? {
+            await store.loadResources()
+            return store.resources.first(where: { $0.name == "web-0" })?.resourceVersion.flatMap { Int($0) }
+        }
+        func waitForHeldLogFollowStreams(_ expected: Int, _ message: String) async throws {
+            var held = await heldLogFollowStreams()
+            for _ in 0..<60 where held != expected {
+                try await Task.sleep(for: .milliseconds(50))
+                held = await heldLogFollowStreams()
+            }
+            precondition(held == expected, "\(message), got \(String(describing: held)) held follow log streams")
+        }
+        // Starts a follow open and returns once its logs.open is pending in the helper.
+        func startPendingFollowOpen() async throws -> (task: Task<Void, Never>, streamID: String) {
+            let earlierStreamID = store.activeLogStreamID
+            let task = Task { @MainActor in
+                await store.openLogs(for: logFollowPod, container: "web", follow: true)
+            }
+            for _ in 0..<200 where store.activeLogStreamID == nil || store.activeLogStreamID == earlierStreamID {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard let streamID = store.activeLogStreamID, streamID != earlierStreamID else {
+                fatalError("follow openLogs never recorded a pending stream ID")
+            }
+            // Well inside the fake server's 1s header delay.
+            try await Task.sleep(for: .milliseconds(100))
+            precondition(store.isLoadingLogs && store.activeLogStreamID == streamID, "follow logs.open must still be pending")
+            return (task, streamID)
+        }
+        try await waitForHeldLogFollowStreams(0, "log-follow persona must start with no held log streams")
+
+        // Caller cancellation drops CoreClient's continuation, but the helper
+        // still opens the stream; K9k must cancel it once the open settles.
+        let abandoned = try await startPendingFollowOpen()
+        abandoned.task.cancel()
+        await abandoned.task.value
+        precondition(store.activeLogStreamID == nil && !store.isLoadingLogs && store.logDiagnostic == nil, "a cancelled openLogs must leave no active log state or diagnostic")
+        try await waitForHeldLogFollowStreams(0, "a cancelled pending log open must not leave a helper stream following the pod")
+
+        // Superseding a pending open (container/option switch) keeps only the newest stream.
+        let superseded = try await startPendingFollowOpen()
+        await store.openLogs(for: logFollowPod, container: "web", follow: true)
+        await superseded.task.value
+        let currentLogStreamID = store.activeLogStreamID
+        precondition(currentLogStreamID != nil && currentLogStreamID != superseded.streamID && !store.isLoadingLogs && store.logDiagnostic == nil, "the newer follow open must own the log view")
+        try await waitForHeldLogFollowStreams(1, "a superseded pending log open must leave only the current helper stream")
+        precondition(store.activeLogStreamID == currentLogStreamID, "settling the superseded open must not disturb the current stream")
+
+        // Closing the view while a newer open is pending releases everything.
+        let closedWhilePending = try await startPendingFollowOpen()
+        await store.closeLogs()
+        await closedWhilePending.task.value
+        precondition(store.activeLogStreamID == nil && !store.isLoadingLogs, "closeLogs during a pending open must leave no active log stream")
+        try await waitForHeldLogFollowStreams(0, "closeLogs during a pending open must not leave helper log streams open")
+
         // 11. Verify disposable-only mode never mutated personal UserDefaults.standard (including ImageScanPreferences)!
         ImageScanPreferences.save(ImageScanConfiguration(executablePath: "/usr/bin/true", argumentTemplate: "{{image}}", reportFormat: .raw))
         precondition(ImageScanPreferences.load().executablePath == "/usr/bin/true", "disposable ImageScanPreferences must round-trip in ephemeral suite")

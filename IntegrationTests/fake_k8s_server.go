@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 func main() {
@@ -40,6 +41,17 @@ func main() {
 		watchClosingLists++
 		return watchClosingLists
 	}
+	// The log-follow persona holds follow=true log requests open until the
+	// client disconnects and stamps the number currently held into its team-a
+	// pod list resourceVersion, so tests can detect leaked helper log streams.
+	var logFollowMu sync.Mutex
+	logFollowOpen := 0
+	adjustLogFollowOpen := func(delta int) int {
+		logFollowMu.Lock()
+		defer logFollowMu.Unlock()
+		logFollowOpen += delta
+		return logFollowOpen
+	}
 
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -57,6 +69,7 @@ func main() {
 		isRolloutGetDenied := auth == "Bearer rollout-get-denied-token"
 		isFlaky := strings.HasPrefix(auth, "Bearer flaky-token")
 		isWatchClosing := auth == "Bearer watch-closing-token"
+		isLogFollow := auth == "Bearer log-follow-token"
 
 		switch {
 		case r.URL.Path == "/api":
@@ -122,6 +135,11 @@ func main() {
 				_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"%d"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"team-a","uid":"pod-uid-1","resourceVersion":"%d","creationTimestamp":"2026-12-16T00:00:00Z"},"status":{"phase":"Running"}}]}`, list, list)
 				return
 			}
+			if isLogFollow {
+				held := adjustLogFollowOpen(0)
+				_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"11"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"team-a","uid":"pod-uid-1","resourceVersion":"%d","creationTimestamp":"2026-12-16T00:00:00Z"},"status":{"phase":"Running"}}]}`, held)
+				return
+			}
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"11"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"team-a","uid":"pod-uid-1","creationTimestamp":"2026-12-16T00:00:00Z"},"status":{"phase":"Running"}}]}`))
 
 		case r.URL.Path == "/api/v1/namespaces/team-a/pods/web-0":
@@ -150,6 +168,30 @@ func main() {
 			}
 			if isFlaky && failOnce(auth, "logs") {
 				writeStatus(w, http.StatusServiceUnavailable, "ServiceUnavailable", "synthetic transient 503 opening pod logs", "", "pods", "web-0")
+				return
+			}
+			if isLogFollow && r.URL.Query().Get("follow") == "true" {
+				// Delay the response headers so the helper's logs.open is
+				// still pending while the client supersedes or abandons it.
+				select {
+				case <-time.After(time.Second):
+				case <-r.Context().Done():
+					return
+				case <-shutdown:
+					return
+				}
+				adjustLogFollowOpen(1)
+				defer adjustLogFollowOpen(-1)
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("2026-12-16T00:00:01Z web ready\n"))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-shutdown:
+				}
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain")

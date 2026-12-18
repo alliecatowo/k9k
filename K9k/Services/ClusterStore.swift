@@ -2846,22 +2846,43 @@ final class ClusterStore {
         guard generation == logGeneration, ctxGeneration == contextGeneration else { return }
         let streamID = UUID().uuidString
         activeLogStreamID = streamID
-        do {
-            var parameters: [String: JSONValue] = [
-                "streamID": .string(streamID), "namespace": .string(namespace), "pod": .string(resource.name), "container": .string(container), "previous": .bool(previous), "follow": .bool(follow), "timestamps": .bool(timestamps), "tailLines": .number(Double(tailLines)),
-            ]
-            if let sinceSeconds { parameters["sinceSeconds"] = .number(Double(sinceSeconds)) }
-            _ = try await client.request("logs.open", parameters: .object(parameters))
-            if generation == logGeneration, activeLogStreamID == streamID { isLoadingLogs = false }
-        } catch is CancellationError {
-            if generation == logGeneration, activeLogStreamID == streamID {
+        var parameters: [String: JSONValue] = [
+            "streamID": .string(streamID), "namespace": .string(namespace), "pod": .string(resource.name), "container": .string(container), "previous": .bool(previous), "follow": .bool(follow), "timestamps": .bool(timestamps), "tailLines": .number(Double(tailLines)),
+        ]
+        if let sinceSeconds { parameters["sinceSeconds"] = .number(Double(sinceSeconds)) }
+
+        // The helper dispatches requests concurrently, so a `stream.cancel`
+        // sent while this open is still pending (by a newer openLogs, closeLogs
+        // or a context change) can run before the stream is registered and do
+        // nothing. Cancelling the caller only drops CoreClient's continuation;
+        // the helper still registers and follows the pod. Like
+        // PortForwardAttemptCoordinator, always let the open settle in an
+        // unstructured task, then cancel the stream if it no longer owns the
+        // log view.
+        let client = self.client
+        let openParameters = JSONValue.object(parameters)
+        let result = await Task { @MainActor in
+            try await client.request("logs.open", parameters: openParameters)
+        }.result
+        let owned = generation == logGeneration && activeLogStreamID == streamID
+        let callerCancelled = Task.isCancelled
+        switch result {
+        case .success:
+            if owned, !callerCancelled {
+                isLoadingLogs = false
+                return
+            }
+            if owned {
                 activeLogStreamID = nil
                 isLoadingLogs = false
             }
-        } catch {
-            if generation == logGeneration, activeLogStreamID == streamID {
-                activeLogStreamID = nil
-                isLoadingLogs = false
+            // A cancelled caller would drop this request before sending it.
+            await Task { @MainActor in await client.cancel(streamID: streamID) }.value
+        case let .failure(error):
+            guard owned else { return }
+            activeLogStreamID = nil
+            isLoadingLogs = false
+            if !(error is CancellationError), !callerCancelled {
                 logDiagnostic = OperationalDiagnostic.forLogs(error, resource: resource, container: container, previous: previous)
             }
         }
