@@ -69,9 +69,12 @@ jobs:
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
       - name: Test onboarding and permission-error recovery
+        env:
+          K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
         run: Scripts/test-onboarding-recovery.sh
       - name: Test macOS SwiftUI and AppKit UI harness
         env:
+          K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
           K9K_GO_JOBS: "1"
         run: ./Scripts/test-macos-ui-harness.sh
       - name: Test workspace geometry
