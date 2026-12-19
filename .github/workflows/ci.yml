@@ -85,6 +85,8 @@ jobs:
         run: ./Scripts/test-macos-ui-harness.sh
       - name: Test workspace geometry
         run: Scripts/check-workspace-geometry.sh
+      - name: Test release archive failure handling
+        run: Scripts/test-archive-app.sh
       - name: Audit installer and fixture tooling
         run: Scripts/check-tooling.sh
       - name: Verify bundled helper
