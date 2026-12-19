@@ -808,7 +808,7 @@ struct OnboardingRecoveryTests {
         precondition(liveSelectContextPresentation.stateKind == .needsContextSelection, "live multi-persona startup must classify as .needsContextSelection")
         precondition(liveSelectContextPresentation.showsAvailableContexts && liveSelectContextPresentation.showsContextsBeforeDiagnostics, "live multi-persona must show Available Contexts before Diagnostics")
         precondition(liveSelectContextPresentation.handoffSteps[0].status == .completed && liveSelectContextPresentation.handoffSteps[1].status == .active, "live multi-persona must advance from Step 1 to Step 2")
-        precondition(liveSelectContextPresentation.handoffReadiness == .needsContextSelection(availableContextCount: 7), "live multi-persona handoffReadiness mismatch")
+        precondition(liveSelectContextPresentation.handoffReadiness == .needsContextSelection(availableContextCount: 8), "live multi-persona handoffReadiness mismatch")
         precondition(liveSelectContextPresentation.sourceTechnicalDetails?.isExpandedByDefault == false, "live multi-persona Technical Details must start collapsed")
         assertNoForbiddenSubstrings([isoHome, "restricted-token", "admin-token", "Use Default Kubeconfig"], in: liveSelectContextPresentation, context: "live multi-persona")
 
