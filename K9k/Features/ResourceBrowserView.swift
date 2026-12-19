@@ -256,7 +256,7 @@ struct ResourceBrowserView: View {
     @ViewBuilder
     private func emptyResourceListView(for type: ResourceType) -> some View {
         let hasSelectors = !store.labelSelector.isEmpty || !store.fieldSelector.isEmpty
-        let isScopedNamespace = type.namespaced && store.selectedNamespace != "All Namespaces"
+        let isScopedNamespace = type.namespaced && store.selectedNamespace != NamespaceSelection.all
         let descriptionText: String = if hasSelectors {
             "No \(type.kind) resources match the active label or field selectors."
         } else if isScopedNamespace {
@@ -277,10 +277,10 @@ struct ResourceBrowserView: View {
                 }
                 .buttonStyle(.borderedProminent)
             } else if isScopedNamespace,
-                      store.namespaces.contains("All Namespaces"),
+                      store.namespaces.contains(NamespaceSelection.all),
                       store.namespaceDiagnostic == nil {
                 Button("Show All Namespaces") {
-                    store.selectedNamespace = "All Namespaces"
+                    store.selectedNamespace = NamespaceSelection.all
                 }
             }
         }

@@ -299,7 +299,7 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable, Sendable {
         suggestedNamespace: String?
     ) -> OperationalDiagnostic {
         let (category, _, message) = classify(error)
-        let isAllNamespaces = namespace == "All Namespaces" || namespace.isEmpty
+        let isAllNamespaces = namespace == NamespaceSelection.all || namespace.isEmpty
         let effectiveNamespace = (type.namespaced && !isAllNamespaces) ? namespace : ""
         let prefill = AccessCheckPrefill(
             gvr: type.gvr,
@@ -317,7 +317,7 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable, Sendable {
             let namespaceSuggestion: String?
             if type.namespaced && isAllNamespaces {
                 scopeText = "across all namespaces"
-                namespaceSuggestion = (suggestedNamespace?.isEmpty == false && suggestedNamespace != "All Namespaces") ? suggestedNamespace : "default"
+                namespaceSuggestion = (suggestedNamespace?.isEmpty == false && suggestedNamespace != NamespaceSelection.all) ? suggestedNamespace : "default"
                 recoveryHint = "Least-privilege roles often deny cluster-wide listing while permitting a single namespace. Switch to namespace “\(namespaceSuggestion!)” or enter a namespace you can access."
             } else if type.namespaced {
                 scopeText = "in namespace “\(namespace)”"
@@ -377,7 +377,7 @@ struct OperationalDiagnostic: Equatable, Hashable, Identifiable, Sendable {
 
     static func forWatch(_ error: Error, type: ResourceType, namespace: String) -> OperationalDiagnostic {
         let (category, _, message) = classify(error)
-        let effectiveNamespace = (type.namespaced && namespace != "All Namespaces") ? namespace : ""
+        let effectiveNamespace = (type.namespaced && namespace != NamespaceSelection.all) ? namespace : ""
         let prefill = AccessCheckPrefill(
             gvr: type.gvr,
             verb: "watch",

@@ -497,7 +497,7 @@ struct AccessReviewAssessment: Equatable, Hashable, Sendable {
             guard target.isClusterWideNamespacedCheck,
                   let candidate = suggestedNamespace?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !candidate.isEmpty,
-                  candidate != "All Namespaces" else { return nil }
+                  candidate != NamespaceSelection.all else { return nil }
             return candidate
         }()
 

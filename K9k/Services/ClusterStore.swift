@@ -142,10 +142,10 @@ final class ClusterStore {
     var rolloutRollbackDiagnostic: OperationalDiagnostic?
     var customNamespaces: [String] = []
     var accessCheckPrefill: AccessCheckPrefill?
-    var namespaces: [String] = ["All Namespaces"]
+    var namespaces: [String] = [NamespaceSelection.all]
     var discoveredResources: [ResourceType] = []
     var selectedContext: KubeContext?
-    var selectedNamespace = "All Namespaces" {
+    var selectedNamespace = NamespaceSelection.all {
         didSet {
             guard canPersistPreferences else { return }
             defaults.set(selectedNamespace, forKey: "k9k.selectedNamespace")
@@ -294,7 +294,7 @@ final class ClusterStore {
     ) {
         self.runtimeConfiguration = configuration
         self.defaults = configuration.makeUserDefaults()
-        self.selectedNamespace = defaults.string(forKey: "k9k.selectedNamespace") ?? "All Namespaces"
+        self.selectedNamespace = defaults.string(forKey: "k9k.selectedNamespace") ?? NamespaceSelection.all
         self.favoriteNamespaces = defaults.stringArray(forKey: "k9k.favoriteNamespaces") ?? []
         self.isReadOnly = configuration.initialReadOnlyOverride ?? defaults.bool(forKey: "k9k.readOnly")
         self.isInitializing = false
@@ -419,8 +419,8 @@ final class ClusterStore {
 
     var orderedNamespaces: [String] {
         let favorites = favoriteNamespaces.filter { namespaces.contains($0) }
-        let remaining = namespaces.filter { $0 != "All Namespaces" && !favorites.contains($0) }.sorted()
-        return ["All Namespaces"] + favorites + remaining
+        let remaining = namespaces.filter { $0 != NamespaceSelection.all && !favorites.contains($0) }.sorted()
+        return [NamespaceSelection.all] + favorites + remaining
     }
 
     var suggestedRecoveryNamespace: String? {
@@ -453,7 +453,7 @@ final class ClusterStore {
         }
         if !namespaces.contains(trimmed) {
             namespaces.append(trimmed)
-            namespaces = ["All Namespaces"] + Array(Set(namespaces.filter { $0 != "All Namespaces" })).sorted()
+            namespaces = [NamespaceSelection.all] + Array(Set(namespaces.filter { $0 != NamespaceSelection.all })).sorted()
         }
         selectedNamespace = trimmed
         return true
@@ -512,7 +512,7 @@ final class ClusterStore {
     }
 
     func toggleFavoriteNamespace(_ namespace: String) {
-        guard namespace != "All Namespaces" else { return }
+        guard namespace != NamespaceSelection.all else { return }
         if let index = favoriteNamespaces.firstIndex(of: namespace) { favoriteNamespaces.remove(at: index) }
         else { favoriteNamespaces.append(namespace); favoriteNamespaces.sort() }
     }
@@ -599,9 +599,9 @@ final class ClusterStore {
                     labelSelector = ""
                     fieldSelector = ""
                     selectorResourceTypeID = nil
-                    namespaces = ["All Namespaces"]
+                    namespaces = [NamespaceSelection.all]
                     let contextDefault = selectedContext?.namespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    selectedNamespace = contextDefault.isEmpty ? "All Namespaces" : contextDefault
+                    selectedNamespace = contextDefault.isEmpty ? NamespaceSelection.all : contextDefault
                 }
                 await loadClusterAfterContextReady(
                     preferContextDefaultNamespace: true,
@@ -675,8 +675,8 @@ final class ClusterStore {
                 labelSelector = ""
                 fieldSelector = ""
                 selectorResourceTypeID = nil
-                namespaces = ["All Namespaces"]
-                selectedNamespace = "All Namespaces"
+                namespaces = [NamespaceSelection.all]
+                selectedNamespace = NamespaceSelection.all
                 setSelectedResourceTypeSilently(nil)
                 resetNavigationHistoryForKubeconfigChange()
             }
@@ -697,7 +697,7 @@ final class ClusterStore {
         discoveredResources = []
         setSelectedResourceTypeSilently(nil)
         selectedResources.removeAll()
-        namespaces = ["All Namespaces"]
+        namespaces = [NamespaceSelection.all]
         customNamespaces = []
         searchText = ""
         labelSelector = ""
@@ -853,9 +853,9 @@ final class ClusterStore {
             labelSelector = ""
             fieldSelector = ""
             selectorResourceTypeID = nil
-            namespaces = ["All Namespaces"]
+            namespaces = [NamespaceSelection.all]
             let contextDefault = context.namespace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            selectedNamespace = contextDefault.isEmpty ? "All Namespaces" : contextDefault
+            selectedNamespace = contextDefault.isEmpty ? NamespaceSelection.all : contextDefault
             await loadClusterAfterContextReady(preferContextDefaultNamespace: true, isContextSwitch: true)
         } catch {
             guard !isShutDown && !Task.isCancelled, generation == contextGeneration else { return }
@@ -1045,9 +1045,9 @@ final class ClusterStore {
             var merged = Set(serverNamespaces)
             merged.formUnion(customNamespaces)
             if !contextDefault.isEmpty { merged.insert(contextDefault) }
-            namespaces = ["All Namespaces"] + merged.sorted()
+            namespaces = [NamespaceSelection.all] + merged.sorted()
             if !namespaces.contains(selectedNamespace) {
-                selectedNamespace = (preferContextDefault && !contextDefault.isEmpty) ? contextDefault : "All Namespaces"
+                selectedNamespace = (preferContextDefault && !contextDefault.isEmpty) ? contextDefault : NamespaceSelection.all
             }
         } catch {
             guard !isShutDown && !Task.isCancelled else { return }
@@ -1062,13 +1062,13 @@ final class ClusterStore {
             } else if fallback.isEmpty {
                 fallback.insert("default")
             }
-            namespaces = ["All Namespaces"] + fallback.sorted()
+            namespaces = [NamespaceSelection.all] + fallback.sorted()
             // Least-privilege roles commonly deny cluster-wide namespace listing
             // while permitting access inside the context's default namespace.
-            if !contextDefault.isEmpty && (selectedNamespace == "All Namespaces" || !namespaces.contains(selectedNamespace)) {
+            if !contextDefault.isEmpty && (selectedNamespace == NamespaceSelection.all || !namespaces.contains(selectedNamespace)) {
                 selectedNamespace = contextDefault
             } else if !namespaces.contains(selectedNamespace) {
-                selectedNamespace = fallback.sorted().first ?? "All Namespaces"
+                selectedNamespace = fallback.sorted().first ?? NamespaceSelection.all
             }
         }
     }
@@ -1127,7 +1127,7 @@ final class ClusterStore {
         }
         do {
             let streamID = UUID().uuidString
-            let namespace = selectedNamespace == "All Namespaces" ? "" : selectedNamespace
+            let namespace = selectedNamespace == NamespaceSelection.all ? "" : selectedNamespace
             var params = type.requestParameters.objectValue ?? [:]
             params["namespace"] = .string(namespace)
             params["selector"] = .string(labelSelector)
@@ -1431,7 +1431,7 @@ final class ClusterStore {
         if namespaces.contains(entry.namespace) {
             selectedNamespace = entry.namespace
         } else if !namespaces.contains(selectedNamespace) {
-            selectedNamespace = "All Namespaces"
+            selectedNamespace = NamespaceSelection.all
         }
         labelSelector = entry.labelSelector
         fieldSelector = entry.fieldSelector
@@ -1547,7 +1547,7 @@ final class ClusterStore {
         defer { workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1) }
         let wasRestoring = isRestoringNavigation
         isRestoringNavigation = true
-        if namespace.lowercased() == "all" { selectedNamespace = "All Namespaces" }
+        if namespace.lowercased() == "all" { selectedNamespace = NamespaceSelection.all }
         else if !namespace.isEmpty, namespaces.contains(namespace) { selectedNamespace = namespace }
         else if jump.targetNamespace.isEmpty, let sourceNamespace = resource.namespace, namespaces.contains(sourceNamespace) { selectedNamespace = sourceNamespace }
         labelSelector = resolvedJumpValue(jump.labelSelector, resource: resource)
@@ -1615,7 +1615,7 @@ final class ClusterStore {
         defer { workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1) }
         let wasRestoring = isRestoringNavigation
         isRestoringNavigation = true
-        selectedNamespace = type.namespaced ? (node.namespace ?? "All Namespaces") : "All Namespaces"
+        selectedNamespace = type.namespaced ? (node.namespace ?? NamespaceSelection.all) : NamespaceSelection.all
         labelSelector = ""
         fieldSelector = "metadata.name=\(node.name)"
         selectorResourceTypeID = type.id
@@ -1678,7 +1678,7 @@ final class ClusterStore {
                 errorMessage = "K9k cannot follow \(identity.kind)/\(identity.name) because a cluster-scoped import result contains a namespace."
                 return false
             }
-            namespace = "All Namespaces"
+            namespace = NamespaceSelection.all
         }
         guard !identity.uid.isEmpty else {
             errorMessage = "K9k cannot follow \(identity.kind)/\(identity.name) because Kubernetes did not return an immutable UID."

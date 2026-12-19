@@ -1,5 +1,12 @@
 import Foundation
 
+/// The namespace picker's "no namespace filter" entry. It is persisted in
+/// preferences and saved queries, so its value must not change; it is never
+/// sent to Kubernetes as a namespace.
+enum NamespaceSelection {
+    static let all = "All Namespaces"
+}
+
 struct KubeContext: Codable, Identifiable, Hashable {
     let name: String
     let cluster: String
@@ -145,7 +152,7 @@ struct ResourceNavigationEntry: Codable, Identifiable, Hashable {
     var title: String { kind }
 
     var detail: String {
-        var values = [namespace == "All Namespaces" ? "All namespaces" : namespace]
+        var values = [namespace == NamespaceSelection.all ? "All namespaces" : namespace]
         if !labelSelector.isEmpty { values.append("label: \(labelSelector)") }
         if !fieldSelector.isEmpty { values.append("field: \(fieldSelector)") }
         return values.joined(separator: " · ")

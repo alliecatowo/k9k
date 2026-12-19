@@ -14,7 +14,7 @@ struct SavedResourceQuery: Codable, Identifiable, Hashable {
     let createdAt: Date
 
     var detail: String {
-        var values = [namespace == "All Namespaces" ? "All namespaces" : namespace]
+        var values = [namespace == NamespaceSelection.all ? "All namespaces" : namespace]
         if !labelSelector.isEmpty { values.append("label: \(labelSelector)") }
         if !fieldSelector.isEmpty { values.append("field: \(fieldSelector)") }
         return values.joined(separator: " · ")

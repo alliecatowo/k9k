@@ -50,7 +50,7 @@ struct EffectiveRBACView: View {
     private var suggestedScopeNamespace: String? {
         guard let candidate = store.suggestedRecoveryNamespace?.trimmingCharacters(in: .whitespacesAndNewlines),
               !candidate.isEmpty,
-              candidate != "All Namespaces" else { return nil }
+              candidate != NamespaceSelection.all else { return nil }
         return candidate
     }
 

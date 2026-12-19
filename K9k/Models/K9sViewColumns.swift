@@ -311,7 +311,7 @@ extension K9sConfigSummary {
     func view(for type: ResourceType, namespace: String) -> K9sCustomView? {
         let gvr = type.gvr.lowercased()
         let resource = type.resource.lowercased()
-        let selectedNamespace = namespace == "All Namespaces" ? "" : namespace
+        let selectedNamespace = namespace == NamespaceSelection.all ? "" : namespace
         return views.compactMap { view -> (K9sCustomView, Int)? in
             let parts = view.key.lowercased().split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
             let key = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
