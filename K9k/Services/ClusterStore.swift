@@ -677,14 +677,13 @@ final class ClusterStore {
                 explicitKubeconfigPath = nil
                 hasAppliedInitialKubeconfigPath = true
             }
-            var staleSelection: KubeContext?
+            // A queued choice came from the list read before this reload, and
+            // the same name can now mean a different cluster, even in the same
+            // file. Clearing the list also prevents picks until the new one loads.
+            let staleSelection = pendingContextSelection
+            pendingContextSelection = nil
+            contexts = []
             if hasExplicitPath || useDefault {
-                // A queued choice came from the old file, where the same name
-                // can mean a different cluster. Clearing the list also keeps
-                // further picks from the old file until the new one loads.
-                staleSelection = pendingContextSelection
-                pendingContextSelection = nil
-                contexts = []
                 selectedResources.removeAll()
                 customNamespaces = []
                 searchText = ""
@@ -854,7 +853,7 @@ final class ClusterStore {
     }
 
     private func reportDroppedContextSelection(_ context: KubeContext) {
-        let message = "Context “\(context.name)” was not selected because the kubeconfig changed."
+        let message = "Context “\(context.name)” was not selected because the kubeconfig was reloaded."
         if connectionState == .ready {
             errorMessage = message
         } else {

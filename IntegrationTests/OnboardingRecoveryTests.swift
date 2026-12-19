@@ -1374,14 +1374,18 @@ struct OnboardingRecoveryTests {
         precondition(store.selectedContext?.name == "ctx-a" && !store.isSelectingContext, "queued selectContext returned before its switch")
         await first.value
 
-        // A choice queued against the old file is not applied to a new one.
-        let reload = Task { await store.reloadKubeconfig(path: navContextsPath.path) }
-        while !store.isSelectingContext { await Task.yield() }
-        await store.selectContext(ctxB)
-        await reload.value
-        precondition(store.selectedContext?.name == "ctx-a", "a choice from the previous kubeconfig must not be applied, got \(String(describing: store.selectedContext?.name))")
-        precondition(store.errorMessage?.contains("ctx-b") == true, "the dropped choice must be reported, got \(String(describing: store.errorMessage))")
-        store.errorMessage = nil
+        // A choice queued before a reload is not applied to the reloaded list,
+        // whether the reload names a file or re-reads the current one.
+        for reloadPath in [navContextsPath.path, nil] as [String?] {
+            await store.selectContext(ctxA)
+            let reload = Task { await store.reloadKubeconfig(path: reloadPath) }
+            while !store.isSelectingContext { await Task.yield() }
+            await store.selectContext(ctxB)
+            await reload.value
+            precondition(store.selectedContext?.name == "ctx-a", "a choice from before the reload must not be applied, got \(String(describing: store.selectedContext?.name))")
+            precondition(store.errorMessage?.contains("ctx-b") == true, "the dropped choice must be reported, got \(String(describing: store.errorMessage))")
+            store.errorMessage = nil
+        }
 
         // 4) Same-file reloadKubeconfig() after rewriting nav-contexts.yaml on disk (removing ctx-a so current-context ctx-b takes over) clears prior transient state & seeds fresh Entry 0.
         await store.reloadKubeconfig(path: navContextsPath.path)
