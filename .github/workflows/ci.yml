@@ -42,7 +42,7 @@ jobs:
               code=false
               while IFS= read -r file; do
                 case "$file" in
-                  *.md | Docs/* | Documentation/*) ;;
+                  *.md | Docs/site/static/media/* | Documentation/Media/*) ;;
                   *) code=true ;;
                 esac
               done <<EOF
