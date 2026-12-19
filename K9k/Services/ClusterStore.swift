@@ -185,12 +185,14 @@ final class ClusterStore {
     /// Context switching has a separate lifecycle from ordinary resource
     /// loading. ClusterStore is MainActor-isolated but reentrant at awaits, so
     /// this gate keeps selections and kubeconfig reloads from interleaving.
-    /// A selection made while it is held is queued (latest wins); a reload is
-    /// ignored.
+    /// A selection made during a switch waits for it, and only the newest one
+    /// then runs. A reload requested while the gate is held is ignored.
     private(set) var isSelectingContext = false
-    // The command palette stays usable during a switch.
-    private var pendingContextSelection: KubeContext?
-    private var contextSelectionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var latestContextSelection = 0
+    // A context picked around a reload came from a list that may no longer
+    // describe the same clusters, so it is rejected rather than applied.
+    private var kubeconfigReloadCount = 0
+    private var isReloadingKubeconfig = false
     var isReadOnly = false {
         didSet {
             guard canPersistPreferences else { return }
@@ -644,14 +646,13 @@ final class ClusterStore {
         }
         isSelectingContext = true
         workspaceTransitionDepth += 1
-        defer { releaseContextSelectionGate() }
-        await performKubeconfigReload(
-            trimmedPath: trimmedPath, hasExplicitPath: hasExplicitPath, useDefault: useDefault
-        )
-        await applyPendingContextSelection()
-    }
-
-    private func performKubeconfigReload(trimmedPath: String?, hasExplicitPath: Bool, useDefault: Bool) async {
+        defer {
+            workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
+            isSelectingContext = false
+        }
+        isReloadingKubeconfig = true
+        kubeconfigReloadCount &+= 1
+        defer { isReloadingKubeconfig = false }
         isLoading = true
         defer { isLoading = false }
         contextSelectionError = nil
@@ -677,12 +678,6 @@ final class ClusterStore {
                 explicitKubeconfigPath = nil
                 hasAppliedInitialKubeconfigPath = true
             }
-            // A queued choice came from the list read before this reload, and
-            // the same name can now mean a different cluster, even in the same
-            // file. Clearing the list also prevents picks until the new one loads.
-            let staleSelection = pendingContextSelection
-            pendingContextSelection = nil
-            contexts = []
             if hasExplicitPath || useDefault {
                 selectedResources.removeAll()
                 customNamespaces = []
@@ -696,7 +691,6 @@ final class ClusterStore {
                 resetNavigationHistoryForKubeconfigChange()
             }
             await connect()
-            if let staleSelection { reportDroppedContextSelection(staleSelection) }
         } catch {
             guard !isShutDown && !Task.isCancelled else { return }
             if connectionState == .ready {
@@ -829,55 +823,24 @@ final class ClusterStore {
 
     func selectContext(_ context: KubeContext) async {
         guard !isShutDown && !Task.isCancelled else { return }
-        guard !isSelectingContext else {
-            // Return only once the choice has been applied or superseded, so
-            // callers can read the resulting state.
-            pendingContextSelection = context
-            await withCheckedContinuation { contextSelectionWaiters.append($0) }
+        latestContextSelection &+= 1
+        let selection = latestContextSelection
+        let reloadCount = kubeconfigReloadCount
+        while isSelectingContext && !isReloadingKubeconfig {
+            // Throws as soon as the caller is cancelled.
+            guard (try? await Task.sleep(for: .milliseconds(50))) != nil,
+                  !isShutDown, selection == latestContextSelection else { return }
+        }
+        guard !isReloadingKubeconfig, reloadCount == kubeconfigReloadCount else {
+            errorMessage = "Context “\(context.name)” was not selected because the kubeconfig was reloading. Choose it again."
             return
         }
         isSelectingContext = true
         workspaceTransitionDepth += 1
-        defer { releaseContextSelectionGate() }
-        await performContextSelection(context)
-        await applyPendingContextSelection()
-    }
-
-    private func releaseContextSelectionGate() {
-        workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
-        isSelectingContext = false
-        pendingContextSelection = nil
-        let waiters = contextSelectionWaiters
-        contextSelectionWaiters = []
-        waiters.forEach { $0.resume() }
-    }
-
-    private func reportDroppedContextSelection(_ context: KubeContext) {
-        let message = "Context “\(context.name)” was not selected because the kubeconfig was reloaded."
-        if connectionState == .ready {
-            errorMessage = message
-        } else {
-            contextSelectionError = message
+        defer {
+            workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
+            isSelectingContext = false
         }
-    }
-
-    /// Runs queued choices while the caller still owns `isSelectingContext`.
-    private func applyPendingContextSelection() async {
-        while !isShutDown, !Task.isCancelled, let next = pendingContextSelection {
-            pendingContextSelection = nil
-            // Already connected, for example when the queued choice repeats
-            // the switch that just succeeded.
-            if connectionState == .ready, selectedContext?.id == next.id { continue }
-            // A kubeconfig reload may have removed the queued context.
-            guard let context = contexts.first(where: { $0.id == next.id }) else {
-                reportDroppedContextSelection(next)
-                continue
-            }
-            await performContextSelection(context)
-        }
-    }
-
-    private func performContextSelection(_ context: KubeContext) async {
         isLoading = true
         defer { isLoading = false }
         contextSelectionError = nil
