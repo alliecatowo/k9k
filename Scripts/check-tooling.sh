@@ -22,6 +22,10 @@ audit_hygiene() {
     "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
     "$root/.github/workflows/release.yml"
   do
+    if [ ! -f "$hygiene_file" ]; then
+      echo "Missing file for hygiene audit: $hygiene_file" >&2
+      exit 1
+    fi
     if grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_file"; then
       echo "Refusing quarantine/Gatekeeper bypass reference in $hygiene_file" >&2
       exit 1
