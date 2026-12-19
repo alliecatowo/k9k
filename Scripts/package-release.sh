@@ -32,7 +32,10 @@ cleanup() {
     rm -rf "$smoke_dir"
   fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 verify_arm64_macho() {
   target_bin="$1"
@@ -63,13 +66,16 @@ mkdir -p "$out"
 GOOS=darwin GOARCH=arm64 "$root/Scripts/build-core.sh"
 verify_arm64_macho "$root/Backend/bin/k9k-core"
 
+built_app="$derived/Build/Products/Release/K9k.app"
+# Never package a bundle left over from an earlier run.
+rm -rf "$built_app"
+
 xcodebuild -project "$root/K9k.xcodeproj" -scheme K9k -configuration Release -sdk macosx \
   -jobs "${K9K_XCODE_JOBS:-2}" \
   -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
   MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER:-1}" build
 
-built_app="$derived/Build/Products/Release/K9k.app"
 if [ ! -d "$built_app" ]; then
   echo "Built app bundle missing at $built_app." >&2
   exit 1
@@ -124,10 +130,7 @@ grep -q '"state":"missing"' "$smoke_dir/out.jsonl"
 
 zip_name="K9k-$version-macos-arm64.zip"
 zip="$out/$zip_name"
-rm -f "$zip" "$zip.sha256"
-ditto -c -k --keepParent --norsrc --noextattr "$app" "$zip"
-zip_sha=$(shasum -a 256 "$zip" | awk '{print $1}')
-printf '%s  %s\n' "$zip_sha" "$zip_name" > "$zip.sha256"
-(cd "$out" && shasum -a 256 -c "${zip_name}.sha256" >/dev/null)
+"$root/Scripts/archive-app.sh" "$app" "$out" "$zip_name"
+zip_sha=$(awk '{print $1}' "$zip.sha256")
 echo "Packaged $zip"
 echo "Checksum $zip.sha256 ($zip_sha)"
