@@ -1749,7 +1749,7 @@ func (s *Server) startExec(ctx context.Context, request protocol.Request) {
 		} else if execErr != nil {
 			reason = "error"
 			exitCode, isExit := remoteExitCode(execErr)
-			closeResult = map[string]any{"reason": reason, "message": execErr.Error()}
+			closeResult = map[string]any{"reason": reason, "message": protocol.SanitizeErrorMessage(execErr.Error())}
 			if isExit {
 				closeResult["exitCode"] = exitCode
 			}
@@ -1838,7 +1838,7 @@ func (s *Server) startAttach(ctx context.Context, request protocol.Request) {
 		if streamContext.Err() != nil {
 			closeResult = map[string]any{"reason": "cancelled"}
 		} else if err != nil {
-			closeResult = map[string]any{"reason": "error", "message": err.Error()}
+			closeResult = map[string]any{"reason": "error", "message": protocol.SanitizeErrorMessage(err.Error())}
 			if exitCode, isExit := remoteExitCode(err); isExit {
 				closeResult["exitCode"] = exitCode
 			}
@@ -1980,7 +1980,7 @@ func (s *Server) startPortForward(ctx context.Context, request protocol.Request)
 		reason = "cancelled"
 	} else if forwardErr != nil {
 		reason = "error"
-		s.writeStreamEvent(streamID, generation, "portforward.error", map[string]any{"message": forwardErr.Error()})
+		s.writeStreamEvent(streamID, generation, "portforward.error", map[string]any{"message": protocol.SanitizeErrorMessage(forwardErr.Error())})
 	}
 	s.closeStreamWithEvent(streamID, token, generation, "portforward.closed", map[string]any{"reason": reason})
 }
@@ -2095,7 +2095,7 @@ func (s *Server) startLogs(ctx context.Context, request protocol.Request) {
 			reason = "cancelled"
 		}
 		if err := scanner.Err(); err != nil && streamContext.Err() == nil {
-			s.writeStreamEvent(streamID, generation, "logs.error", map[string]any{"message": err.Error()})
+			s.writeStreamEvent(streamID, generation, "logs.error", map[string]any{"message": protocol.SanitizeErrorMessage(err.Error())})
 			reason = "error"
 		}
 		stopClose()

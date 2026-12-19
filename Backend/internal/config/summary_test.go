@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -109,5 +110,25 @@ func TestDefaultDirectoryRefusesPersonalConfigInDisposableOnlyMode(t *testing.T)
 	want := filepath.Join(xdg, "k9s")
 	if dir != want {
 		t.Fatalf("DefaultDirectory() = %q, want %q", dir, want)
+	}
+}
+
+func TestLoadSummaryFileErrorsRedactHomeDirectory(t *testing.T) {
+	home := t.TempDir()
+	directory := filepath.Join(home, ".config", "k9s")
+	// A directory in place of aliases.yaml forces the read to fail.
+	if err := os.MkdirAll(filepath.Join(directory, aliasesFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("K9K_DISPOSABLE_ONLY", "")
+
+	summary, err := LoadSummary(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := summary.Files["aliases"].Error
+	if got == "" || strings.Contains(got, home) || !strings.Contains(got, "~/.config/k9s/aliases.yaml") {
+		t.Fatalf("aliases error = %q, want a ~ path without %q", got, home)
 	}
 }
