@@ -1,13 +1,17 @@
 name: Dependabot auto-merge
 
-# Standard pattern from GitHub's docs ("Automating Dependabot with GitHub Actions").
-# Patch and minor updates are approved and set to auto-merge; GitHub then merges
-# them only once the branch's REQUIRED status checks pass (see the `require-ci`
-# ruleset), so a PR that breaks CI never lands. Major updates are labelled and
-# left for a human. pull_request_target is safe here: this job never checks out
-# or runs code from the PR, it only reads Dependabot's metadata.
+# Patch and minor updates are set to auto-merge; GitHub merges them only once
+# the branch's rulesets pass: the required status checks and one approving
+# review. This workflow never approves: the review comes from the repository's
+# reviewer (ApprovaBot or a person), and until then the PR stays open. Major
+# updates are labelled and left for a human.
+#
+# It runs on pull_request because this repository's trigger policy rejects
+# pull_request_target (every run ended in startup_failure). Dependabot's token
+# is read-only by default and is raised by the permissions block below. No PR
+# code is checked out or run.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -17,7 +21,9 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -25,11 +31,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Approve and enable auto-merge (patch and minor)
+      - name: Enable auto-merge (patch and minor)
         if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
-        run: |
-          gh pr review --approve "$PR_URL" || echo "approval not possible, relying on required checks only"
-          gh pr merge --auto --squash "$PR_URL"
+        run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
