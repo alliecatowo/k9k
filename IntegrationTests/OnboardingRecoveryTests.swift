@@ -1346,18 +1346,41 @@ struct OnboardingRecoveryTests {
         func switchThenChoose(_ first: KubeContext, _ later: [KubeContext]) async {
             let inFlight = Task { await store.selectContext(first) }
             while !store.isSelectingContext { await Task.yield() }
-            for context in later { await store.selectContext(context) }
+            // Queued calls suspend until the switch settles, so start each one
+            // and let it register before making the next choice.
+            var queued: [Task<Void, Never>] = []
+            for context in later {
+                queued.append(Task { await store.selectContext(context) })
+                await Task.yield()
+            }
             precondition(store.isSelectingContext, "later choices must arrive while the first switch is in flight")
+            for task in queued { await task.value }
             await inFlight.value
             precondition(!store.isSelectingContext && !store.isLoading, "queued switch must release the selection gate")
         }
         await switchThenChoose(ctxB, [ctxA])
         precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "queued ctx-a must win, got \(String(describing: store.selectedContext?.name))")
         await switchThenChoose(ctxB, [ctxA, ctxB])
-        precondition(store.selectedContext?.name == "ctx-b", "re-choosing the in-flight context must withdraw the queued one")
+        precondition(store.selectedContext?.name == "ctx-b", "the last choice must win when it repeats the in-flight switch")
         let missing = KubeContext(name: "ctx-missing", cluster: "local-fake", user: "admin-user", namespace: nil, active: false)
         await switchThenChoose(missing, [ctxA])
         precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "a queued choice must still apply after the in-flight switch fails")
+        store.errorMessage = nil
+
+        // A queued caller returns only after its own switch has run.
+        let first = Task { await store.selectContext(ctxB) }
+        while !store.isSelectingContext { await Task.yield() }
+        await store.selectContext(ctxA)
+        precondition(store.selectedContext?.name == "ctx-a" && !store.isSelectingContext, "queued selectContext returned before its switch")
+        await first.value
+
+        // A choice queued against the old file is not applied to a new one.
+        let reload = Task { await store.reloadKubeconfig(path: navContextsPath.path) }
+        while !store.isSelectingContext { await Task.yield() }
+        await store.selectContext(ctxB)
+        await reload.value
+        precondition(store.selectedContext?.name == "ctx-a", "a choice from the previous kubeconfig must not be applied, got \(String(describing: store.selectedContext?.name))")
+        precondition(store.errorMessage?.contains("ctx-b") == true, "the dropped choice must be reported, got \(String(describing: store.errorMessage))")
         store.errorMessage = nil
 
         // 4) Same-file reloadKubeconfig() after rewriting nav-contexts.yaml on disk (removing ctx-a so current-context ctx-b takes over) clears prior transient state & seeds fresh Entry 0.

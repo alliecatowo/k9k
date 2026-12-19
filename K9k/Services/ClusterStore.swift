@@ -184,12 +184,13 @@ final class ClusterStore {
     var isTransitioningWorkspace: Bool { workspaceTransitionDepth > 0 }
     /// Context switching has a separate lifecycle from ordinary resource
     /// loading. ClusterStore is MainActor-isolated but reentrant at awaits, so
-    /// this gate prevents two toolbar/settings selections from interleaving.
+    /// this gate keeps selections and kubeconfig reloads from interleaving.
+    /// A selection made while it is held is queued (latest wins); a reload is
+    /// ignored.
     private(set) var isSelectingContext = false
-    // The command palette stays usable during a switch, so a choice made while
-    // one is in flight is held here and applied afterwards. Latest wins.
+    // The command palette stays usable during a switch.
     private var pendingContextSelection: KubeContext?
-    private var inFlightContextID: KubeContext.ID?
+    private var contextSelectionWaiters: [CheckedContinuation<Void, Never>] = []
     var isReadOnly = false {
         didSet {
             guard canPersistPreferences else { return }
@@ -643,10 +644,7 @@ final class ClusterStore {
         }
         isSelectingContext = true
         workspaceTransitionDepth += 1
-        defer {
-            workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
-            isSelectingContext = false
-        }
+        defer { releaseContextSelectionGate() }
         await performKubeconfigReload(
             trimmedPath: trimmedPath, hasExplicitPath: hasExplicitPath, useDefault: useDefault
         )
@@ -679,7 +677,14 @@ final class ClusterStore {
                 explicitKubeconfigPath = nil
                 hasAppliedInitialKubeconfigPath = true
             }
+            var staleSelection: KubeContext?
             if hasExplicitPath || useDefault {
+                // A queued choice came from the old file, where the same name
+                // can mean a different cluster. Clearing the list also keeps
+                // further picks from the old file until the new one loads.
+                staleSelection = pendingContextSelection
+                pendingContextSelection = nil
+                contexts = []
                 selectedResources.removeAll()
                 customNamespaces = []
                 searchText = ""
@@ -692,6 +697,7 @@ final class ClusterStore {
                 resetNavigationHistoryForKubeconfigChange()
             }
             await connect()
+            if let staleSelection { reportDroppedContextSelection(staleSelection) }
         } catch {
             guard !isShutDown && !Task.isCancelled else { return }
             if connectionState == .ready {
@@ -825,38 +831,54 @@ final class ClusterStore {
     func selectContext(_ context: KubeContext) async {
         guard !isShutDown && !Task.isCancelled else { return }
         guard !isSelectingContext else {
-            // Re-choosing the context already being connected withdraws any
-            // other queued choice.
-            pendingContextSelection = context.id == inFlightContextID ? nil : context
+            // Return only once the choice has been applied or superseded, so
+            // callers can read the resulting state.
+            pendingContextSelection = context
+            await withCheckedContinuation { contextSelectionWaiters.append($0) }
             return
         }
         isSelectingContext = true
         workspaceTransitionDepth += 1
-        defer {
-            workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
-            isSelectingContext = false
-        }
+        defer { releaseContextSelectionGate() }
         await performContextSelection(context)
         await applyPendingContextSelection()
+    }
+
+    private func releaseContextSelectionGate() {
+        workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
+        isSelectingContext = false
+        pendingContextSelection = nil
+        let waiters = contextSelectionWaiters
+        contextSelectionWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+
+    private func reportDroppedContextSelection(_ context: KubeContext) {
+        let message = "Context “\(context.name)” was not selected because the kubeconfig changed."
+        if connectionState == .ready {
+            errorMessage = message
+        } else {
+            contextSelectionError = message
+        }
     }
 
     /// Runs queued choices while the caller still owns `isSelectingContext`.
     private func applyPendingContextSelection() async {
         while !isShutDown, !Task.isCancelled, let next = pendingContextSelection {
             pendingContextSelection = nil
+            // Already connected, for example when the queued choice repeats
+            // the switch that just succeeded.
+            if connectionState == .ready, selectedContext?.id == next.id { continue }
             // A kubeconfig reload may have removed the queued context.
             guard let context = contexts.first(where: { $0.id == next.id }) else {
-                errorMessage = "Context “\(next.name)” is no longer in the kubeconfig."
+                reportDroppedContextSelection(next)
                 continue
             }
             await performContextSelection(context)
         }
-        pendingContextSelection = nil
     }
 
     private func performContextSelection(_ context: KubeContext) async {
-        inFlightContextID = context.id
-        defer { inFlightContextID = nil }
         isLoading = true
         defer { isLoading = false }
         contextSelectionError = nil
