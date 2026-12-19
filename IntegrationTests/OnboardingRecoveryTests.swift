@@ -1341,6 +1341,25 @@ struct OnboardingRecoveryTests {
         await store.navigateBack()
         precondition(store.selectedResourceType?.gvr == "apps/v1/replicasets", "linear Back stack must still return to ReplicaSet before the repeated Pod visit")
 
+        // A second choice made while a switch is in flight is applied after it
+        // (issue #26): the last choice wins, never silently dropped.
+        func switchThenChoose(_ first: KubeContext, _ later: [KubeContext]) async {
+            let inFlight = Task { await store.selectContext(first) }
+            while !store.isSelectingContext { await Task.yield() }
+            for context in later { await store.selectContext(context) }
+            precondition(store.isSelectingContext, "later choices must arrive while the first switch is in flight")
+            await inFlight.value
+            precondition(!store.isSelectingContext && !store.isLoading, "queued switch must release the selection gate")
+        }
+        await switchThenChoose(ctxB, [ctxA])
+        precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "queued ctx-a must win, got \(String(describing: store.selectedContext?.name))")
+        await switchThenChoose(ctxB, [ctxA, ctxB])
+        precondition(store.selectedContext?.name == "ctx-b", "re-choosing the in-flight context must withdraw the queued one")
+        let missing = KubeContext(name: "ctx-missing", cluster: "local-fake", user: "admin-user", namespace: nil, active: false)
+        await switchThenChoose(missing, [ctxA])
+        precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "a queued choice must still apply after the in-flight switch fails")
+        store.errorMessage = nil
+
         // 4) Same-file reloadKubeconfig() after rewriting nav-contexts.yaml on disk (removing ctx-a so current-context ctx-b takes over) clears prior transient state & seeds fresh Entry 0.
         await store.reloadKubeconfig(path: navContextsPath.path)
         precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-a", "resetting to nav-contexts.yaml must land on ctx-a")
