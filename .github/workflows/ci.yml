@@ -12,20 +12,68 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# "Go safety and protocol" and "Native macOS app" are required status checks.
+# Never add `paths` filters to the triggers: a workflow that does not start
+# leaves them unreported and the pull request unmergeable. A docs-only pull
+# request instead skips the macOS job (a skipped job satisfies the check) and
+# swaps the Go steps for the tooling audit. Anything uncertain runs everything.
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          code=true
+          if [ "$EVENT" = "pull_request" ]; then
+            # HEAD is the PR merge commit; its first parent is the base branch.
+            # --no-renames lists both sides of a move out of the source tree.
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            if [ -n "$files" ]; then
+              code=false
+              while IFS= read -r file; do
+                case "$file" in
+                  *.md | Docs/* | Documentation/*) ;;
+                  *) code=true ;;
+                esac
+              done <<EOF
+          $files
+          EOF
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   backend:
     name: Go safety and protocol
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # Some docs are inputs to the audit, so docs-only changes still run it.
+      - name: Audit docs and tooling
+        if: needs.changes.outputs.code == 'false'
+        run: Scripts/check-tooling.sh --docs-only
       - uses: actions/setup-go@v7
+        if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
       - name: Check formatting
+        if: needs.changes.outputs.code != 'false'
         run: Scripts/check-go-format.sh
       - name: Test with race detector
+        if: needs.changes.outputs.code != 'false'
         working-directory: Backend
         run: |
           gopath=$(go env GOPATH)
@@ -42,13 +90,17 @@ jobs:
             GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" \
             go test -p 2 -race ./...
       - name: Vet
+        if: needs.changes.outputs.code != 'false'
         working-directory: Backend
         run: go vet ./...
       - name: Build helper
+        if: needs.changes.outputs.code != 'false'
         run: Scripts/build-core.sh
 
   macos-app:
     name: Native macOS app
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:

@@ -15,6 +15,29 @@ for _k in $(env | awk -F= '$1 ~ /^[Kk][Uu][Bb][Ee][Cc][Tt][Ll]_[A-Za-z0-9_]*$/ {
   unset "$_k"
 done
 
+audit_hygiene() {
+  for hygiene_file in \
+    "$root/packaging/homebrew/k9k.rb.tmpl" \
+    "$root/README.md" \
+    "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
+    "$root/.github/workflows/release.yml"
+  do
+    if grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_file"; then
+      echo "Refusing quarantine/Gatekeeper bypass reference in $hygiene_file" >&2
+      exit 1
+    fi
+  done
+}
+
+# Docs-only mode runs the checks that read documentation. It needs no macOS
+# tools, so CI can run it on Linux for docs-only pull requests.
+if [ "${1:-}" = "--docs-only" ]; then
+  audit_hygiene
+  "$root/Scripts/test-preview-safety.sh" --docs-only
+  echo "Documentation audit passed."
+  exit 0
+fi
+
 # 1. POSIX shell and Ruby syntax checks for scripts in Scripts/.
 for script in "$root"/Scripts/*.sh; do
   sh -n "$script"
@@ -42,17 +65,7 @@ sed -e 's|@VERSION@|0.1.0|g' \
     "$cask" > "$rendered_cask"
 ruby -c "$rendered_cask" >/dev/null
 
-for hygiene_file in \
-  "$cask" \
-  "$root/README.md" \
-  "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
-  "$root/.github/workflows/release.yml"
-do
-  if grep -Eqi 'xattr\b|com\.apple\.quarantine|spctl[[:space:]]+--master-disable|right-click[,[:space:]]+Open' "$hygiene_file"; then
-    echo "Refusing quarantine/Gatekeeper bypass reference in $hygiene_file" >&2
-    exit 1
-  fi
-done
+audit_hygiene
 
 # 3. Validate all YAML fixture and workflow files parse cleanly.
 ruby -ryaml -e '
