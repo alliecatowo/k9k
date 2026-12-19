@@ -2956,3 +2956,22 @@ func TestServerRolloutHistoryAndReadOnlyRollbackGuard(t *testing.T) {
 
 var _ ClusterClient = (*fakeCluster)(nil)
 var _ watch.Interface = (*contextWatch)(nil)
+
+func TestStreamErrorEventsAreRedacted(t *testing.T) {
+	t.Parallel()
+
+	client := &fakeCluster{execErr: errors.New("upgrade failed: Authorization: Bearer stream-secret-tok reading /Users/alice/.kube/config")}
+	envelopes := runRequests(t, client, request("exec-leak", "exec.open", map[string]any{"streamID": "s1", "namespace": "demo", "pod": "api", "command": []string{"true"}}))
+	wire, err := json.Marshal(envelopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), "upgrade failed") {
+		t.Fatalf("exec error event missing: %s", wire)
+	}
+	for _, secret := range []string{"stream-secret-tok", "/Users/alice"} {
+		if strings.Contains(string(wire), secret) {
+			t.Errorf("stream events leaked %q: %s", secret, wire)
+		}
+	}
+}

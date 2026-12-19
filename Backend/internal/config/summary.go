@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/k9k-app/k9k/backend/internal/protocol"
 )
 
 const (
@@ -327,7 +329,7 @@ func fileStatus(directory, name string) FileStatus {
 	path := filepath.Join(directory, name)
 	if err := checkDisposablePath(path); err != nil {
 		// A file symlinked into the personal home is reported, never read.
-		return FileStatus{Path: path, Error: err.Error()}
+		return FileStatus{Path: path, Error: protocol.SanitizeErrorMessage(err.Error())}
 	}
 	_, err := os.Stat(path)
 	if err == nil {
@@ -336,12 +338,12 @@ func fileStatus(directory, name string) FileStatus {
 	if errors.Is(err, os.ErrNotExist) {
 		return FileStatus{Path: path}
 	}
-	return FileStatus{Path: path, Error: fmt.Sprintf("inspect %q: %v", path, err)}
+	return FileStatus{Path: path, Error: protocol.SanitizeErrorMessage(fmt.Sprintf("inspect %q: %v", path, err))}
 }
 
 func (s *Summary) setFileError(name string, err error) {
 	status := s.Files[name]
-	status.Error = err.Error()
+	status.Error = protocol.SanitizeErrorMessage(err.Error())
 	s.Files[name] = status
 }
 

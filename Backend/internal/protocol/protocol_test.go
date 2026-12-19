@@ -3,7 +3,9 @@ package protocol
 import (
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +89,202 @@ func TestOptionalProtocolFieldsAreOmitted(t *testing.T) {
 	}
 	if _, exists := fields["params"]; exists {
 		t.Error("empty params was serialized")
+	}
+}
+
+func TestFailureGuardsNilErrorAndEmptyMessage(t *testing.T) {
+	t.Parallel()
+
+	nilEnv := Failure("request-nil", "internal_error", nil)
+	if nilEnv.Version != Version || nilEnv.ID != "request-nil" || nilEnv.Type != "response" {
+		t.Fatalf("nil failure envelope = %#v", nilEnv)
+	}
+	if nilEnv.Error == nil || nilEnv.Error.Code != "internal_error" || nilEnv.Error.Message == "" {
+		t.Fatalf("nil failure error = %#v, want non-empty message", nilEnv.Error)
+	}
+
+	emptyEnv := Failure("request-empty", "internal_error", errors.New("   "))
+	if emptyEnv.Error == nil || emptyEnv.Error.Message != "unknown error" {
+		t.Fatalf("empty failure error = %#v, want unknown error", emptyEnv.Error)
+	}
+}
+
+func TestFailureAndMarshalJSONSanitizeSecretsAndPaths(t *testing.T) {
+	t.Parallel()
+
+	raw := `Post "https://admin:s3cr3t@10.0.0.5:6443/api?token=urltok123": Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.sig-12345 failed reading /Users/alice/.kube/config with key -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn`
+
+	env := Failure("request-5", "kubernetes_error", errors.New(raw))
+	if env.Error == nil {
+		t.Fatal("Failure() returned nil Error")
+	}
+	for _, secret := range []string{"admin:s3cr3t", "s3cr3t", "urltok123", "eyJhbGciOiJIUzI1NiJ9", "sig-12345", "/Users/alice", "BEGIN RSA PRIVATE KEY", "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn"} {
+		if strings.Contains(env.Error.Message, secret) {
+			t.Errorf("Failure() leaked %q in %q", secret, env.Error.Message)
+		}
+	}
+	if !strings.Contains(env.Error.Message, "~/.kube/config") {
+		t.Errorf("Failure() did not normalize home path to ~: %q", env.Error.Message)
+	}
+
+	// Directly constructed protocol.Error values (e.g. Server.writeFailure) must
+	// also be sanitized on JSON serialization.
+	direct := Envelope{
+		Version: Version,
+		ID:      "request-6",
+		Type:    "response",
+		Error:   &Error{Code: "kubernetes_error", Message: raw},
+	}
+	encoded, err := json.Marshal(direct)
+	if err != nil {
+		t.Fatalf("marshal direct error envelope: %v", err)
+	}
+	wire := string(encoded)
+	for _, secret := range []string{"admin:s3cr3t", "s3cr3t", "urltok123", "eyJhbGciOiJIUzI1NiJ9", "sig-12345", "/Users/alice", "BEGIN RSA PRIVATE KEY", "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn"} {
+		if strings.Contains(wire, secret) {
+			t.Errorf("JSON wire output leaked %q: %s", secret, wire)
+		}
+	}
+}
+
+func TestSanitizeErrorMessageRedactsSensitiveMaterialAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		input     string
+		forbidden []string
+		required  []string
+	}{
+		{
+			name:      "multiline PEM private key block",
+			input:     "tls parse failed:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0\n-----END RSA PRIVATE KEY-----\nfor context prod",
+			forbidden: []string{"BEGIN RSA PRIVATE KEY", "END RSA PRIVATE KEY", "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn"},
+			required:  []string{"tls parse failed:", "[REDACTED]", "for context prod"},
+		},
+		{
+			name:      "EC and OpenSSH PEM blocks",
+			input:     "keys -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPsecret\n-----END EC PRIVATE KEY----- and -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----",
+			forbidden: []string{"EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "MHcCAQEEIPsecret", "b3BlbnNzaC1rZXktdjE="},
+			required:  []string{"keys [REDACTED] and [REDACTED]"},
+		},
+		{
+			name:      "truncated PEM private key fragment",
+			input:     "failed parsing key: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nfor context prod",
+			forbidden: []string{"BEGIN PRIVATE KEY", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"},
+			required:  []string{"failed parsing key: [REDACTED]", "for context prod"},
+		},
+		{
+			name:      "quoted escaped-newline truncated PEM fragment",
+			input:     `bad key: "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkq" rejected`,
+			forbidden: []string{"BEGIN PRIVATE KEY", "MIIEvAIBADANBgkq"},
+			required:  []string{`bad key: "[REDACTED]" rejected`},
+		},
+		{
+			name:      "Authorization Bearer and Basic headers",
+			input:     "request failed: Authorization: Bearer top-secret-bearer and Authorization: Basic dXNlcjpwYXNz and Authorization: raw-header-secret",
+			forbidden: []string{"top-secret-bearer", "dXNlcjpwYXNz", "raw-header-secret"},
+			required:  []string{"Authorization: Bearer [REDACTED]", "Authorization: Basic [REDACTED]", "Authorization: [REDACTED]"},
+		},
+		{
+			name:      "Go map Authorization header",
+			input:     "headers map[Authorization:[Bearer map-secret-999]]",
+			forbidden: []string{"map-secret-999"},
+			required:  []string{"map[Authorization:[Bearer [REDACTED]]]"},
+		},
+		{
+			name:      "standalone Bearer and Basic tokens",
+			input:     "auth failed with Bearer k8s-tok-xyz123 and Basic YWRtaW46c2VjcmV0.",
+			forbidden: []string{"k8s-tok-xyz123", "YWRtaW46c2VjcmV0"},
+			required:  []string{"Bearer [REDACTED]", "Basic [REDACTED]."},
+		},
+		{
+			name:      "standalone JWT with trailing hyphen",
+			input:     "cannot verify eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQifQ.sig_ABC-123- in request",
+			forbidden: []string{"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQifQ", "sig_ABC-123-"},
+			required:  []string{"cannot verify [REDACTED] in request"},
+		},
+		{
+			name:      "URL embedded userinfo including password with at-sign",
+			input:     `Get "https://ops:p@ssw0rd@10.0.0.10:6443/api/v1/pods": dial tcp, proxy http://proxy-tok@127.0.0.1:8888`,
+			forbidden: []string{"ops:p@ssw0rd", "p@ssw0rd", "proxy-tok"},
+			required:  []string{`https://[REDACTED]@10.0.0.10:6443/api/v1/pods`, `http://[REDACTED]@127.0.0.1:8888`},
+		},
+		{
+			name:      "inline credential key value formats",
+			input:     `token=tok123 password="my secret pass" secret: topsecret client-key-data: LS0tLS1CRUdJTiBSU0E= {"access_token":"ya29.secret","api_key":"sk_live_999"} https://127.0.0.1:6443/api?token=qtok&limit=50`,
+			forbidden: []string{"tok123", "my secret pass", "topsecret", "LS0tLS1CRUdJTiBSU0E=", "ya29.secret", "sk_live_999", "qtok"},
+			required:  []string{`token=[REDACTED]`, `password="[REDACTED]"`, `secret: [REDACTED]`, `client-key-data: [REDACTED]`, `"access_token":"[REDACTED]"`, `"api_key":"[REDACTED]"`, `?token=[REDACTED]&limit=50`},
+		},
+		{
+			name:      "static host home paths macOS and Linux",
+			input:     `open /Users/alice/.kube/config, stat /private/Users/alice/.config/k9s/aliases.yaml, read "/home/bob/.config/k9s/plugins.yaml", uri file:///Users/carol/.kube/config`,
+			forbidden: []string{"/Users/alice", "/private/Users/alice", "/home/bob", "/Users/carol"},
+			required:  []string{"open ~/.kube/config", "stat ~/.config/k9s/aliases.yaml", `read "~/.config/k9s/plugins.yaml"`, "uri file://~/.kube/config"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := SanitizeErrorMessage(tc.input)
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Errorf("SanitizeErrorMessage() leaked %q\n got: %q", secret, got)
+				}
+			}
+			for _, want := range tc.required {
+				if !strings.Contains(got, want) {
+					t.Errorf("SanitizeErrorMessage() missing expected %q\n got: %q", want, got)
+				}
+			}
+			if again := SanitizeErrorMessage(got); again != got {
+				t.Errorf("SanitizeErrorMessage() is not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+			}
+		})
+	}
+}
+
+func TestSanitizeErrorMessageRedactsDynamicHomeEnv(t *testing.T) {
+	customHome := filepath.Join(t.TempDir(), "custom-home")
+	t.Setenv("HOME", customHome)
+
+	input := "open " + filepath.Join(customHome, ".config", "k9s", "aliases.yaml") + ": permission denied"
+	got := SanitizeErrorMessage(input)
+	if strings.Contains(got, customHome) {
+		t.Fatalf("SanitizeErrorMessage() leaked $HOME %q in %q", customHome, got)
+	}
+	want := "open ~/.config/k9s/aliases.yaml: permission denied"
+	if got != want {
+		t.Fatalf("SanitizeErrorMessage() = %q, want %q", got, want)
+	}
+	if again := SanitizeErrorMessage(got); again != got {
+		t.Fatalf("SanitizeErrorMessage() not idempotent: %q vs %q", got, again)
+	}
+}
+
+func TestSanitizeErrorMessagePreservesValidKubernetesMessages(t *testing.T) {
+	t.Parallel()
+
+	preserved := []string{
+		`pods "api-0" is forbidden: User "alice@example.com" cannot get resource "pods/log" in API group "" in the namespace "team-a"`,
+		`secrets "db-creds" is forbidden: User "system:serviceaccount:team-a:viewer" cannot get resource "secrets" in API group "" in the namespace "team-a"`,
+		`secret "tls-cert" not found`,
+		`Pod "web" is invalid: spec.volumes[0].secret: Forbidden: may not specify more than 1 volume type`,
+		`Deployment.apps "web" is invalid: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name: Required value`,
+		`Operation cannot be fulfilled on deployments.apps "web": the object has been modified; please apply your changes to the latest version and try again`,
+		`Basic authentication failed: invalid bearer token.`,
+		`Get "https://api.example.com:6443/users/alice@example.com": dial tcp 10.0.0.1:6443: connect: connection refused`,
+		`Get "https://example.com/home/dashboard": context deadline exceeded`,
+	}
+
+	for _, message := range preserved {
+		got := SanitizeErrorMessage(message)
+		if got != message {
+			t.Errorf("SanitizeErrorMessage() unexpectedly altered valid message:\nwant: %q\n got: %q", message, got)
+		}
+		if again := SanitizeErrorMessage(got); again != got {
+			t.Errorf("SanitizeErrorMessage() not idempotent on %q: %q", message, again)
+		}
 	}
 }
