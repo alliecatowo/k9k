@@ -62,6 +62,7 @@ jobs:
       - uses: actions/checkout@v7
       # Some docs are inputs to the audit, so docs-only changes still run it.
       - name: Audit docs and tooling
+        if: needs.changes.outputs.code == 'false'
         run: Scripts/check-tooling.sh --docs-only
       - uses: actions/setup-go@v7
         if: needs.changes.outputs.code != 'false'

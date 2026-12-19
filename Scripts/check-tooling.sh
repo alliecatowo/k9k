@@ -33,7 +33,7 @@ audit_hygiene() {
 # tools, so CI can run it on Linux for docs-only pull requests.
 if [ "${1:-}" = "--docs-only" ]; then
   audit_hygiene
-  "$root/Scripts/test-preview-safety.sh" --docs-only >/dev/null
+  "$root/Scripts/test-preview-safety.sh" --docs-only
   echo "Documentation audit passed."
   exit 0
 fi
