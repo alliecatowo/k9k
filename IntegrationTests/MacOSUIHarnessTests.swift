@@ -219,6 +219,14 @@ struct MacOSUIHarnessTests {
             recentNavigation: [], discoveredResources: [samplePods], k9sAliases: [], resolveAlias: { _ in nil }
         )
         precondition(ctxMatches.contains(where: { $0.id == "ctx:admin" }), "query 'admin' must surface Context: admin")
+        let switchingMatches = CommandPaletteMatcher.matches(
+            query: "admin", contexts: sampleContexts, activeContextID: "restricted", isConnected: true,
+            namespaces: ["All Namespaces", "team-a"], selectedNamespace: "team-a",
+            isReadOnly: true, isPodSelected: false, canNavigateBack: false, canNavigateForward: false,
+            recentNavigation: [], discoveredResources: [samplePods], k9sAliases: [], resolveAlias: { _ in nil },
+            isSwitchingContext: true
+        )
+        precondition(!switchingMatches.contains(where: { $0.id == "ctx:admin" }), "palette must not offer contexts while a switch is in flight")
 
         let nsMatches = CommandPaletteMatcher.matches(
             query: "team-a", contexts: sampleContexts, activeContextID: "restricted", isConnected: true,

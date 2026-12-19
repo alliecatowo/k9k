@@ -45,7 +45,8 @@ enum CommandPaletteMatcher {
         recentNavigation: [ResourceNavigationEntry],
         discoveredResources: [ResourceType],
         k9sAliases: [K9sAlias],
-        resolveAlias: (String) -> ResourceType?
+        resolveAlias: (String) -> ResourceType?,
+        isSwitchingContext: Bool = false
     ) -> [CommandPaletteItem] {
         let normalized = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         func matchesQuery(_ fields: String...) -> Bool {
@@ -113,7 +114,10 @@ enum CommandPaletteMatcher {
 
         let filteredCommands = commands.filter { matchesQuery($0.title, $0.detail) }
 
-        let contextItems: [CommandPaletteItem] = contexts.compactMap { context in
+        // The store ignores a second selection while one is in flight, so do
+        // not offer a choice that would be dropped silently.
+        let selectable = isSwitchingContext ? [] : contexts
+        let contextItems: [CommandPaletteItem] = selectable.compactMap { context in
             let status = (isConnected && context.id == activeContextID) ? "Active context" : "Switch context"
             guard matchesQuery("context", context.name, context.cluster, status) else { return nil }
             return CommandPaletteItem(
@@ -211,7 +215,8 @@ struct CommandPaletteView: View {
             recentNavigation: store.recentResourceNavigation,
             discoveredResources: store.discoveredResources,
             k9sAliases: store.k9sAliases,
-            resolveAlias: { store.resourceType(forK9sAlias: $0) }
+            resolveAlias: { store.resourceType(forK9sAlias: $0) },
+            isSwitchingContext: store.isSelectingContext
         )
     }
 
