@@ -220,7 +220,14 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
           else
-            gh release create "$tag" artifacts/* --target "$GITHUB_SHA" --title "K9k ${VERSION}" --notes "$notes" --prerelease="$is_prerelease"
+            # An existing tag already fixes the commit. Passing --target then gets
+            # HTTP 403 if main's workflow files have changed since that commit.
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              source_ref=(--verify-tag)
+            else
+              source_ref=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$tag" artifacts/* "${source_ref[@]}" --title "K9k ${VERSION}" --notes "$notes" --prerelease="$is_prerelease"
           fi
 
   update-homebrew:
