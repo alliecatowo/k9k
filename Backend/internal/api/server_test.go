@@ -2961,16 +2961,36 @@ func TestStreamErrorEventsAreRedacted(t *testing.T) {
 	t.Parallel()
 
 	client := &fakeCluster{execErr: errors.New("upgrade failed: Authorization: Bearer stream-secret-tok reading /Users/alice/.kube/config")}
-	envelopes := runRequests(t, client, request("exec-leak", "exec.open", map[string]any{"streamID": "s1", "namespace": "demo", "pod": "api", "command": []string{"true"}}))
-	wire, err := json.Marshal(envelopes)
+	encoded, err := json.Marshal(request("exec-leak", "exec.open", map[string]any{"streamID": "s1", "namespace": "demo", "pod": "api", "command": []string{"true"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(wire), "upgrade failed") {
+	// Keep stdin open until the stream closes: EOF shuts the server down, and a
+	// stream cancelled that way reports "cancelled" instead of its error.
+	input, requests := io.Pipe()
+	var output lockedBuffer
+	done := make(chan error, 1)
+	go func() { done <- NewServer(client, input, &output).Run(context.Background()) }()
+	if _, err := requests.Write(append(encoded, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(output.String(), `"exec.closed"`); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("exec.closed never arrived: %s", output.String())
+		}
+	}
+	if err := requests.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	wire := output.String()
+	if !strings.Contains(wire, "upgrade failed") {
 		t.Fatalf("exec error event missing: %s", wire)
 	}
 	for _, secret := range []string{"stream-secret-tok", "/Users/alice"} {
-		if strings.Contains(string(wire), secret) {
+		if strings.Contains(wire, secret) {
 			t.Errorf("stream events leaked %q: %s", secret, wire)
 		}
 	}
