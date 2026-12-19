@@ -94,6 +94,7 @@ type fakeCluster struct {
 	helmUpgradePlans  []HelmUpgradeRequest
 	helmUpgrades      []HelmUpgradeRequest
 	logs              []PodLogRequest
+	logsFn            func(context.Context, PodLogRequest) (io.ReadCloser, error)
 	execs             []PodExecRequest
 	execFn            func(context.Context, PodExecRequest, PodExecStreams) error
 	manifests         []resourceCall
@@ -330,11 +331,15 @@ func (f *fakeCluster) ApplyManifest(_ context.Context, request ManifestApplyRequ
 	return request.Object.DeepCopy(), nil
 }
 
-func (f *fakeCluster) PodLogs(_ context.Context, request PodLogRequest) (io.ReadCloser, error) {
+func (f *fakeCluster) PodLogs(ctx context.Context, request PodLogRequest) (io.ReadCloser, error) {
 	f.mu.Lock()
 	f.logs = append(f.logs, request)
 	err := f.logsErr
+	callback := f.logsFn
 	f.mu.Unlock()
+	if callback != nil {
+		return callback(ctx, request)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2527,6 +2532,426 @@ func TestServerRolloutHistoryDistinguishesGetWorkloadFromListRevisions403(t *tes
 			t.Fatalf("rollout-list details.name = %#v, want empty/omitted", name)
 		}
 	})
+}
+
+type errAfterLineReader struct {
+	line []byte
+	read bool
+	err  error
+}
+
+func (r *errAfterLineReader) Read(p []byte) (int, error) {
+	if !r.read {
+		r.read = true
+		return copy(p, r.line), nil
+	}
+	return 0, r.err
+}
+
+func (r *errAfterLineReader) Close() error { return nil }
+
+func TestServerLogsStreamReattachAfterCompletionAndCancel(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		attempt int
+	)
+	var pipeWriter *io.PipeWriter
+	t.Cleanup(func() {
+		mu.Lock()
+		pw := pipeWriter
+		mu.Unlock()
+		if pw != nil {
+			_ = pw.Close()
+		}
+	})
+
+	client := &fakeCluster{
+		logsFn: func(_ context.Context, req PodLogRequest) (io.ReadCloser, error) {
+			mu.Lock()
+			attempt++
+			current := attempt
+			mu.Unlock()
+			switch current {
+			case 1:
+				if req.Follow {
+					t.Errorf("attempt 1 follow = true, want false")
+				}
+				return io.NopCloser(strings.NewReader("2026-12-16T00:00:01Z boot\n2026-12-16T00:00:02Z ready\n")), nil
+			case 2:
+				if !req.Follow {
+					t.Errorf("attempt 2 follow = false, want true")
+				}
+				pr, pw := io.Pipe()
+				mu.Lock()
+				pipeWriter = pw
+				mu.Unlock()
+				go func() {
+					_, _ = io.WriteString(pw, "2026-12-16T00:00:03Z live-tick\n")
+				}()
+				return pr, nil
+			default:
+				return io.NopCloser(strings.NewReader("2026-12-16T00:00:04Z reattached\n")), nil
+			}
+		},
+	}
+
+	inputReader, inputWriter := io.Pipe()
+	var output lockedBuffer
+	server := NewServer(client, inputReader, &output)
+	done := make(chan error, 1)
+	go func() { done <- server.Run(context.Background()) }()
+
+	// 1. Initial non-following snapshot streams 2 lines and completes.
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-1", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","container":"web","follow":false,"timestamps":true}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-1", "response") &&
+			countEnvelopes(values, "logs.data") >= 2 &&
+			countEnvelopes(values, "logs.closed") >= 1
+	})
+
+	// 2. Immediate reattach with the same streamID enters live follow, emits a
+	// line, and unblocks cleanly when cancelled.
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-2", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","container":"web","follow":true,"timestamps":true}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-2", "response") && countEnvelopes(values, "logs.data") >= 3
+	})
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "cancel-2", Operation: "stream.cancel", StreamID: "pod-logs",
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "cancel-2", "response") && countEnvelopes(values, "logs.closed") >= 2
+	})
+
+	// 3. Reattach again with the same streamID immediately after cancellation.
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-3", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","container":"web","follow":false,"timestamps":true}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-3", "response") &&
+			countEnvelopes(values, "logs.data") >= 4 &&
+			countEnvelopes(values, "logs.closed") >= 3
+	})
+
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not stop after input closed")
+	}
+
+	values := decodeEnvelopes(t, output.String())
+	for _, id := range []string{"logs-1", "logs-2", "logs-3"} {
+		if resp := envelopeByID(t, values, id); resp.Error != nil {
+			t.Fatalf("%s unexpectedly failed: %#v", id, resp.Error)
+		}
+	}
+	if cancelResp := mustObject(t, envelopeByID(t, values, "cancel-2").Result); cancelResp["cancelled"] != true {
+		t.Fatalf("cancel-2 result = %#v, want cancelled=true", cancelResp)
+	}
+	if countEnvelopes(values, "logs.error") != 0 {
+		t.Fatalf("cancelled/completed log streams emitted unexpected logs.error: %#v", values)
+	}
+	var lines []string
+	var closeReasons []string
+	for _, env := range values {
+		switch env.Type {
+		case "logs.data":
+			line, _ := mustObject(t, env.Result)["line"].(string)
+			lines = append(lines, line)
+		case "logs.closed":
+			reason, _ := mustObject(t, env.Result)["reason"].(string)
+			closeReasons = append(closeReasons, reason)
+		}
+	}
+	wantLines := []string{
+		"2026-12-16T00:00:01Z boot",
+		"2026-12-16T00:00:02Z ready",
+		"2026-12-16T00:00:03Z live-tick",
+		"2026-12-16T00:00:04Z reattached",
+	}
+	if !reflect.DeepEqual(lines, wantLines) {
+		t.Fatalf("streamed lines = %#v, want %#v", lines, wantLines)
+	}
+	wantReasons := []string{"completed", "cancelled", "completed"}
+	if !reflect.DeepEqual(closeReasons, wantReasons) {
+		t.Fatalf("close reasons = %#v, want %#v", closeReasons, wantReasons)
+	}
+	if got := server.activeStreamCount(); got != 0 {
+		t.Fatalf("activeStreamCount = %d, want 0", got)
+	}
+}
+
+func TestServerLogsMidStreamReadErrorEmitsLogsErrorAndAllowsReattach(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		attempt int
+	)
+	client := &fakeCluster{
+		logsFn: func(_ context.Context, _ PodLogRequest) (io.ReadCloser, error) {
+			mu.Lock()
+			attempt++
+			current := attempt
+			mu.Unlock()
+			if current == 1 {
+				return &errAfterLineReader{
+					line: []byte("before-drop\n"),
+					err:  errors.New("stream reset by peer"),
+				}, nil
+			}
+			return io.NopCloser(strings.NewReader("recovered-line\n")), nil
+		},
+	}
+
+	inputReader, inputWriter := io.Pipe()
+	var output lockedBuffer
+	server := NewServer(client, inputReader, &output)
+	done := make(chan error, 1)
+	go func() { done <- server.Run(context.Background()) }()
+
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-drop", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","follow":true}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-drop", "response") &&
+			hasEnvelope(values, "", "logs.error") &&
+			countEnvelopes(values, "logs.closed") >= 1
+	})
+
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-reattach", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","follow":false}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-reattach", "response") &&
+			countEnvelopes(values, "logs.data") >= 2 &&
+			countEnvelopes(values, "logs.closed") >= 2
+	})
+
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	values := decodeEnvelopes(t, output.String())
+	if resp := envelopeByID(t, values, "logs-reattach"); resp.Error != nil {
+		t.Fatalf("reattach after mid-stream error failed: %#v", resp.Error)
+	}
+	var sawResetError bool
+	var closeReasons []string
+	for _, env := range values {
+		if env.Type == "logs.error" {
+			msg, _ := mustObject(t, env.Result)["message"].(string)
+			if strings.Contains(msg, "stream reset by peer") {
+				sawResetError = true
+			}
+		}
+		if env.Type == "logs.closed" {
+			reason, _ := mustObject(t, env.Result)["reason"].(string)
+			closeReasons = append(closeReasons, reason)
+		}
+	}
+	if !sawResetError {
+		t.Fatalf("missing mid-stream logs.error event: %#v", values)
+	}
+	if want := []string{"error", "completed"}; !reflect.DeepEqual(closeReasons, want) {
+		t.Fatalf("close reasons = %#v, want %#v", closeReasons, want)
+	}
+	if got := server.activeStreamCount(); got != 0 {
+		t.Fatalf("activeStreamCount = %d, want 0", got)
+	}
+}
+
+func TestServerLogsRBAC403ReleasesSlotAndAllowsRecoveryReattach(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		denied = true
+	)
+	client := &fakeCluster{
+		logsFn: func(_ context.Context, _ PodLogRequest) (io.ReadCloser, error) {
+			mu.Lock()
+			isDenied := denied
+			mu.Unlock()
+			if isDenied {
+				return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "web-0", errors.New("pods/log denied"))
+			}
+			return io.NopCloser(strings.NewReader("recovered after rbac\n")), nil
+		},
+	}
+
+	inputReader, inputWriter := io.Pipe()
+	var output lockedBuffer
+	server := NewServer(client, inputReader, &output)
+	done := make(chan error, 1)
+	go func() { done <- server.Run(context.Background()) }()
+
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-403", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","container":"web","follow":false}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-403", "response")
+	})
+
+	deniedResp := envelopeByID(t, decodeEnvelopes(t, output.String()), "logs-403")
+	if deniedResp.Error == nil || deniedResp.Error.Code != "kubernetes_error" {
+		t.Fatalf("logs-403 response = %#v, want kubernetes_error", deniedResp)
+	}
+	details, ok := deniedResp.Error.Details.(map[string]any)
+	if !ok {
+		t.Fatalf("logs-403 missing details: %#v", deniedResp.Error)
+	}
+	if details["category"] != "forbidden" || details["verb"] != "get" || details["resource"] != "pods" || details["subresource"] != "log" || details["namespace"] != "team-a" || details["name"] != "web-0" || details["scope"] != "namespace" {
+		t.Fatalf("logs-403 details = %#v", details)
+	}
+	if got := server.activeStreamCount(); got != 0 {
+		t.Fatalf("activeStreamCount after 403 = %d, want 0", got)
+	}
+
+	mu.Lock()
+	denied = false
+	mu.Unlock()
+
+	writeRequest(t, inputWriter, protocol.Request{
+		Version: protocol.Version, ID: "logs-ok", Operation: "logs.open", StreamID: "pod-logs",
+		Params: json.RawMessage(`{"namespace":"team-a","pod":"web-0","container":"web","follow":false}`),
+	})
+	waitFor(t, &output, func(values []protocol.Envelope) bool {
+		return hasEnvelope(values, "logs-ok", "response") &&
+			hasEnvelope(values, "", "logs.data") &&
+			hasEnvelope(values, "", "logs.closed")
+	})
+
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	values := decodeEnvelopes(t, output.String())
+	if resp := envelopeByID(t, values, "logs-ok"); resp.Error != nil {
+		t.Fatalf("logs-ok unexpectedly failed: %#v", resp.Error)
+	}
+	var sawRecoveredLine, sawCompletedClose bool
+	for _, env := range values {
+		if env.Type == "logs.data" && mustObject(t, env.Result)["line"] == "recovered after rbac" {
+			sawRecoveredLine = true
+		}
+		if env.Type == "logs.closed" && mustObject(t, env.Result)["reason"] == "completed" {
+			sawCompletedClose = true
+		}
+	}
+	if !sawRecoveredLine || !sawCompletedClose {
+		t.Fatalf("missing recovered log stream lifecycle (line=%t closed=%t): %#v", sawRecoveredLine, sawCompletedClose, values)
+	}
+	if got := server.activeStreamCount(); got != 0 {
+		t.Fatalf("activeStreamCount after recovery = %d, want 0", got)
+	}
+}
+
+func TestServerRolloutHistoryAndReadOnlyRollbackGuard(t *testing.T) {
+	client := &fakeCluster{
+		rolloutHistory: RolloutHistory{
+			WorkloadKind: "Deployment", WorkloadName: "web", Namespace: "team-a", CurrentRevision: "2",
+			Revisions: []RolloutRevision{
+				{Kind: "ReplicaSet", Name: "web-rev2", UID: "rs-uid-2", Revision: "2", Status: "Active", Active: true, RollbackEligible: false},
+				{Kind: "ReplicaSet", Name: "web-rev1", UID: "rs-uid-1", Revision: "1", Status: "Inactive", Active: false, RollbackEligible: true},
+			},
+		},
+	}
+
+	inputReader, inputWriter := io.Pipe()
+	var output lockedBuffer
+	server := NewServer(client, inputReader, &output)
+	done := make(chan error, 1)
+	go func() { done <- server.Run(context.Background()) }()
+
+	writeRequest(t, inputWriter, request("ro-on", "policy.readOnly", map[string]any{"enabled": true}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "ro-on", "response") })
+
+	writeRequest(t, inputWriter, request("history", "rollout.history", map[string]any{
+		"group": "apps", "version": "v1", "resource": "deployments",
+		"namespace": "team-a", "name": "web", "expectedUID": "dep-uid-1",
+	}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "history", "response") })
+
+	writeRequest(t, inputWriter, request("rollback-ro", "deployment.rollback", map[string]any{
+		"namespace": "team-a", "replicaSet": "web-rev1", "expectedRSUID": "rs-uid-1", "confirm": true,
+	}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "rollback-ro", "response") })
+
+	writeRequest(t, inputWriter, request("ro-off", "policy.readOnly", map[string]any{"enabled": false}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "ro-off", "response") })
+
+	writeRequest(t, inputWriter, request("rollback-unconfirmed", "deployment.rollback", map[string]any{
+		"namespace": "team-a", "replicaSet": "web-rev1", "expectedRSUID": "rs-uid-1",
+	}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "rollback-unconfirmed", "response") })
+
+	writeRequest(t, inputWriter, request("rollback-ok", "deployment.rollback", map[string]any{
+		"namespace": "team-a", "replicaSet": "web-rev1", "expectedRSUID": "rs-uid-1", "confirm": true,
+	}))
+	waitFor(t, &output, func(values []protocol.Envelope) bool { return hasEnvelope(values, "rollback-ok", "response") })
+
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	values := decodeEnvelopes(t, output.String())
+	historyResp := envelopeByID(t, values, "history")
+	if historyResp.Error != nil {
+		t.Fatalf("rollout.history in read-only mode failed: %#v", historyResp.Error)
+	}
+	history := decodeResult[RolloutHistory](t, historyResp.Result)
+	if history.CurrentRevision != "2" || len(history.Revisions) != 2 || !history.Revisions[0].Active || !history.Revisions[1].RollbackEligible {
+		t.Fatalf("history = %#v", history)
+	}
+	if got := envelopeByID(t, values, "rollback-ro").Error; got == nil || got.Code != "read_only" {
+		t.Fatalf("read-only rollback error = %#v, want read_only", got)
+	}
+	if got := envelopeByID(t, values, "rollback-unconfirmed").Error; got == nil || got.Code != "confirmation_required" {
+		t.Fatalf("unconfirmed rollback error = %#v, want confirmation_required", got)
+	}
+	if got := envelopeByID(t, values, "rollback-ok").Error; got != nil {
+		t.Fatalf("confirmed rollback error = %#v", got)
+	}
+	client.mu.Lock()
+	rollbacks := append([]DeploymentRollbackRequest(nil), client.rollbacks...)
+	client.mu.Unlock()
+	if want := []DeploymentRollbackRequest{{Namespace: "team-a", ReplicaSet: "web-rev1", ExpectedRSUID: "rs-uid-1"}}; !reflect.DeepEqual(rollbacks, want) {
+		t.Fatalf("rollbacks = %#v, want %#v", rollbacks, want)
+	}
+
+	forbiddenClient := &fakeCluster{
+		rollbackDeploymentErr: apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", errors.New("deployments update denied")),
+	}
+	forbiddenResp := envelopeByID(t, runRequests(t, forbiddenClient, request("rollback-403", "deployment.rollback", map[string]any{
+		"namespace": "team-a", "replicaSet": "web-rev1", "expectedRSUID": "rs-uid-1", "confirm": true,
+	})), "rollback-403")
+	if forbiddenResp.Error == nil || forbiddenResp.Error.Code != "kubernetes_error" {
+		t.Fatalf("rollback-403 error = %#v, want kubernetes_error", forbiddenResp.Error)
+	}
+	details, ok := forbiddenResp.Error.Details.(map[string]any)
+	if !ok || details["category"] != "forbidden" || details["verb"] != "update" || details["group"] != "apps" || details["resource"] != "deployments" || details["name"] != "web" || details["namespace"] != "team-a" {
+		t.Fatalf("rollback-403 details = %#v", forbiddenResp.Error.Details)
+	}
 }
 
 var _ ClusterClient = (*fakeCluster)(nil)

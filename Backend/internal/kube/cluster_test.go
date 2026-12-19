@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -23,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -604,5 +608,468 @@ func TestDrainNodeBlocksUncontrolledPodsUnlessForced(t *testing.T) {
 		if evicted["bare"] != force {
 			t.Errorf("force=%v: bare Pod evicted=%v, blocked=%#v", force, evicted["bare"], result.Blocked)
 		}
+	}
+}
+
+func TestCheckAccessCoversAllowedDefaultDenyUnverifiedAndAPIError(t *testing.T) {
+	t.Run("allowed trims input attributes", func(t *testing.T) {
+		typed := fake.NewSimpleClientset()
+		typed.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+			review := action.(clientgotesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview)
+			attrs := review.Spec.ResourceAttributes
+			if attrs.Verb != "get" || attrs.Resource != "pods" || attrs.Subresource != "log" || attrs.Namespace != "team-a" {
+				t.Errorf("unexpected attributes: %#v", attrs)
+			}
+			return true, &authorizationv1.SelfSubjectAccessReview{
+				Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true, Denied: false},
+			}, nil
+		})
+		result, err := (&Cluster{typed: typed}).CheckAccess(context.Background(), api.AccessCheck{
+			Verb: " get ", Version: " v1 ", Resource: " pods ", Subresource: " log ", Namespace: " team-a ",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.Allowed || result.Denied || result.EvaluationError != "" {
+			t.Fatalf("allowed review = %#v", result)
+		}
+	})
+
+	t.Run("implicit RBAC default deny", func(t *testing.T) {
+		typed := fake.NewSimpleClientset()
+		typed.PrependReactor("create", "selfsubjectaccessreviews", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, &authorizationv1.SelfSubjectAccessReview{
+				Status: authorizationv1.SubjectAccessReviewStatus{Allowed: false, Denied: false},
+			}, nil
+		})
+		result, err := (&Cluster{typed: typed}).CheckAccess(context.Background(), api.AccessCheck{Verb: "list", Resource: "pods"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Allowed || result.Denied || result.EvaluationError != "" {
+			t.Fatalf("implicit deny review = %#v", result)
+		}
+	})
+
+	t.Run("unverified authorizer evaluation error", func(t *testing.T) {
+		typed := fake.NewSimpleClientset()
+		typed.PrependReactor("create", "selfsubjectaccessreviews", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, &authorizationv1.SelfSubjectAccessReview{
+				Status: authorizationv1.SubjectAccessReviewStatus{
+					Allowed:         false,
+					Denied:          false,
+					EvaluationError: "webhook authorizer timed out",
+				},
+			}, nil
+		})
+		result, err := (&Cluster{typed: typed}).CheckAccess(context.Background(), api.AccessCheck{Verb: "update", Group: "apps", Version: "v1", Resource: "deployments", Namespace: "team-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Allowed || result.EvaluationError != "webhook authorizer timed out" {
+			t.Fatalf("unverified review = %#v", result)
+		}
+	})
+
+	t.Run("selfsubjectaccessreview forbidden error", func(t *testing.T) {
+		typed := fake.NewSimpleClientset()
+		typed.PrependReactor("create", "selfsubjectaccessreviews", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "authorization.k8s.io", Resource: "selfsubjectaccessreviews"}, "", errors.New("ssar forbidden"))
+		})
+		_, err := (&Cluster{typed: typed}).CheckAccess(context.Background(), api.AccessCheck{Verb: "get", Resource: "pods"})
+		if !apierrors.IsForbidden(err) {
+			t.Fatalf("err = %v, want Forbidden", err)
+		}
+	})
+}
+
+func TestEffectiveRBACPartialForbiddenDanglingAndClusterRoleDeduplication(t *testing.T) {
+	objects := []runtime.Object{
+		&rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "view"},
+			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list"}}},
+		},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-a-view", Namespace: "team-a"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice"}},
+		},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-b-view", Namespace: "team-b"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice"}},
+		},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "dangling-rb", Namespace: "team-a"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "deleted-role"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice"}},
+		},
+		&rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "forbidden-crb"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "secret-admin"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice"}},
+		},
+	}
+	typed := fake.NewSimpleClientset(objects...)
+	viewFetches := 0
+	typed.PrependReactor("get", "clusterroles", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		getAction := action.(clientgotesting.GetAction)
+		switch getAction.GetName() {
+		case "view":
+			viewFetches++
+			return false, nil, nil
+		case "secret-admin":
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "rbac.authorization.k8s.io", Resource: "clusterroles"}, "secret-admin", errors.New("cannot get clusterrole"))
+		default:
+			return false, nil, nil
+		}
+	})
+
+	analysis, err := (&Cluster{typed: typed}).EffectiveRBAC(context.Background(), api.EffectiveRBACRequest{
+		SubjectKind: "User", SubjectName: "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if viewFetches != 1 {
+		t.Errorf("ClusterRole view was fetched %d times across two namespaces, want 1 deduplicated fetch", viewFetches)
+	}
+	if len(analysis.Bindings) != 4 {
+		t.Fatalf("bindings count = %d, want 4: %#v", len(analysis.Bindings), analysis.Bindings)
+	}
+
+	// Ensure unresolved bindings serialize rules as [] (never null, which breaks Swift decoding).
+	encoded, err := json.Marshal(analysis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"rules":null`) {
+		t.Fatalf("EffectiveRBAC JSON serialized null rules slice: %s", encoded)
+	}
+
+	var sawDangling, sawForbidden bool
+	for _, binding := range analysis.Bindings {
+		switch binding.Name {
+		case "dangling-rb":
+			sawDangling = true
+			if binding.RoleResolved || !strings.Contains(binding.Warning, "not found") || !strings.Contains(binding.Warning, "dangling") {
+				t.Errorf("dangling-rb = %#v, want unresolved not-found/dangling warning", binding)
+			}
+		case "forbidden-crb":
+			sawForbidden = true
+			if binding.RoleResolved || !strings.Contains(binding.Warning, "Permission denied") || !strings.Contains(binding.Warning, "clusterroles") {
+				t.Errorf("forbidden-crb = %#v, want unresolved forbidden clusterrole warning", binding)
+			}
+		}
+	}
+	if !sawDangling || !sawForbidden {
+		t.Fatalf("missing expected unresolved bindings: dangling=%v forbidden=%v", sawDangling, sawForbidden)
+	}
+}
+
+func TestEffectiveRBACLeastPrivilegeNamespaceRecoveryAndRedaction(t *testing.T) {
+	objects := []runtime.Object{
+		&rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-a-pods", Namespace: "team-a"},
+			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list"}}},
+		},
+		&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "alice-team-a", Namespace: "team-a"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "team-a-pods"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "alice"}},
+		},
+	}
+	typed := fake.NewSimpleClientset(objects...)
+	typed.PrependReactor("list", "rolebindings", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "" {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "rbac.authorization.k8s.io", Resource: "rolebindings"},
+				"",
+				errors.New("denied at https://secret-control-plane.example.test:6443 with Bearer super-secret-bearer-token"),
+			)
+		}
+		return false, nil, nil
+	})
+	typed.PrependReactor("list", "clusterrolebindings", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"},
+			"",
+			errors.New("clusterrolebindings forbidden"),
+		)
+	})
+
+	cluster := &Cluster{typed: typed}
+
+	// 1. Cluster-wide inspection fails cleanly with actionable namespace-scoping guidance and zero secret leakage.
+	clusterWide, err := cluster.EffectiveRBAC(context.Background(), api.EffectiveRBACRequest{
+		SubjectKind: "User", SubjectName: "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clusterWide.Bindings) != 0 {
+		t.Fatalf("expected 0 bindings when cluster-wide RBAC lists are forbidden, got %#v", clusterWide.Bindings)
+	}
+	joinedWarnings := strings.Join(clusterWide.Warnings, "\n")
+	if !strings.Contains(joinedWarnings, "Limit RoleBindings to a specific namespace") {
+		t.Errorf("expected namespace-scoping recovery guidance in warnings: %s", joinedWarnings)
+	}
+	if !strings.Contains(joinedWarnings, "ClusterRoleBindings") {
+		t.Errorf("expected ClusterRoleBindings warning in: %s", joinedWarnings)
+	}
+	for _, canary := range []string{"secret-control-plane.example.test", "super-secret-bearer-token"} {
+		if strings.Contains(joinedWarnings, canary) {
+			t.Errorf("EffectiveRBAC warning leaked %q: %s", canary, joinedWarnings)
+		}
+	}
+
+	// 2. Narrowing bindingNamespace to team-a recovers namespaced grants while retaining ClusterRoleBindings warning.
+	scoped, err := cluster.EffectiveRBAC(context.Background(), api.EffectiveRBACRequest{
+		SubjectKind: "User", SubjectName: "alice", BindingNamespace: "team-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scoped.Bindings) != 1 || scoped.Bindings[0].Name != "alice-team-a" || !scoped.Bindings[0].RoleResolved {
+		t.Fatalf("scoped recovery bindings = %#v, want resolved alice-team-a", scoped.Bindings)
+	}
+}
+
+func TestLocalTLSFakeAPIServerCheckAccessAndEffectiveRBACRecovery(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		isRestricted := auth == "Bearer restricted-token"
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var review authorizationv1.SelfSubjectAccessReview
+			if _, _, err := scheme.Codecs.UniversalDeserializer().Decode(body, nil, &review); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			attrs := review.Spec.ResourceAttributes
+			allowed := true
+			denied := false
+			reason := ""
+			if isRestricted && attrs != nil {
+				if attrs.Resource == "pods" && attrs.Verb == "list" && attrs.Namespace == "" {
+					allowed = false
+				} else if attrs.Resource == "pods" && attrs.Subresource == "log" {
+					allowed = false
+					denied = true
+					reason = "least-privilege role omits pods/log"
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "authorization.k8s.io/v1",
+				"kind":       "SelfSubjectAccessReview",
+				"status": map[string]any{
+					"allowed": allowed,
+					"denied":  denied,
+					"reason":  reason,
+				},
+			})
+
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/team-a/rolebindings":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "RoleBindingList",
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "api-pod-reader", "namespace": "team-a"},
+					"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "pod-reader"},
+					"subjects": []map[string]any{{"kind": "ServiceAccount", "name": "api", "namespace": "team-a"}},
+				}},
+			})
+
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/team-a/roles/pod-reader":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "Role",
+				"metadata":   map[string]any{"name": "pod-reader", "namespace": "team-a"},
+				"rules":      []map[string]any{{"apiGroups": []string{""}, "resources": []string{"pods"}, "verbs": []string{"get", "list"}}},
+			})
+
+		case "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings":
+			if isRestricted {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "code": 403,
+					"message": `clusterrolebindings.rbac.authorization.k8s.io is forbidden`,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "ClusterRoleBindingList",
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "api-events"},
+					"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "events-reader"},
+					"subjects": []map[string]any{{"kind": "ServiceAccount", "name": "api", "namespace": "team-a"}},
+				}},
+			})
+
+		case "/apis/rbac.authorization.k8s.io/v1/clusterroles/events-reader":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "ClusterRole",
+				"metadata":   map[string]any{"name": "events-reader"},
+				"rules":      []map[string]any{{"apiGroups": []string{""}, "resources": []string{"events"}, "verbs": []string{"list"}}},
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404, "message": "not found"})
+		}
+	}))
+	defer server.Close()
+
+	kubeconfigPath := filepath.Join(t.TempDir(), "rbac-synthetic.yaml")
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{
+		CurrentContext: "restricted",
+		Contexts: map[string]*clientcmdapi.Context{
+			"restricted": {Cluster: "loopback", AuthInfo: "restricted", Namespace: "team-a"},
+			"admin":      {Cluster: "loopback", AuthInfo: "admin", Namespace: "team-a"},
+		},
+		Clusters: map[string]*clientcmdapi.Cluster{
+			"loopback": {Server: server.URL, InsecureSkipTLSVerify: true},
+		},
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{
+			"restricted": {Token: "restricted-token"},
+			"admin":      {Token: "admin-token"},
+		},
+	}, kubeconfigPath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", kubeconfigPath)
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	cluster, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Restricted context: cluster-wide list denied, namespace-scoped list allowed, pods/log denied.
+	clusterPods, err := cluster.CheckAccess(context.Background(), api.AccessCheck{Verb: "list", Version: "v1", Resource: "pods"})
+	if err != nil || clusterPods.Allowed {
+		t.Fatalf("restricted cluster pods CheckAccess = %#v err=%v, want allowed=false", clusterPods, err)
+	}
+	nsPods, err := cluster.CheckAccess(context.Background(), api.AccessCheck{Verb: "list", Version: "v1", Resource: "pods", Namespace: "team-a"})
+	if err != nil || !nsPods.Allowed {
+		t.Fatalf("restricted team-a pods CheckAccess = %#v err=%v, want allowed=true", nsPods, err)
+	}
+	logsCheck, err := cluster.CheckAccess(context.Background(), api.AccessCheck{Verb: "get", Version: "v1", Resource: "pods", Subresource: "log", Namespace: "team-a", Name: "web-0"})
+	if err != nil || logsCheck.Allowed || !logsCheck.Denied {
+		t.Fatalf("restricted pods/log CheckAccess = %#v err=%v, want allowed=false denied=true", logsCheck, err)
+	}
+
+	// Restricted EffectiveRBAC resolves team-a RoleBinding while reporting ClusterRoleBindings 403.
+	partialRBAC, err := cluster.EffectiveRBAC(context.Background(), api.EffectiveRBACRequest{
+		SubjectKind: "ServiceAccount", SubjectName: "api", SubjectNamespace: "team-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partialRBAC.Bindings) != 1 || !partialRBAC.Bindings[0].RoleResolved {
+		t.Fatalf("restricted EffectiveRBAC bindings = %#v, want 1 resolved RoleBinding", partialRBAC.Bindings)
+	}
+	if !strings.Contains(strings.Join(partialRBAC.Warnings, "\n"), "ClusterRoleBindings") {
+		t.Errorf("restricted EffectiveRBAC missing ClusterRoleBindings warning: %#v", partialRBAC.Warnings)
+	}
+
+	// Switching to admin recovers both pods/log CheckAccess and ClusterRoleBindings inspection.
+	if err := cluster.SelectContext("admin"); err != nil {
+		t.Fatalf("SelectContext(admin) = %v", err)
+	}
+	adminLogs, err := cluster.CheckAccess(context.Background(), api.AccessCheck{Verb: "get", Version: "v1", Resource: "pods", Subresource: "log", Namespace: "team-a", Name: "web-0"})
+	if err != nil || !adminLogs.Allowed {
+		t.Fatalf("admin pods/log CheckAccess = %#v err=%v, want allowed=true", adminLogs, err)
+	}
+	fullRBAC, err := cluster.EffectiveRBAC(context.Background(), api.EffectiveRBACRequest{
+		SubjectKind: "ServiceAccount", SubjectName: "api", SubjectNamespace: "team-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fullRBAC.Bindings) != 2 {
+		t.Fatalf("admin EffectiveRBAC bindings = %#v, want 2 (ClusterRoleBinding + RoleBinding)", fullRBAC.Bindings)
+	}
+}
+
+func TestRolloutHistoryReturnsBoundedStatefulSetControllerRevisions(t *testing.T) {
+	controller := true
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "demo", UID: types.UID("sts-uid")},
+		Status: appsv1.StatefulSetStatus{
+			CurrentRevision: "db-rev2",
+			UpdateRevision:  "db-rev3",
+		},
+	}
+	owner := metav1.OwnerReference{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "db", UID: sts.UID, Controller: &controller,
+	}
+	rev1 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "db-rev1", Namespace: "demo", UID: types.UID("cr-1"), OwnerReferences: []metav1.OwnerReference{owner}},
+		Revision:   1,
+	}
+	rev2 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "db-rev2", Namespace: "demo", UID: types.UID("cr-2"), OwnerReferences: []metav1.OwnerReference{owner}},
+		Revision:   2,
+	}
+	rev3 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "db-rev3", Namespace: "demo", UID: types.UID("cr-3"), OwnerReferences: []metav1.OwnerReference{owner}},
+		Revision:   3,
+	}
+	unrelated := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-rev1", Namespace: "demo", UID: types.UID("cr-other")},
+		Revision:   99,
+	}
+
+	cluster := &Cluster{typed: fake.NewSimpleClientset(sts, rev1, rev2, rev3, unrelated)}
+	history, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{
+		Group: "apps", Version: "v1", Resource: "statefulsets", Namespace: "demo", Name: "db", ExpectedUID: "sts-uid",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if history.WorkloadKind != "StatefulSet" || history.WorkloadName != "db" || history.CurrentRevision != "db-rev2" || history.UpdatedRevision != "db-rev3" {
+		t.Fatalf("statefulset history header = %#v", history)
+	}
+	if len(history.Revisions) != 3 {
+		t.Fatalf("expected 3 owned controller revisions, got %#v", history.Revisions)
+	}
+	if history.Revisions[0].Name != "db-rev3" || history.Revisions[0].Status != "Updating" || !history.Revisions[0].Active || history.Revisions[0].RollbackEligible {
+		t.Errorf("rev3 = %#v, want Updating/Active/not-rollback-eligible", history.Revisions[0])
+	}
+	if history.Revisions[1].Name != "db-rev2" || history.Revisions[1].Status != "Current" || !history.Revisions[1].Active {
+		t.Errorf("rev2 = %#v, want Current/Active", history.Revisions[1])
+	}
+	if history.Revisions[2].Name != "db-rev1" || history.Revisions[2].Status != "Historical" || history.Revisions[2].Active {
+		t.Errorf("rev1 = %#v, want Historical/Inactive", history.Revisions[2])
+	}
+
+	if _, err := cluster.RolloutHistory(context.Background(), api.RolloutHistoryRequest{
+		Group: "apps", Version: "v1", Resource: "statefulsets", Namespace: "demo", Name: "db", ExpectedUID: "stale-uid",
+	}); !errors.Is(err, api.ErrManifestIdentityMismatch) {
+		t.Fatalf("stale UID err = %v, want ErrManifestIdentityMismatch", err)
+	}
+
+	deniedTyped := fake.NewSimpleClientset(sts)
+	deniedTyped.PrependReactor("list", "controllerrevisions", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "controllerrevisions"}, "", errors.New("list cr denied"))
+	})
+	_, err = (&Cluster{typed: deniedTyped}).RolloutHistory(context.Background(), api.RolloutHistoryRequest{
+		Group: "apps", Version: "v1", Resource: "statefulsets", Namespace: "demo", Name: "db", ExpectedUID: "sts-uid",
+	})
+	var actionErr *api.ResourceActionError
+	if !errors.As(err, &actionErr) || actionErr.Verb != "list" || actionErr.Resource != "controllerrevisions" || !apierrors.IsForbidden(err) {
+		t.Fatalf("forbidden controllerrevisions err = %T (%v), want *api.ResourceActionError(list/controllerrevisions)", err, err)
 	}
 }

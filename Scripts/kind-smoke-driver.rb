@@ -325,10 +325,109 @@ def assert_rollout_history_ok(history, label)
   assert_true(history["namespace"] == "k9k-fixtures", "#{label}: expected namespace=k9k-fixtures, got '#{history['namespace']}'")
   revisions = history["revisions"]
   assert_true(revisions.is_a?(Array) && revisions.length >= 2, "#{label}: expected >= 2 rollout revisions, got #{revisions.is_a?(Array) ? revisions.length : 'non-array'}")
+  all_replicasets = revisions.all? { |r| r.is_a?(Hash) && r["kind"] == "ReplicaSet" }
+  assert_true(all_replicasets, "#{label}: expected all Deployment revisions to have kind=ReplicaSet")
   has_active = revisions.any? { |r| r.is_a?(Hash) && r["active"] == true }
   has_rollback_candidate = revisions.any? { |r| r.is_a?(Hash) && r["active"] == false && r["rollbackEligible"] == true }
   assert_true(has_active, "#{label}: expected at least one active revision")
   assert_true(has_rollback_candidate, "#{label}: expected at least one inactive rollback-eligible revision")
+end
+
+def assert_statefulset_rollout_history_ok(history, label)
+  assert_true(history.is_a?(Hash), "#{label}: expected rollout.history object")
+  assert_true(history["workloadKind"] == "StatefulSet", "#{label}: expected workloadKind=StatefulSet, got '#{history['workloadKind']}'")
+  assert_true(history["workloadName"] == "database", "#{label}: expected workloadName=database, got '#{history['workloadName']}'")
+  assert_true(history["namespace"] == "k9k-fixtures", "#{label}: expected namespace=k9k-fixtures, got '#{history['namespace']}'")
+  revisions = history["revisions"]
+  assert_true(revisions.is_a?(Array) && !revisions.empty?, "#{label}: expected >= 1 ControllerRevision entry, got #{revisions.is_a?(Array) ? revisions.length : 'non-array'}")
+  all_controller_revisions = revisions.all? do |r|
+    r.is_a?(Hash) &&
+      r["kind"] == "ControllerRevision" &&
+      !r["name"].to_s.empty? &&
+      !r["uid"].to_s.empty? &&
+      !r["revision"].to_s.empty? &&
+      r["rollbackEligible"] == false
+  end
+  assert_true(all_controller_revisions, "#{label}: expected all revisions to be non-rollback-eligible ControllerRevision objects")
+  has_active = revisions.any? do |r|
+    r.is_a?(Hash) && r["active"] == true && %w[Current Updating].include?(r["status"])
+  end
+  assert_true(has_active, "#{label}: expected at least one active Current/Updating ControllerRevision")
+end
+
+def assert_effective_rbac_degraded_ok(analysis, label)
+  assert_true(analysis.is_a?(Hash), "#{label}: expected rbac.effective object")
+  subject = analysis["subject"]
+  assert_true(subject.is_a?(Hash), "#{label}: expected subject object")
+  assert_true(subject["kind"] == "ServiceAccount", "#{label}: expected subject.kind=ServiceAccount, got '#{subject['kind']}'")
+  assert_true(subject["name"] == "fixture-reader", "#{label}: expected subject.name=fixture-reader, got '#{subject['name']}'")
+  assert_true(subject["namespace"] == "k9k-fixtures", "#{label}: expected subject.namespace=k9k-fixtures, got '#{subject['namespace']}'")
+  assert_true(analysis["truncated"] == false, "#{label}: expected truncated=false, got '#{analysis['truncated'].inspect}'")
+  bindings = analysis["bindings"]
+  assert_true(bindings.is_a?(Array) && bindings.empty?, "#{label}: expected empty bindings when RBAC listing is denied")
+  warnings = analysis["warnings"]
+  assert_true(warnings.is_a?(Array) && !warnings.empty?, "#{label}: expected non-empty warnings")
+  assert_true(
+    warnings.any? { |w| w.is_a?(String) && w.downcase.include?("static rbac explanation") },
+    "#{label}: expected static RBAC disclaimer warning"
+  )
+  assert_true(
+    warnings.any? { |w| w.is_a?(String) && w.include?("Could not list RoleBindings") },
+    "#{label}: expected RoleBindings list-denied warning"
+  )
+  assert_true(
+    warnings.any? { |w| w.is_a?(String) && w.include?("Could not list ClusterRoleBindings") },
+    "#{label}: expected ClusterRoleBindings list-denied warning"
+  )
+end
+
+def assert_effective_rbac_ok(analysis, label)
+  assert_true(analysis.is_a?(Hash), "#{label}: expected rbac.effective object")
+  subject = analysis["subject"]
+  assert_true(subject.is_a?(Hash), "#{label}: expected subject object")
+  assert_true(subject["kind"] == "ServiceAccount", "#{label}: expected subject.kind=ServiceAccount, got '#{subject['kind']}'")
+  assert_true(subject["name"] == "fixture-reader", "#{label}: expected subject.name=fixture-reader, got '#{subject['name']}'")
+  assert_true(subject["namespace"] == "k9k-fixtures", "#{label}: expected subject.namespace=k9k-fixtures, got '#{subject['namespace']}'")
+
+  warnings = analysis["warnings"]
+  assert_true(warnings.is_a?(Array) && !warnings.empty?, "#{label}: expected non-empty static disclaimer warnings")
+  assert_true(
+    warnings.any? { |w| w.is_a?(String) && w.downcase.include?("static rbac explanation") },
+    "#{label}: expected static RBAC disclaimer warning"
+  )
+  assert_true(
+    warnings.none? { |w| w.is_a?(String) && w.include?("Could not list") },
+    "#{label}: unexpected binding list permission warning in admin context"
+  )
+  assert_true(analysis["truncated"] == false, "#{label}: expected truncated=false, got '#{analysis['truncated'].inspect}'")
+
+  bindings = analysis["bindings"]
+  assert_true(bindings.is_a?(Array) && !bindings.empty?, "#{label}: expected at least one RBAC binding for fixture-reader")
+  binding = bindings.find do |b|
+    b.is_a?(Hash) &&
+      b["kind"] == "RoleBinding" &&
+      b["name"] == "fixture-reader-can-read-config" &&
+      b["namespace"] == "k9k-fixtures"
+  end
+  assert_true(!binding.nil?, "#{label}: missing RoleBinding/fixture-reader-can-read-config")
+  assert_true(binding["roleKind"] == "Role", "#{label}: expected roleKind=Role, got '#{binding['roleKind']}'")
+  assert_true(binding["roleName"] == "config-reader", "#{label}: expected roleName=config-reader, got '#{binding['roleName']}'")
+  assert_true(binding["roleResolved"] == true, "#{label}: expected roleResolved=true")
+  assert_true(binding["warning"].to_s.empty?, "#{label}: unexpected binding resolution warning '#{binding['warning']}'")
+
+  rules = binding["rules"]
+  assert_true(rules.is_a?(Array) && !rules.empty?, "#{label}: expected non-empty resolved rules for Role/config-reader")
+  has_configmap_rule = rules.any? do |rule|
+    next false unless rule.is_a?(Hash)
+
+    api_groups = Array(rule["apiGroups"])
+    resources = Array(rule["resources"])
+    verbs = Array(rule["verbs"])
+    api_groups.include?("") &&
+      resources.include?("configmaps") &&
+      (%w[get list watch] - verbs).empty?
+  end
+  assert_true(has_configmap_rule, "#{label}: expected resolved rule granting get/list/watch on core v1 configmaps")
 end
 
 def redact(text, canaries)
@@ -465,6 +564,19 @@ begin
     { "group" => "apps", "version" => "v1", "resource" => "deployments", "namespace" => "k9k-fixtures", "name" => "web", "expectedUID" => web_deploy_uid }
   )
   assert_forbidden(err_ns_rollout, "Scenario 5 rollout.history", group: "apps", resource: %w[deployments replicasets])
+
+  err_ns_sts_rollout = session.request_error(
+    "rollout.history",
+    {
+      "group" => "apps",
+      "version" => "v1",
+      "resource" => "statefulsets",
+      "namespace" => "k9k-fixtures",
+      "name" => "database",
+      "expectedUID" => "00000000-0000-0000-0000-000000000000",
+    }
+  )
+  assert_forbidden(err_ns_sts_rollout, "Scenario 5 StatefulSet rollout.history", verb: "get", group: "apps", resource: %w[statefulsets controllerrevisions])
   puts "[5/8] PASS: k9k-ns-scoped lists k9k-fixtures workloads and returns structured forbidden errors for cluster/inspector/events/logs/rollout"
 
   # Scenario 6: k9k-logs-denied (inspector get/events + rollout.history success, pods/log 403 recovery)
@@ -514,9 +626,25 @@ begin
 
   rollout_ro = session.request_ok(
     "rollout.history",
-    { "group" => "apps", "version" => "v1", "resource" => "deployments", "namespace" => "k9k-fixtures", "name" => "web", "expectedUID" => web_deploy_uid }
+    { "group" => "apps", "version" => "v1", "resource" => "deployments", "namespace" => "k9k-fixtures", "name" => "web", "expectedUID" => web_deploy_uid },
+    check_endpoints: true
   )
   assert_rollout_history_ok(rollout_ro, "Scenario 7 rollout.history")
+
+  ns_statefulsets = session.request_ok(
+    "resource.listPage",
+    { "gvr" => "apps/v1/statefulsets", "namespaced" => true, "namespace" => "k9k-fixtures" }
+  )
+  database_sts = Array(ns_statefulsets["items"]).find { |item| item.is_a?(Hash) && item["name"] == "database" }
+  assert_true(database_sts && !database_sts["uid"].to_s.empty?, "Scenario 7: expected StatefulSet/database with uid in k9k-fixtures")
+  database_sts_uid = database_sts["uid"].to_s
+
+  rollout_sts = session.request_ok(
+    "rollout.history",
+    { "group" => "apps", "version" => "v1", "resource" => "statefulsets", "namespace" => "k9k-fixtures", "name" => "database", "expectedUID" => database_sts_uid },
+    check_endpoints: true
+  )
+  assert_statefulset_rollout_history_ok(rollout_sts, "Scenario 7 StatefulSet rollout.history")
 
   rbac_update = session.request_ok(
     "rbac.check",
@@ -529,9 +657,16 @@ begin
     { "verb" => "get", "gvr" => "v1/pods", "subresource" => "log", "namespace" => "k9k-fixtures", "name" => web_pod_name }
   )
   assert_true(rbac_logs.is_a?(Hash) && rbac_logs["allowed"] == true, "Scenario 7: expected rbac.check pods/log get allowed=true")
-  puts "[7/8] PASS: k9k-rollout-readonly streamed #{non_empty_lines} pod log line(s), loaded rollout history, and verified rollback RBAC denial"
 
-  # Scenario 8: Admin context discovery, CRD listing & explicit read-only guards on NONEXISTENT targets
+  effective_rbac_ro = session.request_ok(
+    "rbac.effective",
+    { "subjectKind" => "ServiceAccount", "subjectName" => "fixture-reader", "subjectNamespace" => "k9k-fixtures" },
+    check_endpoints: true
+  )
+  assert_effective_rbac_degraded_ok(effective_rbac_ro, "Scenario 7 rbac.effective")
+  puts "[7/8] PASS: k9k-rollout-readonly streamed #{non_empty_lines} pod log line(s), loaded Deployment & StatefulSet rollout history, and verified RBAC checks"
+
+  # Scenario 8: Admin context discovery, CRD listing, Effective RBAC & explicit read-only guards on NONEXISTENT targets
   sel_admin = session.request_ok("context.select", { "name" => admin_context })
   assert_true(sel_admin["selected"] == admin_context, "Scenario 8: failed to select #{admin_context}")
 
@@ -547,6 +682,22 @@ begin
   widgets_page = session.request_ok("resource.listPage", { "gvr" => "k9k.example.com/v1alpha1/widgets", "namespaced" => true, "namespace" => "k9k-fixtures" })
   has_sample_widget = Array(widgets_page["items"]).any? { |item| item.is_a?(Hash) && item["name"] == "sample-widget" }
   assert_true(has_sample_widget, "Scenario 8: widgets resource.listPage missing sample-widget")
+
+  effective_rbac = session.request_ok(
+    "rbac.effective",
+    { "subjectKind" => "ServiceAccount", "subjectName" => "fixture-reader", "subjectNamespace" => "k9k-fixtures" },
+    check_endpoints: true
+  )
+  assert_effective_rbac_ok(effective_rbac, "Scenario 8 rbac.effective")
+
+  err_effective_invalid = session.request_error(
+    "rbac.effective",
+    { "subjectKind" => "ServiceAccount", "subjectName" => "fixture-reader" }
+  )
+  assert_true(
+    err_effective_invalid["code"] == "invalid_params",
+    "Scenario 8: expected rbac.effective missing subjectNamespace to return invalid_params, got '#{err_effective_invalid['code']}'"
+  )
 
   # Read-only guards strictly target NONEXISTENT sentinel objects (never real fixtures).
   ro_delete = session.request_error(
@@ -581,7 +732,7 @@ begin
     }
   )
   assert_true(ro_rollback["code"] == "read_only", "Scenario 8: expected deployment.rollback read_only guard, got '#{ro_rollback['code']}'")
-  puts "[8/8] PASS: #{admin_context} discovered Widget CRD and blocked mutations on nonexistent targets in Read-Only mode"
+  puts "[8/8] PASS: #{admin_context} discovered Widget CRD, verified rbac.effective, and blocked mutations on nonexistent targets in Read-Only mode"
 
   puts "Disposable Kind smoke suite passed (8/8 scenarios)."
 rescue SmokeError => e

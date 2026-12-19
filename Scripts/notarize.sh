@@ -24,14 +24,16 @@ if [ ! -x "$app/Contents/Resources/k9k-core" ]; then
 fi
 
 # Inside-out: helper first, then the bundle, both with hardened runtime.
-codesign --force --timestamp --options runtime --sign "$DEVELOPER_ID_APPLICATION" "$app/Contents/Resources/k9k-core"
+codesign --force --timestamp --options runtime --identifier com.k9k.app.k9k-core \
+  --sign "$DEVELOPER_ID_APPLICATION" "$app/Contents/Resources/k9k-core"
 codesign --force --timestamp --options runtime --sign "$DEVELOPER_ID_APPLICATION" \
   --entitlements "$root/K9k/K9k.entitlements" "$app"
+codesign --verify --strict "$app/Contents/Resources/k9k-core"
 codesign --verify --deep --strict "$app"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/k9k-notarize.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-ditto -c -k --keepParent "$app" "$tmp/notarize.zip"
+ditto -c -k --keepParent --norsrc --noextattr "$app" "$tmp/notarize.zip"
 xcrun notarytool submit "$tmp/notarize.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
   --password "$APPLE_APP_PASSWORD" --wait
 xcrun stapler staple "$app"

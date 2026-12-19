@@ -70,6 +70,30 @@ func New() (*Cluster, error) {
 func (c *Cluster) reload(selected string) error {
 	overrides := &clientcmd.ConfigOverrides{CurrentContext: selected}
 	config := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(cloneLoadingRules(c.rules), overrides)
+	raw, rawErr := config.RawConfig()
+	if rawErr == nil {
+		effectiveContext := strings.TrimSpace(selected)
+		if effectiveContext == "" {
+			effectiveContext = strings.TrimSpace(raw.CurrentContext)
+		}
+		if effectiveContext != "" {
+			structural := contextStructuralDiagnostics(&raw, effectiveContext)
+			if hasErrorDiagnostic(structural) {
+				if c.config == nil {
+					c.config, c.context = config, ""
+				}
+				return fmt.Errorf("%w: %s", api.ErrContextInvalid, joinErrorDiagnosticMessages(structural))
+			}
+			if isDisposableOnlyMode() {
+				if dispErr := validateDisposableClientConfig(&raw, effectiveContext, nil); dispErr != nil {
+					if c.config == nil {
+						c.config, c.context = config, ""
+					}
+					return dispErr
+				}
+			}
+		}
+	}
 	restConfig, err := config.ClientConfig()
 	if err != nil {
 		// Keep the first deferred config so context.list still works when K9k
@@ -79,18 +103,24 @@ func (c *Cluster) reload(selected string) error {
 		if c.config == nil {
 			c.config, c.context = config, ""
 		}
+		sanitized := redactSensitiveDiagnosticText(err.Error())
 		if selected != "" {
-			return fmt.Errorf("%w: %v", api.ErrContextInvalid, err)
+			if sanitized == "" {
+				return api.ErrContextInvalid
+			}
+			return fmt.Errorf("%w: %s", api.ErrContextInvalid, sanitized)
+		}
+		if sanitized != "" {
+			return errors.New(sanitized)
 		}
 		return err
 	}
 	if isDisposableOnlyMode() {
-		raw, rawErr := config.RawConfig()
 		if rawErr != nil {
 			if c.config == nil {
 				c.config, c.context = config, ""
 			}
-			return fmt.Errorf("%w: %v", api.ErrContextInvalid, rawErr)
+			return fmt.Errorf("%w: %s", api.ErrContextInvalid, redactSensitiveDiagnosticText(rawErr.Error()))
 		}
 		if dispErr := validateDisposableClientConfig(&raw, selected, restConfig); dispErr != nil {
 			if c.config == nil {
@@ -134,7 +164,7 @@ func (c *Cluster) Contexts() ([]api.Context, error) {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, api.ErrKubeconfigMissing) {
 			return []api.Context{}, nil
 		}
-		return nil, fmt.Errorf("%w: %v", api.ErrKubeconfigInvalid, err)
+		return nil, fmt.Errorf("%w: %s", api.ErrKubeconfigInvalid, redactSensitiveDiagnosticText(err.Error()))
 	}
 	active := raw.CurrentContext
 	if selected != "" {
@@ -176,7 +206,7 @@ func (c *Cluster) InspectContext(name string) (api.KubeconfigContextInspection, 
 			inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("kubeconfig_missing", "error", "No kubeconfig file was found at the configured location."))
 			return inspection, nil
 		}
-		return inspection, fmt.Errorf("%w: %v", api.ErrKubeconfigInvalid, err)
+		return inspection, fmt.Errorf("%w: %s", api.ErrKubeconfigInvalid, redactSensitiveDiagnosticText(err.Error()))
 	}
 
 	active := raw.CurrentContext
@@ -205,6 +235,8 @@ func (c *Cluster) InspectContext(name string) (api.KubeconfigContextInspection, 
 		inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("cluster_reference_empty", "error", fmt.Sprintf("Context %q has no cluster reference.", name)))
 	} else if !inspection.Cluster.Exists {
 		inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("cluster_reference_missing", "error", fmt.Sprintf("Context %q references missing cluster %q.", name, inspection.Cluster.Name)))
+	} else if clusterEntry := raw.Clusters[inspection.Cluster.Name]; clusterEntry != nil && strings.TrimSpace(clusterEntry.Server) == "" {
+		inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("cluster_server_empty", "error", fmt.Sprintf("Cluster %q referenced by context %q has no server endpoint configured.", inspection.Cluster.Name, name)))
 	}
 	if inspection.AuthInfo.Name == "" {
 		inspection.Diagnostics = append(inspection.Diagnostics, kubeconfigDiagnostic("auth_reference_empty", "warning", fmt.Sprintf("Context %q has no named user reference; authentication may be provided out of band.", name)))
@@ -280,6 +312,10 @@ func (c *Cluster) UpdateContextNamespace(name, namespace string) error {
 	contextValue, exists := raw.Contexts[name]
 	if !exists || contextValue == nil {
 		return fmt.Errorf("kubeconfig context %q does not exist", name)
+	}
+	namespace = strings.TrimSpace(namespace)
+	if namespace != "" && len(validation.IsDNS1123Label(namespace)) != 0 {
+		return fmt.Errorf("default namespace %q must be a valid DNS-1123 label (lowercase letters, digits, and hyphens)", namespace)
 	}
 	contextValue.Namespace = namespace
 	raw.Contexts[name] = contextValue
@@ -363,6 +399,10 @@ func (c *Cluster) CopyContext(source, newName, namespace string) error {
 	}
 	if _, exists := raw.Contexts[newName]; exists {
 		return fmt.Errorf("kubeconfig context %q already exists", newName)
+	}
+	namespace = strings.TrimSpace(namespace)
+	if namespace != "" && len(validation.IsDNS1123Label(namespace)) != 0 {
+		return fmt.Errorf("default namespace %q must be a valid DNS-1123 label (lowercase letters, digits, and hyphens)", namespace)
 	}
 	copyOfContext := *contextValue.DeepCopy()
 	copyOfContext.Namespace = namespace
@@ -1391,13 +1431,13 @@ func (c *Cluster) CheckAccess(ctx context.Context, check api.AccessCheck) (api.A
 	review, err := typed.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{
 		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
 			ResourceAttributes: &authorizationv1.ResourceAttributes{
-				Verb:        check.Verb,
-				Group:       check.Group,
-				Version:     check.Version,
-				Resource:    check.Resource,
-				Subresource: check.Subresource,
-				Namespace:   check.Namespace,
-				Name:        check.Name,
+				Verb:        strings.TrimSpace(check.Verb),
+				Group:       strings.TrimSpace(check.Group),
+				Version:     strings.TrimSpace(check.Version),
+				Resource:    strings.TrimSpace(check.Resource),
+				Subresource: strings.TrimSpace(check.Subresource),
+				Namespace:   strings.TrimSpace(check.Namespace),
+				Name:        strings.TrimSpace(check.Name),
 			},
 		},
 	}, metav1.CreateOptions{})

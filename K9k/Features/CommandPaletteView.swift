@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum CommandPaletteDestination: Hashable {
@@ -188,10 +189,11 @@ enum CommandPaletteMatcher {
 struct CommandPaletteView: View {
     @Environment(ClusterStore.self) private var store
     @Environment(WorkspaceCommandRouter.self) private var commandRouter
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Binding var isPresented: Bool
     @State private var query = ""
-    @State private var helpIsPresented = false
     @State private var highlightedItemID: CommandPaletteItem.ID?
+    @State private var hoveredItemID: CommandPaletteItem.ID?
     @FocusState private var queryIsFocused: Bool
 
     private var matches: [CommandPaletteItem] {
@@ -214,38 +216,73 @@ struct CommandPaletteView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField("Go to a resource, context, namespace, or action", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .font(.title3)
-                .focused($queryIsFocused)
-                .onSubmit { chooseHighlightedOrFirst() }
-                .accessibilityLabel("Command Palette Search")
-                .accessibilityHint("Type to filter resources, contexts, namespaces, and commands. Use Up and Down Arrow to select a result, then Return to open it.")
-                .accessibilityIdentifier("commandPalette.searchField")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Go to a resource, context, namespace, or action", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.title3)
+                    .focused($queryIsFocused)
+                    .onSubmit { chooseHighlightedOrFirst() }
+                    .accessibilityLabel("Command Palette Search")
+                    .accessibilityHint("Type to filter resources, contexts, namespaces, and commands. Use Up and Down Arrow to select a result, then Return to open it.")
+                    .accessibilityIdentifier("commandPalette.searchField")
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        queryIsFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                    .accessibilityLabel("Clear search")
+                }
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         if matches.isEmpty {
-                            Text("No matching resources, contexts, or commands.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 32)
+                            ContentUnavailableView(
+                                "No Matching Commands",
+                                systemImage: "magnifyingglass",
+                                description: Text("No resource, context, namespace, or action matches “\(query)”.")
+                            )
+                            .frame(maxWidth: .infinity, minHeight: 280)
                         } else {
                             ForEach(matches) { item in
+                                let isHighlighted = highlightedItemID == item.id
+                                let isHovered = hoveredItemID == item.id && !isHighlighted
+                                let selectionTextColor = Color(nsColor: .alternateSelectedControlTextColor)
                                 Button {
                                     choose(item)
                                 } label: {
-                                    HStack {
+                                    HStack(spacing: 10) {
                                         Image(systemName: item.symbol)
+                                            .foregroundStyle(isHighlighted ? selectionTextColor : Color.secondary)
                                             .frame(width: 18)
+                                            .accessibilityHidden(true)
                                         Text(item.title)
-                                        Spacer()
+                                            .fontWeight(isHighlighted ? .medium : .regular)
+                                            .foregroundStyle(isHighlighted ? selectionTextColor : Color.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 12)
                                         Text(item.detail)
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                            .foregroundStyle(
+                                                isHighlighted
+                                                    ? selectionTextColor.opacity(colorSchemeContrast == .increased ? 1 : 0.88)
+                                                    : Color.secondary
+                                            )
                                             .lineLimit(1)
+                                            .truncationMode(.tail)
                                     }
                                     .contentShape(Rectangle())
                                     .padding(.horizontal, 10)
@@ -254,12 +291,26 @@ struct CommandPaletteView: View {
                                 .buttonStyle(.plain)
                                 .background {
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(highlightedItemID == item.id ? Color.accentColor.opacity(0.18) : .clear)
+                                        .fill(
+                                            isHighlighted
+                                                ? Color(nsColor: .selectedContentBackgroundColor)
+                                                : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                                        )
+                                }
+                                .overlay {
+                                    if isHighlighted && colorSchemeContrast == .increased {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(selectionTextColor.opacity(0.55), lineWidth: 1)
+                                    }
+                                }
+                                .onHover { hovering in
+                                    hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
                                 }
                                 .id(item.id)
                                 .accessibilityLabel(item.title)
                                 .accessibilityValue(item.detail)
                                 .accessibilityHint("Press Return to open")
+                                .accessibilityAddTraits(isHighlighted ? .isSelected : .isButton)
                             }
                         }
                     }
@@ -273,20 +324,24 @@ struct CommandPaletteView: View {
                     proxy.scrollTo(id)
                 }
             }
+
+            Divider()
+
             HStack(spacing: 12) {
                 Text("↑↓ Select")
                 Text("↩ Open")
                 Text("Esc Close")
                 Spacer()
                 Text("\(matches.count) result\(matches.count == 1 ? "" : "s")")
+                    .monospacedDigit()
             }
             .font(.caption)
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
         }
-        .padding()
-        .frame(width: 560)
-        .sheet(isPresented: $helpIsPresented) { NavigationHelpView(isPresented: $helpIsPresented) }
+        .padding(16)
+        .frame(minWidth: 520, idealWidth: 560, maxWidth: 640)
+        .background(WindowBackgroundShapeStyle.windowBackground)
         .onAppear {
             queryIsFocused = true
             selectFirstResult()
@@ -381,7 +436,8 @@ struct CommandPaletteView: View {
             Task { await store.navigateForward() }
             isPresented = false
         case .help:
-            helpIsPresented = true
+            isPresented = false
+            commandRouter.send(.openNavigationHelp)
         }
     }
 }

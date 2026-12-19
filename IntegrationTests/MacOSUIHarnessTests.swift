@@ -70,7 +70,98 @@ struct MacOSUIHarnessTests {
         precondition(!parsedEnv.isPathPermitted("\(isoHome)/.kube/config", homeDirectory: isoHome), "must reject HOME/.kube/config")
         precondition(!parsedEnv.isPathPermitted("\(isoHome)/.config/../.kube/config", homeDirectory: isoHome), "must reject .. traversal into HOME/.kube")
         precondition(!parsedEnv.isPathPermitted("/tmp/a.yaml:/tmp/b.yaml", homeDirectory: isoHome), "must reject colon-delimited path list")
+        precondition(!parsedEnv.isPathPermitted("~/.kube/config", homeDirectory: isoHome), "must reject ~/.kube/config with explicit homeDirectory")
+        precondition(!parsedEnv.isPathPermitted("~/.kube/config"), "must reject ~/.kube/config with process HOME")
+        precondition(!parsedEnv.isPathPermitted("~/.kube", homeDirectory: isoHome), "must reject ~/.kube directory itself")
+        precondition(!parsedEnv.isPathPermitted("~/sub/../.kube/config", homeDirectory: isoHome), "must reject ~/.. traversal into .kube")
+        precondition(parsedEnv.isPathPermitted("~/disposable-ok.yaml", homeDirectory: isoHome), "must permit ~/ path outside .kube")
+        precondition(parsedEnv.isPathPermitted("\(isoHome)/.kube-other/config", homeDirectory: isoHome), "must permit sibling directory with .kube prefix")
+
+        let pathGuardDir = scratch.appendingPathComponent("path-guard", isDirectory: true)
+        let customHomeDir = pathGuardDir.appendingPathComponent("custom-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: customHomeDir, withIntermediateDirectories: true)
+        let existingSymlink = pathGuardDir.appendingPathComponent("symlink-to-iso-kube.yaml")
+        try FileManager.default.createSymbolicLink(atPath: existingSymlink.path, withDestinationPath: "\(isoHome)/.kube/config")
+        let danglingRelSymlink = pathGuardDir.appendingPathComponent("rel-dangling-to-custom-kube.yaml")
+        try FileManager.default.createSymbolicLink(atPath: danglingRelSymlink.path, withDestinationPath: "custom-home/.kube/missing.yaml")
+        let tildeSymlink = customHomeDir.appendingPathComponent("aliased-kube.yaml")
+        try FileManager.default.createSymbolicLink(atPath: tildeSymlink.path, withDestinationPath: ".kube/config")
+        precondition(!parsedEnv.isPathPermitted(existingSymlink.path, homeDirectory: isoHome), "must reject symlink to HOME/.kube/config")
+        precondition(!parsedEnv.isPathPermitted(danglingRelSymlink.path, homeDirectory: customHomeDir.path), "must reject relative dangling symlink into homeDirectory/.kube")
+        precondition(!parsedEnv.isPathPermitted("~/.kube/config", homeDirectory: customHomeDir.path), "must reject ~/.kube/config expanded against explicit homeDirectory")
+        precondition(!parsedEnv.isPathPermitted("~/aliased-kube.yaml", homeDirectory: customHomeDir.path), "must reject ~/ symlink resolving into explicit homeDirectory/.kube")
+        precondition(parsedEnv.isPathPermitted("~/safe.yaml", homeDirectory: customHomeDir.path), "must permit ~/ path outside explicit homeDirectory/.kube")
+
+        let nonDisposableConfig = AppRuntimeConfiguration(isDisposableOnly: false)
+        precondition(nonDisposableConfig.isPathPermitted("~/.kube/config", homeDirectory: customHomeDir.path), "non-disposable mode must permit ~/.kube/config")
+        precondition(!nonDisposableConfig.isPathPermitted("/tmp/a.yaml:/tmp/b.yaml", homeDirectory: customHomeDir.path), "non-disposable mode must reject colon-delimited path list")
         parsedEnv.cleanupEphemeralDefaults()
+
+        let missingValueBeforeFlag = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--disposable-only", "--kubeconfig", "--read-only"]
+        )
+        precondition(missingValueBeforeFlag.isDisposableOnly, "--disposable-only must parse before --kubeconfig --read-only")
+        precondition(missingValueBeforeFlag.initialKubeconfigPath == nil, "--kubeconfig --read-only must NOT treat --read-only as kubeconfig path")
+        precondition(missingValueBeforeFlag.initialReadOnlyOverride == true, "--read-only after dangling --kubeconfig must still be parsed")
+        missingValueBeforeFlag.cleanupEphemeralDefaults()
+
+        let missingValueShortFlag = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--kubeconfig", "-v"]
+        )
+        precondition(missingValueShortFlag.initialKubeconfigPath == nil, "--kubeconfig -v must NOT treat -v as kubeconfig path")
+
+        let trailingKubeconfig = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--kubeconfig"]
+        )
+        precondition(trailingKubeconfig.initialKubeconfigPath == nil, "trailing --kubeconfig without value must stay nil")
+
+        let emptyEqualsKubeconfig = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--kubeconfig="]
+        )
+        precondition(emptyEqualsKubeconfig.initialKubeconfigPath == nil, "empty --kubeconfig= must stay nil")
+
+        let flagEqualsKubeconfig = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--kubeconfig=--read-only"]
+        )
+        precondition(flagEqualsKubeconfig.initialKubeconfigPath == nil, "--kubeconfig=--read-only must NOT treat flag as path")
+        precondition(flagEqualsKubeconfig.initialReadOnlyOverride == nil, "--kubeconfig=--read-only must not falsely trigger --read-only")
+
+        let equalsCLI = AppRuntimeConfiguration.fromProcess(
+            environment: [:],
+            arguments: ["K9k", "--disposable-only", "--kubeconfig=/tmp/k9k-equals-preview.yaml", "--read-only"]
+        )
+        precondition(equalsCLI.isDisposableOnly, "--disposable-only with --kubeconfig= failed")
+        precondition(equalsCLI.initialKubeconfigPath == "/tmp/k9k-equals-preview.yaml", "--kubeconfig=<path> flag not parsed")
+        precondition(equalsCLI.initialReadOnlyOverride == true, "--read-only with --kubeconfig= failed")
+        equalsCLI.cleanupEphemeralDefaults()
+
+        let cliOverridesEnv = AppRuntimeConfiguration.fromProcess(
+            environment: [
+                "K9K_DISPOSABLE_ONLY": "0",
+                "K9K_DISPOSABLE_KUBECONFIG": "/tmp/env-should-lose.yaml",
+                "K9K_INITIAL_READ_ONLY": "1",
+            ],
+            arguments: ["K9k", "--disposable-only", "--kubeconfig=/tmp/cli-wins.yaml", "--writable"]
+        )
+        precondition(cliOverridesEnv.isDisposableOnly, "--disposable-only must override K9K_DISPOSABLE_ONLY=0")
+        precondition(cliOverridesEnv.initialKubeconfigPath == "/tmp/cli-wins.yaml", "--kubeconfig= must override K9K_DISPOSABLE_KUBECONFIG")
+        precondition(cliOverridesEnv.initialReadOnlyOverride == false, "--writable must override K9K_INITIAL_READ_ONLY=1")
+        cliOverridesEnv.cleanupEphemeralDefaults()
+
+        let cliSpaceOverridesEnv = AppRuntimeConfiguration.fromProcess(
+            environment: [
+                "K9K_DISPOSABLE_KUBECONFIG": "/tmp/env-should-lose.yaml",
+                "K9K_INITIAL_READ_ONLY": "0",
+            ],
+            arguments: ["K9k", "--kubeconfig", "/tmp/cli-space-wins.yaml", "--read-only"]
+        )
+        precondition(cliSpaceOverridesEnv.initialKubeconfigPath == "/tmp/cli-space-wins.yaml", "--kubeconfig <path> must override K9K_DISPOSABLE_KUBECONFIG")
+        precondition(cliSpaceOverridesEnv.initialReadOnlyOverride == true, "--read-only must override K9K_INITIAL_READ_ONLY=0")
 
         // 2. Test WorkspaceCommandRouter command dispatch, single-consumption, & contextual ⌘F filter routing (U2).
         let router = WorkspaceCommandRouter()
@@ -471,6 +562,35 @@ struct MacOSUIHarnessTests {
             ).environment(store),
             width: 700, height: 520,
             label: "AccessCheckView (prefilled pods/log)"
+        )
+        verifyOffscreenLayout(
+            EffectiveRBACView(initialResource: nil).environment(store),
+            width: 880, height: 700,
+            label: "EffectiveRBACView (default User subject)"
+        )
+        verifyOffscreenLayout(
+            EffectiveRBACView(initialResource: restrictedPod).environment(store),
+            width: 880, height: 700,
+            label: "EffectiveRBACView (Pod initialResource)"
+        )
+        let sampleServiceAccount = ResourceSummary(
+            apiVersion: "v1",
+            kind: "ServiceAccount",
+            namespace: "team-a",
+            name: "web-sa",
+            uid: "sa-web-uid",
+            resourceVersion: "1",
+            createdAt: Date(),
+            age: "1m",
+            status: "Active",
+            labels: nil,
+            columns: nil,
+            raw: nil
+        )
+        verifyOffscreenLayout(
+            EffectiveRBACView(initialResource: sampleServiceAccount).environment(store),
+            width: 880, height: 700,
+            label: "EffectiveRBACView (ServiceAccount initialResource)"
         )
         verifyOffscreenLayout(
             CommandPaletteView(isPresented: .constant(true))

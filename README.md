@@ -45,12 +45,12 @@ Cluster → Namespace → Deployment → Inspector → Rollout / Events / Raw JS
 
 1. Select **Deployment** in the sidebar and choose a workload.
 2. Read readiness, revision, conditions, related events, and RBAC access in the inspector.
-3. Use **More → Scale**, **Restart**, or select an inactive ReplicaSet and **Roll Back**.
+3. Use **Resource Actions → Scale…**, **Restart…**, or select an inactive ReplicaSet and **Roll Back to This Revision…**.
 4. Every mutating action is access-reviewed, read-only-aware, and confirmed.
 
 ### Example: work inside a production Pod
 
-1. Select a Pod, then choose **More → Open Terminal**.
+1. Select a Pod, then choose **Resource Actions → Open Terminal…**.
 2. Pick the container and a shell program (`/bin/sh`, `/bin/bash`, `/bin/ash`, or `sh`).
 3. The terminal is a native SwiftTerm VT surface with resize, Unicode, ANSI color, scrollback, and copy/paste. Input goes directly to Kubernetes `pods/exec`; it never runs through a local shell.
 
@@ -60,7 +60,7 @@ Cluster → Namespace → Deployment → Inspector → Rollout / Events / Raw JS
 ⌘K  →  Deployments  →  api  →  Overview
                                   ├─ inspect rollout + recent Events
                                   ├─ check “can I patch?” with active identity
-                                  └─ More → Scale → confirm
+                                  └─ Resource Actions → Scale… → confirm
 ```
 
 K9k keeps the cluster context, namespace scope, selected resource, and navigation history together. The action remains deliberately close to the evidence: its health, raw object, owners, RBAC answer, and live events are all immediately available in the inspector.
@@ -108,7 +108,7 @@ mise run test
 mise run run
 ```
 
-The Debug app is built at `DerivedData/Build/Products/Debug/K9k.app`. `mise run build` compiles and bundles `k9k-core` into the app.
+The Debug app is built at `DerivedData/Build/Products/Debug/K9k.app`. `mise run build` compiles and bundles `k9k-core` into the app. `mise run run` opens `K9k.app` using your normal macOS environment and kubeconfig (unlike the isolated disposable Kind command below).
 
 For an isolated Kind fixture cluster (writes exclusively under `.local/kind-test/` and never modifies `~/.kube/config`):
 

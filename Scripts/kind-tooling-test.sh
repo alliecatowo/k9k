@@ -879,6 +879,7 @@ state = "missing"
 active_context = ""
 contexts = []
 secrets_from_kc = []
+endpoints_from_kc = []
 
 def emit(obj)
   $stdout.write("#{JSON.generate(obj)}\n")
@@ -945,6 +946,7 @@ load_kc = lambda do |path|
   end
 
   secrets_from_kc = Array(doc["users"]).map { |u| u.is_a?(Hash) ? u.dig("user", "token") : nil }.compact
+  endpoints_from_kc = Array(doc["clusters"]).map { |c| c.is_a?(Hash) ? c.dig("cluster", "server") : nil }.compact
   active_context = doc["current-context"].to_s
   contexts = doc["contexts"].map do |entry|
     spec = entry["context"] || {}
@@ -1064,6 +1066,17 @@ $stdin.each_line do |line|
         ],
         "resourceVersion" => "102",
       })
+    elsif gvr == "apps/v1/statefulsets" && ns == "k9k-fixtures"
+      if active_context == "k9k-ns-scoped"
+        forbidden(id, "list", "statefulsets", group: "apps", namespace: "k9k-fixtures", scope: "namespace")
+      else
+        respond(id, {
+          "items" => [
+            { "apiVersion" => "apps/v1", "kind" => "StatefulSet", "namespace" => "k9k-fixtures", "name" => "database", "uid" => "uid-sts-database", "status" => "Ready" },
+          ],
+          "resourceVersion" => "104",
+        })
+      end
     elsif gvr == "k9k.example.com/v1alpha1/widgets" && ns == "k9k-fixtures"
       respond(id, {
         "items" => [
@@ -1104,20 +1117,78 @@ $stdin.each_line do |line|
       emit({ "version" => 1, "streamID" => stream_id, "type" => "logs.closed", "result" => { "reason" => "completed" } })
     end
   when "rollout.history"
-    if active_context == "k9k-ns-scoped"
-      forbidden(id, "list", "deployments", group: "apps", namespace: "k9k-fixtures", scope: "namespace")
+    group = params["group"].to_s.strip
+    version = params["version"].to_s.strip
+    resource = params["resource"].to_s.strip
+    ns = params["namespace"].to_s.strip
+    name = params["name"].to_s.strip
+    expected_uid = params["expectedUID"].to_s.strip
+    unless group == "apps" && version == "v1" && %w[deployments statefulsets daemonsets replicasets].include?(resource) && !ns.empty? && !name.empty? && !expected_uid.empty?
+      respond_error(id, "invalid_params", "apps/v1 workload namespace, name, and expectedUID are required")
+      next
+    end
+    if resource == "deployments"
+      if active_context == "k9k-ns-scoped"
+        forbidden(id, "get", "deployments", group: "apps", namespace: ns, scope: "namespace")
+      elsif ns != "k9k-fixtures" || name != "web" || expected_uid != "uid-deploy-web"
+        respond_error(id, "identity_mismatch", "manifest identity no longer matches the selected resource")
+      else
+        respond(id, {
+          "workloadKind" => "Deployment",
+          "workloadName" => "web",
+          "namespace" => "k9k-fixtures",
+          "currentRevision" => "2",
+          "revisions" => [
+            { "kind" => "ReplicaSet", "name" => "web-rev2", "uid" => "uid-rs-2", "revision" => "2", "status" => "Active", "active" => true, "rollbackEligible" => false },
+            { "kind" => "ReplicaSet", "name" => "web-rev1", "uid" => "uid-rs-1", "revision" => "1", "status" => "Inactive", "active" => false, "rollbackEligible" => true },
+          ],
+          "truncated" => false,
+        })
+      end
+    elsif resource == "statefulsets"
+      if active_context == "k9k-ns-scoped"
+        forbidden(id, "get", "statefulsets", group: "apps", namespace: ns, scope: "namespace")
+      elsif mode == "sts_rollout_forbidden"
+        forbidden(id, "list", "controllerrevisions", group: "apps", namespace: ns, scope: "namespace")
+      elsif ns != "k9k-fixtures" || name != "database" || expected_uid != "uid-sts-database"
+        respond_error(id, "identity_mismatch", "manifest identity no longer matches the selected resource")
+      elsif mode == "sts_rollout_empty"
+        respond(id, {
+          "workloadKind" => "StatefulSet",
+          "workloadName" => "database",
+          "namespace" => "k9k-fixtures",
+          "currentRevision" => "database-5f9c6d7b8c",
+          "updatedRevision" => "database-5f9c6d7b8c",
+          "revisions" => [],
+          "truncated" => false,
+        })
+      elsif mode == "sts_rollout_rollback_eligible"
+        respond(id, {
+          "workloadKind" => "StatefulSet",
+          "workloadName" => "database",
+          "namespace" => "k9k-fixtures",
+          "currentRevision" => "database-5f9c6d7b8c",
+          "updatedRevision" => "database-5f9c6d7b8c",
+          "revisions" => [
+            { "kind" => "ControllerRevision", "name" => "database-5f9c6d7b8c", "uid" => "uid-cr-1", "revision" => "1", "status" => "Current", "active" => true, "rollbackEligible" => true },
+          ],
+          "truncated" => false,
+        })
+      else
+        respond(id, {
+          "workloadKind" => "StatefulSet",
+          "workloadName" => "database",
+          "namespace" => "k9k-fixtures",
+          "currentRevision" => "database-5f9c6d7b8c",
+          "updatedRevision" => "database-5f9c6d7b8c",
+          "revisions" => [
+            { "kind" => "ControllerRevision", "name" => "database-5f9c6d7b8c", "uid" => "uid-cr-1", "revision" => "1", "status" => "Current", "active" => true, "rollbackEligible" => false },
+          ],
+          "truncated" => false,
+        })
+      end
     else
-      respond(id, {
-        "workloadKind" => "Deployment",
-        "workloadName" => "web",
-        "namespace" => "k9k-fixtures",
-        "currentRevision" => "2",
-        "revisions" => [
-          { "kind" => "ReplicaSet", "name" => "web-rev2", "uid" => "uid-rs-2", "revision" => "2", "status" => "Active", "active" => true, "rollbackEligible" => false },
-          { "kind" => "ReplicaSet", "name" => "web-rev1", "uid" => "uid-rs-1", "revision" => "1", "status" => "Inactive", "active" => false, "rollbackEligible" => true },
-        ],
-        "truncated" => false,
-      })
+      respond_error(id, "kubernetes_error", "unexpected rollout.history resource #{resource}")
     end
   when "rbac.check"
     verb = params["verb"].to_s
@@ -1128,6 +1199,103 @@ $stdin.each_line do |line|
       respond(id, { "allowed" => true, "denied" => false })
     else
       respond(id, { "allowed" => false, "denied" => false })
+    end
+  when "rbac.effective"
+    subject_kind = params["subjectKind"].to_s.strip
+    subject_name = params["subjectName"].to_s.strip
+    subject_ns = params["subjectNamespace"].to_s.strip
+    binding_ns = params["bindingNamespace"].to_s.strip
+    if subject_name.empty?
+      respond_error(id, "invalid_params", "subjectName is required")
+      next
+    end
+    if subject_kind == "ServiceAccount"
+      if subject_ns.empty?
+        if mode == "rbac_effective_accept_invalid"
+          respond(id, {
+            "subject" => { "kind" => subject_kind, "name" => subject_name },
+            "bindings" => [],
+            "warnings" => ["Static RBAC explanation only: it is not an authorization decision."],
+            "truncated" => false,
+          })
+          next
+        end
+        respond_error(id, "invalid_params", "subjectNamespace is required for ServiceAccount")
+        next
+      end
+      if !binding_ns.empty? && binding_ns != subject_ns
+        respond_error(id, "invalid_params", "bindingNamespace must match the ServiceAccount namespace")
+        next
+      end
+    elsif %w[User Group].include?(subject_kind)
+      unless subject_ns.empty?
+        respond_error(id, "invalid_params", "subjectNamespace is valid only for ServiceAccount")
+        next
+      end
+    else
+      respond_error(id, "invalid_params", "subjectKind must be User, Group, or ServiceAccount")
+      next
+    end
+
+    warnings = [
+      "Static RBAC explanation only: it is not an authorization decision. Use Check Access for the active kubeconfig identity.",
+      "External authorizers, admission policy, and User/Group membership are not evaluated.",
+    ]
+
+    if active_context != "kind-k9k-test"
+      unless mode == "rbac_effective_degraded_missing_warning"
+        warnings << "Could not list RoleBindings in namespace \"#{subject_ns}\": forbidden. Namespaced grants may be missing."
+        warnings << "Could not list ClusterRoleBindings: forbidden. Cluster-wide grants may be missing."
+      end
+      respond(id, {
+        "subject" => { "kind" => subject_kind, "name" => subject_name, "namespace" => subject_ns },
+        "bindings" => [],
+        "warnings" => warnings,
+        "truncated" => false,
+      })
+    else
+      if mode == "rbac_effective_leak_endpoint" && !endpoints_from_kc.empty?
+        warnings << "synthetic leaked endpoint=#{endpoints_from_kc.first}"
+      end
+      if mode == "rbac_effective_list_warning"
+        warnings << "Could not list RoleBindings in namespace \"#{subject_ns}\": forbidden. Namespaced grants may be missing."
+      end
+      bindings = if mode == "rbac_effective_missing_binding" || subject_name != "fixture-reader" || subject_ns != "k9k-fixtures"
+        []
+      elsif mode == "rbac_effective_unresolved"
+        [{
+          "kind" => "RoleBinding",
+          "name" => "fixture-reader-can-read-config",
+          "namespace" => "k9k-fixtures",
+          "roleKind" => "Role",
+          "roleName" => "config-reader",
+          "rules" => [],
+          "roleResolved" => false,
+          "warning" => "Could not read referenced Role: forbidden",
+        }]
+      else
+        [{
+          "kind" => "RoleBinding",
+          "name" => "fixture-reader-can-read-config",
+          "namespace" => "k9k-fixtures",
+          "roleKind" => "Role",
+          "roleName" => "config-reader",
+          "rules" => [{
+            "apiGroups" => [""],
+            "resources" => ["configmaps"],
+            "verbs" => %w[get list watch],
+            "resourceNames" => [],
+            "nonResourceURLs" => [],
+          }],
+          "roleResolved" => true,
+        }]
+      end
+      respond(id, {
+        "subject" => { "kind" => subject_kind, "name" => subject_name, "namespace" => subject_ns },
+        "bindings" => bindings,
+        "warnings" => warnings,
+        "truncated" => false,
+      })
     end
   else
     respond_error(id, "unknown_operation", "unsupported #{op}")
@@ -1153,6 +1321,8 @@ for idx in 1 2 3 4 5 6 7 8; do
   fi
 done
 grep -Fq "Disposable Kind smoke suite passed (8/8 scenarios)." "$scratch/last.out"
+grep -Fq "Deployment & StatefulSet rollout history" "$scratch/last.out"
+grep -Fq "verified rbac.effective" "$scratch/last.out"
 
 # Verify ZERO canary secrets or decoy credentials appear anywhere in stdout or stderr!
 for secret in \
@@ -1187,6 +1357,38 @@ passed=$((passed + 1))
 
 assert_rejected "kind-smoke fails if read-only guard permits mutation" "expected structured error" \
   env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=allow_delete "$root/Scripts/kind-smoke.sh"
+
+# Negative smoke driver checks for StatefulSet ControllerRevision history and rbac.effective.
+assert_rejected "kind-smoke fails if StatefulSet ControllerRevision history is forbidden" "rollout\.history failed unexpectedly" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=sts_rollout_forbidden "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if StatefulSet rollout.history returns zero revisions" "expected >= 1 ControllerRevision" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=sts_rollout_empty "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if StatefulSet ControllerRevision is marked rollbackEligible" "non-rollback-eligible ControllerRevision" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=sts_rollout_rollback_eligible "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if least-privilege rbac.effective omits RoleBindings warning" "RoleBindings list-denied warning" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_degraded_missing_warning "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if admin rbac.effective omits fixture-reader binding" "expected at least one RBAC binding" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_missing_binding "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if admin rbac.effective leaves Role/config-reader unresolved" "expected roleResolved=true" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_unresolved "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if admin rbac.effective reports binding list warning" "unexpected binding list permission warning" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_list_warning "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke fails if rbac.effective accepts ServiceAccount without subjectNamespace" "expected structured error" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_accept_invalid "$root/Scripts/kind-smoke.sh"
+
+assert_rejected "kind-smoke detects endpoint leakage in rbac.effective and redacts output" "Cluster endpoint leakage detected" \
+  env K9K_KIND_DIR="$valid_dir" K9K_CORE_PATH="$fake_core" K9K_SMOKE_TIMEOUT=5 FAKE_CORE_MODE=rbac_effective_leak_endpoint "$root/Scripts/kind-smoke.sh"
+if grep -Fq "https://127.0.0.1:54321" "$scratch/last.out" || grep -Fq "https://127.0.0.1:54321" "$scratch/last.err"; then
+  fail_test "Leaked cluster endpoint canary was printed in rbac.effective error output!"
+fi
+passed=$((passed + 1))
 
 assert_rejected "kind-smoke rejects invalid K9K_SMOKE_TIMEOUT" "positive integer" \
   env K9K_KIND_DIR="$valid_dir" K9K_SMOKE_TIMEOUT="abc" "$root/Scripts/kind-smoke.sh" --dry-run

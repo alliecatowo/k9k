@@ -71,17 +71,18 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         arguments: [String] = ProcessInfo.processInfo.arguments
     ) -> AppRuntimeConfiguration {
-        let disposable = arguments.contains("--disposable-only") || Self.parseBool(environment["K9K_DISPOSABLE_ONLY"]) == true
+        let optionArguments = Array(arguments.prefix(while: { $0 != "--" }))
+        let disposable = optionArguments.contains("--disposable-only") || Self.parseBool(environment["K9K_DISPOSABLE_ONLY"]) == true
 
-        var explicitPath: String? = Self.argumentValue(flag: "--kubeconfig", in: arguments)
+        var explicitPath: String? = Self.argumentValue(after: "--kubeconfig", in: optionArguments)
         if explicitPath == nil, let envPath = environment["K9K_DISPOSABLE_KUBECONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
             explicitPath = envPath
         }
 
         let readOnlyOverride: Bool?
-        if arguments.contains("--read-only") {
+        if optionArguments.contains("--read-only") {
             readOnlyOverride = true
-        } else if arguments.contains("--writable") {
+        } else if optionArguments.contains("--writable") {
             readOnlyOverride = false
         } else {
             readOnlyOverride = Self.parseBool(environment["K9K_INITIAL_READ_ONLY"])
@@ -145,40 +146,74 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
     /// environment's `$HOME/.kube` or the real user account's `NSHomeDirectory()/.kube`.
     func isPathPermitted(_ rawPath: String, homeDirectory: String? = nil) -> Bool {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(":") else { return false }
+        guard !trimmed.isEmpty,
+              !trimmed.contains(":"),
+              !trimmed.contains("\0"),
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r") else {
+            return false
+        }
         guard isDisposableOnly else { return true }
         return !Self.isPathInsideUserKubeDirectory(trimmed, homeDirectory: homeDirectory)
     }
 
     static func isPathInsideUserKubeDirectory(_ rawPath: String, homeDirectory: String? = nil) -> Bool {
-        var resolvedHomes: [String] = []
-        if let explicit = homeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            resolvedHomes.append(explicit)
-        }
-        if let envHome = ProcessInfo.processInfo.environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
-            resolvedHomes.append(envHome)
-        }
+        let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return false }
+
+        let explicitHome = homeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envHome = ProcessInfo.processInfo.environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let realHome = NSHomeDirectory().trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let expandedCandidate = (rawPath as NSString).expandingTildeInPath
-        let lexicalCandidate = URL(fileURLWithPath: expandedCandidate).standardizedFileURL.path
-        let canonicalCandidate = canonicalPath(for: expandedCandidate)
+        var resolvedHomes: [String] = []
+        if let explicitHome, !explicitHome.isEmpty {
+            resolvedHomes.append(explicitHome)
+        }
+        if let envHome, !envHome.isEmpty {
+            resolvedHomes.append(envHome)
+        }
 
-        for home in Set(resolvedHomes) {
+        let realKubeDirectories = realAccountKubeDirectories(for: realHome)
+
+        let expandedCandidate = expandTilde(
+            in: trimmedPath,
+            explicitHome: explicitHome,
+            envHome: envHome,
+            realHome: realHome
+        )
+        let lexicalCandidate = URL(fileURLWithPath: expandedCandidate).standardizedFileURL.path
+
+        // Reject lexical paths targeting any candidate home's ~/.kube or the
+        // account's real ~/.kube BEFORE touching the filesystem so real ~/.kube
+        // is never stat'ed or probed on disk.
+        let uniqueHomes = Set(resolvedHomes)
+        var lexicalUserKubes: [String] = []
+        lexicalUserKubes.reserveCapacity(uniqueHomes.count)
+        for home in uniqueHomes {
             let lexicalUserKube = URL(fileURLWithPath: home).appendingPathComponent(".kube").standardizedFileURL.path
-            let canonicalUserKube = canonicalPath(for: lexicalUserKube)
-            if isWithin(lexicalCandidate, directory: lexicalUserKube)
+            if isWithin(lexicalCandidate, directory: lexicalUserKube) {
+                return true
+            }
+            lexicalUserKubes.append(lexicalUserKube)
+        }
+        for lexicalRealKube in realKubeDirectories {
+            if isWithin(lexicalCandidate, directory: lexicalRealKube) {
+                return true
+            }
+        }
+
+        let canonicalCandidate = canonicalPath(for: expandedCandidate, untouchedPrefixes: realKubeDirectories)
+
+        for lexicalUserKube in lexicalUserKubes {
+            let canonicalUserKube = canonicalPath(for: lexicalUserKube, untouchedPrefixes: realKubeDirectories)
+            if isWithin(lexicalCandidate, directory: canonicalUserKube)
                 || isWithin(canonicalCandidate, directory: lexicalUserKube)
                 || isWithin(canonicalCandidate, directory: canonicalUserKube) {
                 return true
             }
         }
-        // Also reject lexical/resolved paths targeting the account's real home ~/.kube
-        // without ever stat'ing or reading the real home directory on disk.
-        if !realHome.isEmpty {
-            let lexicalRealKube = URL(fileURLWithPath: realHome).appendingPathComponent(".kube").standardizedFileURL.path
-            if isWithin(lexicalCandidate, directory: lexicalRealKube)
-                || isWithin(canonicalCandidate, directory: lexicalRealKube) {
+        for lexicalRealKube in realKubeDirectories {
+            if isWithin(canonicalCandidate, directory: lexicalRealKube) {
                 return true
             }
         }
@@ -214,38 +249,126 @@ struct AppRuntimeConfiguration: Equatable, Sendable {
         return true
     }
 
+    private static func realAccountKubeDirectories(for realHome: String) -> [String] {
+        guard !realHome.isEmpty else { return [] }
+        let lexicalRealKube = URL(fileURLWithPath: realHome).appendingPathComponent(".kube").standardizedFileURL.path
+        var directories = [lexicalRealKube]
+        if lexicalRealKube.hasPrefix("/var/") || lexicalRealKube.hasPrefix("/tmp/") {
+            directories.append("/private" + lexicalRealKube)
+        } else if lexicalRealKube.hasPrefix("/private/var/") || lexicalRealKube.hasPrefix("/private/tmp/") {
+            directories.append(String(lexicalRealKube.dropFirst("/private".count)))
+        }
+        return directories
+    }
+
+    private static func expandTilde(
+        in rawPath: String,
+        explicitHome: String?,
+        envHome: String?,
+        realHome: String
+    ) -> String {
+        if rawPath == "~" || rawPath.hasPrefix("~/") {
+            let effectiveHome: String
+            if let explicitHome, !explicitHome.isEmpty {
+                effectiveHome = explicitHome
+            } else if let envHome, !envHome.isEmpty {
+                effectiveHome = envHome
+            } else {
+                effectiveHome = realHome
+            }
+            if !effectiveHome.isEmpty {
+                let normalizedHome = URL(fileURLWithPath: effectiveHome).standardizedFileURL.path
+                if rawPath == "~" {
+                    return normalizedHome
+                }
+                let suffix = String(rawPath.dropFirst(2))
+                return normalizedHome == "/" ? "/\(suffix)" : "\(normalizedHome)/\(suffix)"
+            }
+        }
+        return (rawPath as NSString).expandingTildeInPath
+    }
+
     private static func isWithin(_ candidate: String, directory: String) -> Bool {
         candidate == directory || candidate.hasPrefix(directory.hasSuffix("/") ? directory : "\(directory)/")
     }
 
-    private static func canonicalPath(for rawPath: String) -> String {
-        var cursor = URL(fileURLWithPath: rawPath).standardizedFileURL
-        var tail: [String] = []
-        let fm = FileManager.default
-        while !fm.fileExists(atPath: cursor.path) {
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path { break }
-            tail.insert(cursor.lastPathComponent, at: 0)
-            cursor = parent
+    private static func canonicalPath(for rawPath: String, untouchedPrefixes: [String] = []) -> String {
+        let initial: String
+        if rawPath.hasPrefix("/") {
+            initial = rawPath
+        } else {
+            let cwd = FileManager.default.currentDirectoryPath
+            initial = cwd.hasSuffix("/") ? "\(cwd)\(rawPath)" : "\(cwd)/\(rawPath)"
         }
-        let resolvedBase = cursor.resolvingSymlinksInPath()
-        return tail.reduce(resolvedBase) { $0.appendingPathComponent($1) }.standardizedFileURL.path
+
+        let fm = FileManager.default
+        var remaining = initial.split(separator: "/", omittingEmptySubsequences: true).map { String($0) }
+        var resolved: [String] = []
+        var symlinkHops = 0
+        let maxSymlinkHops = 40
+
+        var index = 0
+        while index < remaining.count {
+            let segment = remaining[index]
+            index += 1
+
+            if segment.isEmpty || segment == "." {
+                continue
+            }
+            if segment == ".." {
+                if !resolved.isEmpty {
+                    resolved.removeLast()
+                }
+                continue
+            }
+
+            let candidate = "/" + (resolved + [segment]).joined(separator: "/")
+            let skipProbe = untouchedPrefixes.contains { isWithin(candidate, directory: $0) }
+            if !skipProbe,
+               symlinkHops < maxSymlinkHops,
+               let target = try? fm.destinationOfSymbolicLink(atPath: candidate) {
+                symlinkHops += 1
+                let targetComponents = target.split(separator: "/", omittingEmptySubsequences: true).map { String($0) }
+                if target.hasPrefix("/") {
+                    resolved.removeAll(keepingCapacity: true)
+                }
+                let tail = index < remaining.count ? Array(remaining[index...]) : []
+                remaining = targetComponents + tail
+                index = 0
+                continue
+            }
+
+            resolved.append(segment)
+        }
+
+        return "/" + resolved.joined(separator: "/")
     }
 
-    private static func argumentValue(flag: String, in arguments: [String]) -> String? {
-        for index in arguments.indices {
+    private static func argumentValue(after flag: String, in arguments: [String]) -> String? {
+        let prefix = "\(flag)="
+        var resolved: String?
+        var index = arguments.startIndex
+        while index < arguments.endIndex {
             let arg = arguments[index]
-            if arg == flag, index + 1 < arguments.count {
-                let next = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-                return next.isEmpty ? nil : next
-            }
-            let prefix = "\(flag)="
-            if arg.hasPrefix(prefix) {
+            if arg == flag {
+                let nextIndex = arguments.index(after: index)
+                if nextIndex < arguments.endIndex {
+                    let next = arguments[nextIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !next.isEmpty, !next.hasPrefix("-") {
+                        resolved = next
+                        index = arguments.index(after: nextIndex)
+                        continue
+                    }
+                }
+            } else if arg.hasPrefix(prefix) {
                 let value = String(arg.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                return value.isEmpty ? nil : value
+                if !value.isEmpty, !value.hasPrefix("-") {
+                    resolved = value
+                }
             }
+            index = arguments.index(after: index)
         }
-        return nil
+        return resolved
     }
 
     private static func parseBool(_ raw: String?) -> Bool? {

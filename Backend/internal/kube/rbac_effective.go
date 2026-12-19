@@ -8,6 +8,7 @@ import (
 
 	"github.com/k9k-app/k9k/backend/internal/api"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -67,25 +68,35 @@ func (c *Cluster) EffectiveRBAC(ctx context.Context, request api.EffectiveRBACRe
 	})
 
 	roles := make(map[string]roleResolution)
+	roleLimitHit := false
 	for _, binding := range bindings {
-		key := strings.Join([]string{binding.roleKind, binding.namespace, binding.roleName}, "\x00")
+		roleNamespace := binding.namespace
+		if binding.roleKind == "ClusterRole" {
+			roleNamespace = ""
+		}
+		key := strings.Join([]string{binding.roleKind, roleNamespace, binding.roleName}, "\x00")
 		resolution, exists := roles[key]
 		if !exists {
 			if len(roles) >= effectiveRBACRoleLimit {
 				resolution = roleResolution{warning: fmt.Sprintf("Role resolution reached the %d-role limit; rules for this binding are not shown.", effectiveRBACRoleLimit)}
 				analysis.Truncated = true
+				roleLimitHit = true
 			} else {
 				resolution = resolveRBACRole(ctx, typed, binding)
 			}
 			roles[key] = resolution
 		}
+		rules := resolution.rules
+		if rules == nil {
+			rules = []api.EffectiveRBACRule{}
+		}
 		analysis.Bindings = append(analysis.Bindings, api.EffectiveRBACBinding{
 			Kind: binding.kind, Name: binding.name, Namespace: binding.namespace,
 			RoleKind: binding.roleKind, RoleName: binding.roleName,
-			Rules: resolution.rules, RoleResolved: resolution.warning == "", Warning: resolution.warning,
+			Rules: rules, RoleResolved: resolution.warning == "", Warning: resolution.warning,
 		})
 	}
-	if len(roles) >= effectiveRBACRoleLimit {
+	if roleLimitHit {
 		analysis.Warnings = append(analysis.Warnings, fmt.Sprintf("Role resolution is capped at %d distinct role references.", effectiveRBACRoleLimit))
 	}
 	return analysis, nil
@@ -107,7 +118,14 @@ func listMatchingRoleBindings(ctx context.Context, typed kubernetes.Interface, r
 	}
 	items, truncated, err := listRoleBindingsBounded(ctx, typed, namespace)
 	if err != nil {
-		return nil, false, fmt.Sprintf("Could not list RoleBindings%s: %v. Namespaced grants may be missing.", displayRBACScope(namespace), err)
+		detail := redactSensitiveDiagnosticText(err.Error())
+		if apierrors.IsForbidden(err) {
+			if namespace == "" {
+				return nil, false, fmt.Sprintf("Permission denied listing RoleBindings across namespaces (missing list rbac.authorization.k8s.io/v1/rolebindings at cluster scope): %s. Limit RoleBindings to a specific namespace you can access, or switch context.", detail)
+			}
+			return nil, false, fmt.Sprintf("Permission denied listing RoleBindings in namespace %q (missing list rbac.authorization.k8s.io/v1/rolebindings in namespace %q): %s. Namespaced grants may be missing; try another namespace or switch context.", namespace, namespace, detail)
+		}
+		return nil, false, fmt.Sprintf("Could not list RoleBindings%s: %s. Namespaced grants may be missing.", displayRBACScope(namespace), detail)
 	}
 	result := make([]rbacv1.RoleBinding, 0, len(items))
 	for _, item := range items {
@@ -121,7 +139,11 @@ func listMatchingRoleBindings(ctx context.Context, typed kubernetes.Interface, r
 func listMatchingClusterRoleBindings(ctx context.Context, typed kubernetes.Interface, request api.EffectiveRBACRequest) ([]rbacv1.ClusterRoleBinding, bool, string) {
 	items, truncated, err := listClusterRoleBindingsBounded(ctx, typed)
 	if err != nil {
-		return nil, false, fmt.Sprintf("Could not list ClusterRoleBindings: %v. Cluster-wide grants may be missing.", err)
+		detail := redactSensitiveDiagnosticText(err.Error())
+		if apierrors.IsForbidden(err) {
+			return nil, false, fmt.Sprintf("Permission denied listing ClusterRoleBindings (missing list rbac.authorization.k8s.io/v1/clusterrolebindings at cluster scope): %s. Cluster-wide grants may be missing; switch to a context with cluster RBAC read access to inspect ClusterRoleBindings.", detail)
+		}
+		return nil, false, fmt.Sprintf("Could not list ClusterRoleBindings: %s. Cluster-wide grants may be missing.", detail)
 	}
 	result := make([]rbacv1.ClusterRoleBinding, 0, len(items))
 	for _, item := range items {
@@ -141,6 +163,11 @@ func listRoleBindingsBounded(ctx context.Context, typed kubernetes.Interface, na
 		if err != nil {
 			return nil, false, err
 		}
+		if len(result)+len(page.Items) > effectiveRBACBindingLimit {
+			take := effectiveRBACBindingLimit - len(result)
+			result = append(result, page.Items[:take]...)
+			return result, true, nil
+		}
 		result = append(result, page.Items...)
 		if page.Continue == "" {
 			return result, false, nil
@@ -158,6 +185,11 @@ func listClusterRoleBindingsBounded(ctx context.Context, typed kubernetes.Interf
 		page, err := typed.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{Limit: remaining, Continue: continueToken})
 		if err != nil {
 			return nil, false, err
+		}
+		if len(result)+len(page.Items) > effectiveRBACBindingLimit {
+			take := effectiveRBACBindingLimit - len(result)
+			result = append(result, page.Items[:take]...)
+			return result, true, nil
 		}
 		result = append(result, page.Items...)
 		if page.Continue == "" {
@@ -195,13 +227,27 @@ func resolveRBACRole(ctx context.Context, typed kubernetes.Interface, binding rb
 		}
 		role, err := typed.RbacV1().Roles(binding.namespace).Get(ctx, binding.roleName, metav1.GetOptions{})
 		if err != nil {
-			return roleResolution{warning: fmt.Sprintf("Could not read referenced Role: %v", err)}
+			detail := redactSensitiveDiagnosticText(err.Error())
+			if apierrors.IsForbidden(err) {
+				return roleResolution{warning: fmt.Sprintf("Permission denied reading referenced Role %q in namespace %q (missing get rbac.authorization.k8s.io/v1/roles): %s", binding.roleName, binding.namespace, detail)}
+			}
+			if apierrors.IsNotFound(err) {
+				return roleResolution{warning: fmt.Sprintf("Referenced Role %q was not found in namespace %q (dangling roleRef grants no permissions): %s", binding.roleName, binding.namespace, detail)}
+			}
+			return roleResolution{warning: fmt.Sprintf("Could not read referenced Role: %s", detail)}
 		}
 		return roleResolution{rules: effectiveRBACRules(role.Rules)}
 	case "ClusterRole":
 		role, err := typed.RbacV1().ClusterRoles().Get(ctx, binding.roleName, metav1.GetOptions{})
 		if err != nil {
-			return roleResolution{warning: fmt.Sprintf("Could not read referenced ClusterRole: %v", err)}
+			detail := redactSensitiveDiagnosticText(err.Error())
+			if apierrors.IsForbidden(err) {
+				return roleResolution{warning: fmt.Sprintf("Permission denied reading referenced ClusterRole %q (missing get rbac.authorization.k8s.io/v1/clusterroles at cluster scope): %s", binding.roleName, detail)}
+			}
+			if apierrors.IsNotFound(err) {
+				return roleResolution{warning: fmt.Sprintf("Referenced ClusterRole %q was not found (dangling roleRef grants no permissions): %s", binding.roleName, detail)}
+			}
+			return roleResolution{warning: fmt.Sprintf("Could not read referenced ClusterRole: %s", detail)}
 		}
 		return roleResolution{rules: effectiveRBACRules(role.Rules)}
 	default:
@@ -224,7 +270,8 @@ func effectiveRBACRules(rules []rbacv1.PolicyRule) []api.EffectiveRBACRule {
 }
 
 func cloneSortedStrings(values []string) []string {
-	result := append([]string{}, values...)
+	result := make([]string, len(values))
+	copy(result, values)
 	sort.Strings(result)
 	return result
 }

@@ -123,6 +123,8 @@ else
 
   for hygiene_doc in \
     "$root/Docs/LOCAL_PREVIEW_DEMO.md" \
+    "$root/Docs/SIGNING_AND_NOTARIZATION.md" \
+    "$root/Docs/RELEASE_AUDIT.md" \
     "$root/Docs/DISPOSABLE_KIND_TEST_PLAN.md" \
     "$root/Docs/site/content/getting-started.md" \
     "$root/README.md" \
@@ -161,6 +163,70 @@ else
     pass_test "Docs/LOCAL_PREVIEW_DEMO.md truthfully discloses ad-hoc local signing (no Developer ID / not notarized)"
   else
     fail_test "Docs/LOCAL_PREVIEW_DEMO.md truthfully discloses ad-hoc local signing (no Developer ID / not notarized)"
+  fi
+
+  # Verify demo storyboard aligns with real 5-persona Kind fixture and avoids v1/services on k9k-rollout-readonly.
+  if grep -Fq 'kind-<cluster>' "$doc" \
+    && grep -Fq 'k9k-ns-scoped' "$doc" \
+    && grep -Fq 'k9k-logs-denied' "$doc" \
+    && grep -Fq 'k9k-rollout-readonly' "$doc" \
+    && grep -Fq 'k9k-broken-ref' "$doc" \
+    && grep -Fq 'StatefulSet' "$doc" \
+    && ! grep -Eq 'Deployment[[:space:]]*→[[:space:]]*Service[[:space:]]*→[[:space:]]*Pod' "$doc"; then
+    pass_test "Docs/LOCAL_PREVIEW_DEMO.md matches real 5-persona Kind fixture (avoids v1/services on k9k-rollout-readonly)"
+  else
+    fail_test "Docs/LOCAL_PREVIEW_DEMO.md matches real 5-persona Kind fixture (avoids v1/services on k9k-rollout-readonly)"
+  fi
+
+  if grep -Fq 'SIGNING_AND_NOTARIZATION.md' "$doc" \
+    && grep -Fq 'SIGNING_AND_NOTARIZATION.md' "$root/Docs/RELEASE_AUDIT.md"; then
+    pass_test "Docs/LOCAL_PREVIEW_DEMO.md and Docs/RELEASE_AUDIT.md link to SIGNING_AND_NOTARIZATION.md"
+  else
+    fail_test "Docs/LOCAL_PREVIEW_DEMO.md and Docs/RELEASE_AUDIT.md link to SIGNING_AND_NOTARIZATION.md"
+  fi
+
+  signing_doc="$root/Docs/SIGNING_AND_NOTARIZATION.md"
+  if [ ! -f "$signing_doc" ]; then
+    fail_test "Docs/SIGNING_AND_NOTARIZATION.md exists"
+  else
+    pass_test "Docs/SIGNING_AND_NOTARIZATION.md exists"
+    if grep -Fq 'codesign --sign -' "$signing_doc" \
+      && grep -Fq 'Signature=adhoc' "$signing_doc" \
+      && grep -Fq 'TeamIdentifier=not set' "$signing_doc" \
+      && grep -Fq 'spctl --assess --type execute -vv' "$signing_doc" \
+      && grep -Fq 'xcrun stapler validate' "$signing_doc" \
+      && grep -Fq 'codesign --verify --deep --strict --verbose=2' "$signing_doc"; then
+      pass_test "Docs/SIGNING_AND_NOTARIZATION.md separates local ad-hoc preview from Developer ID notarized distribution"
+    else
+      fail_test "Docs/SIGNING_AND_NOTARIZATION.md separates local ad-hoc preview from Developer ID notarized distribution"
+    fi
+
+    if ruby -e '
+      text = File.read(ARGV[0])
+      required = %w[
+        DEVELOPER_ID_CERT_P12
+        DEVELOPER_ID_CERT_PASSWORD
+        DEVELOPER_ID_APPLICATION
+        APPLE_ID
+        APPLE_TEAM_ID
+        APPLE_APP_PASSWORD
+        NOTARIZE
+        HOMEBREW_TAP_DEPLOY_KEY
+        Scripts/notarize.sh
+        Scripts/package-release.sh
+        .github/workflows/release.yml
+        packaging/homebrew/k9k.rb.tmpl
+      ]
+      missing = required.reject { |tok| text.include?(tok) }
+      unless missing.empty?
+        warn "Docs/SIGNING_AND_NOTARIZATION.md missing required repo references: #{missing.join(", ")}"
+        exit 1
+      end
+    ' "$signing_doc"; then
+      pass_test "Docs/SIGNING_AND_NOTARIZATION.md grounds all signing/notarization secrets, env vars, and scripts"
+    else
+      fail_test "Docs/SIGNING_AND_NOTARIZATION.md grounds all signing/notarization secrets, env vars, and scripts"
+    fi
   fi
 
   for launch_open_doc in \
@@ -484,6 +550,12 @@ assert_rejected "qualify-preview-archive.sh --dry-run rejects explicit empty arc
 assert_rejected "qualify-preview-archive.sh --dry-run rejects invalid --expect-arch" \
   sh "$qual" --dry-run --expect-arch ppc64 "$scratch/sample-preview.zip"
 
+assert_rejected "qualify-preview-archive.sh --dry-run rejects non-hex --expect-vcs-rev" \
+  sh "$qual" --dry-run --expect-vcs-rev zzzz "$scratch/sample-preview.zip"
+
+assert_rejected "qualify-preview-archive.sh --dry-run rejects too-short --expect-vcs-rev" \
+  sh "$qual" --dry-run --expect-vcs-rev abc "$scratch/sample-preview.zip"
+
 printf 'dummy-zip-target\n' > "$scratch/qual-target.zip"
 ln -s "$scratch/qual-target.zip" "$scratch/qual-sym.zip"
 assert_rejected "qualify-preview-archive.sh --dry-run rejects symlinked zip path" \
@@ -501,6 +573,173 @@ if grep -Eq 'if[[:space:]]+!.*gate_' "$qual"; then
   fail_test "qualify-preview-archive.sh does NOT call gate functions inside 'if !' (would suppress set -e)"
 else
   pass_test "qualify-preview-archive.sh does NOT call gate functions inside 'if !' (preserves set -e)"
+fi
+
+# Offline Gate 1–3 archive tamper rejections (zero build/go/xcrun sentinel calls)
+qual_no_sha="$scratch/qual-no-sha.zip"
+cp "$scratch/no-app.zip" "$qual_no_sha"
+assert_rejected "qualify-preview-archive.sh Gate 1 rejects zip missing .sha256 sidecar" \
+  sh "$qual" --skip-swift-harnesses "$qual_no_sha"
+if grep -Fq 'Gate 1 failed:' "$scratch/last.err"; then
+  pass_test "qualify-preview-archive.sh missing .sha256 error attributed to Gate 1"
+else
+  fail_test "qualify-preview-archive.sh missing .sha256 error attributed to Gate 1"
+fi
+
+qual_bad_sha="$scratch/qual-bad-sha.zip"
+cp "$scratch/no-app.zip" "$qual_bad_sha"
+printf '0000000000000000000000000000000000000000000000000000000000000000  qual-bad-sha.zip\n' > "$qual_bad_sha.sha256"
+assert_rejected "qualify-preview-archive.sh Gate 1 rejects mismatched .sha256 digest" \
+  sh "$qual" --skip-swift-harnesses "$qual_bad_sha"
+
+qual_esc_stage="$scratch/qual-escape-stage/K9k.app"
+mkdir -p "$qual_esc_stage/Contents/MacOS" "$qual_esc_stage/Contents/Resources"
+ln -s /etc/hosts "$qual_esc_stage/Contents/escape-link"
+qual_esc_zip="$scratch/qual-escape.zip"
+ditto -c -k --keepParent --norsrc --noextattr "$qual_esc_stage" "$qual_esc_zip"
+printf '%s  qual-escape.zip\n' "$(shasum -a 256 "$qual_esc_zip" | awk '{print $1}')" > "$qual_esc_zip.sha256"
+assert_rejected "qualify-preview-archive.sh Gate 2 rejects zip containing escaping symlink inside K9k.app" \
+  sh "$qual" --skip-swift-harnesses "$qual_esc_zip"
+if grep -Fq 'Gate 2 failed:' "$scratch/last.err"; then
+  pass_test "qualify-preview-archive.sh escaping symlink error attributed to Gate 2"
+else
+  fail_test "qualify-preview-archive.sh escaping symlink error attributed to Gate 2"
+fi
+
+qual_bad_plist="$scratch/qual-bad-plist.zip"
+cp "$scratch/tampered-bad-plist.zip" "$qual_bad_plist"
+printf '%s  qual-bad-plist.zip\n' "$(shasum -a 256 "$qual_bad_plist" | awk '{print $1}')" > "$qual_bad_plist.sha256"
+assert_rejected "qualify-preview-archive.sh Gate 3 rejects zip with invalid Info.plist" \
+  sh "$qual" --skip-swift-harnesses "$qual_bad_plist"
+
+qual_wrong_id_stage="$scratch/qual-wrong-id-stage/K9k.app"
+mkdir -p "$qual_wrong_id_stage/Contents/MacOS" "$qual_wrong_id_stage/Contents/Resources"
+cat > "$qual_wrong_id_stage/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.wrong</string>
+  <key>CFBundleExecutable</key><string>K9k</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+</dict>
+</plist>
+EOF
+qual_wrong_id_zip="$scratch/qual-wrong-id.zip"
+ditto -c -k --keepParent --norsrc --noextattr "$qual_wrong_id_stage" "$qual_wrong_id_zip"
+printf '%s  qual-wrong-id.zip\n' "$(shasum -a 256 "$qual_wrong_id_zip" | awk '{print $1}')" > "$qual_wrong_id_zip.sha256"
+assert_rejected "qualify-preview-archive.sh Gate 3 rejects zip with unexpected CFBundleIdentifier" \
+  sh "$qual" --skip-swift-harnesses "$qual_wrong_id_zip"
+if grep -Fq 'Gate 3 failed:' "$scratch/last.err"; then
+  pass_test "qualify-preview-archive.sh unexpected CFBundleIdentifier error attributed to Gate 3"
+else
+  fail_test "qualify-preview-archive.sh unexpected CFBundleIdentifier error attributed to Gate 3"
+fi
+
+# =============================================================================
+# 6. Release packaging, signing/notarization & lifecycle offline guards
+# =============================================================================
+notarize_script="$root/Scripts/notarize.sh"
+release_script="$root/Scripts/package-release.sh"
+entitlements_plist="$root/K9k/K9k.entitlements"
+
+for extra_script in \
+  "$notarize_script" \
+  "$release_script" \
+  "$root/Scripts/build-core.sh" \
+  "$root/Scripts/test-disposable-quit-cleanup.sh"
+do
+  rel_script="${extra_script#"$root"/}"
+  if [ -f "$extra_script" ] && sh -n "$extra_script"; then
+    pass_test "$rel_script passes POSIX sh -n syntax check"
+  else
+    fail_test "$rel_script passes POSIX sh -n syntax check"
+  fi
+done
+
+if [ -f "$entitlements_plist" ] && plutil -lint "$entitlements_plist" >/dev/null 2>&1; then
+  pass_test "K9k/K9k.entitlements passes plutil -lint validation"
+else
+  fail_test "K9k/K9k.entitlements passes plutil -lint validation"
+fi
+
+# Dedicated sentinel bin for notarize.sh negative tests so codesign/spctl are also
+# proven never to run when arguments, credentials, bundle, or helper are invalid.
+mkdir -p "$scratch/notarize-stub-bin"
+for ntool in codesign spctl; do
+  cat > "$scratch/notarize-stub-bin/$ntool" <<EOF
+#!/bin/sh
+printf '%s %s\n' "$ntool" "\$*" >> "$sentinel_log"
+exit 99
+EOF
+  chmod +x "$scratch/notarize-stub-bin/$ntool"
+done
+
+assert_rejected "notarize.sh rejects missing K9k.app argument" \
+  env PATH="$scratch/notarize-stub-bin:$PATH" \
+  "$notarize_script"
+
+assert_rejected "notarize.sh rejects missing signing/notarization env vars" \
+  env -u DEVELOPER_ID_APPLICATION -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD \
+  PATH="$scratch/notarize-stub-bin:$PATH" \
+  "$notarize_script" "$scratch/missing-K9k.app"
+
+assert_rejected "notarize.sh rejects missing app bundle path before invoking codesign/xcrun" \
+  env PATH="$scratch/notarize-stub-bin:$PATH" \
+  DEVELOPER_ID_APPLICATION="Developer ID Application: Synthetic Test (0000000000)" \
+  APPLE_ID="synthetic@example.invalid" \
+  APPLE_TEAM_ID="0000000000" \
+  APPLE_APP_PASSWORD="synthetic-not-a-password" \
+  "$notarize_script" "$scratch/missing-K9k.app"
+
+empty_notarize_app="$scratch/empty-notarize-K9k.app"
+mkdir -p "$empty_notarize_app/Contents/Resources"
+assert_rejected "notarize.sh rejects app bundle missing executable k9k-core before invoking codesign/xcrun" \
+  env PATH="$scratch/notarize-stub-bin:$PATH" \
+  DEVELOPER_ID_APPLICATION="Developer ID Application: Synthetic Test (0000000000)" \
+  APPLE_ID="synthetic@example.invalid" \
+  APPLE_TEAM_ID="0000000000" \
+  APPLE_APP_PASSWORD="synthetic-not-a-password" \
+  "$notarize_script" "$empty_notarize_app"
+
+if ruby -e '
+  text = File.read(ARGV[0])
+  helper_idx = text.index(/codesign\s+--force\s+--timestamp\s+--options\s+runtime(?:[^\n]|\\\n)*k9k-core/)
+  app_idx = text.index(/codesign\s+--force\s+--timestamp\s+--options\s+runtime(?:[^\n]|\\\n)*--entitlements(?:[^\n]|\\\n)*K9k\.entitlements/)
+  abort("notarize.sh missing inside-out helper-before-app hardened runtime signing") unless helper_idx && app_idx && helper_idx < app_idx
+  required = [
+    "codesign --verify --deep --strict",
+    "xcrun notarytool submit",
+    "xcrun stapler staple",
+    "spctl --assess --type execute"
+  ]
+  missing = required.reject { |tok| text.include?(tok) }
+  abort("notarize.sh missing required commands: #{missing.join(", ")}") unless missing.empty?
+' "$notarize_script"; then
+  pass_test "Scripts/notarize.sh enforces inside-out hardened runtime signing, notarytool, stapler, and spctl"
+else
+  fail_test "Scripts/notarize.sh enforces inside-out hardened runtime signing, notarytool, stapler, and spctl"
+fi
+
+assert_rejected "package-release.sh rejects missing version argument" \
+  "$release_script"
+
+assert_rejected "package-release.sh rejects invalid version string" \
+  "$release_script" "not-a-version" "$scratch/rel-dist"
+
+assert_rejected "package-release.sh rejects incomplete semver v1.2" \
+  "$release_script" "v1.2" "$scratch/rel-dist"
+
+if grep -Fq 'codesign --verify --deep --strict' "$release_script" \
+  && grep -Fq 'NOTARIZE:-' "$release_script" \
+  && grep -Fq 'Scripts/notarize.sh' "$release_script" \
+  && grep -Fq 'HOME="$smoke_dir"' "$release_script"; then
+  pass_test "Scripts/package-release.sh preserves codesign verification, isolated smoke test, and conditional NOTARIZE hook"
+else
+  fail_test "Scripts/package-release.sh preserves codesign verification, isolated smoke test, and conditional NOTARIZE hook"
 fi
 
 printf '\nPreview safety QA summary: %d passed, %d failed\n' "$passed" "$failed"

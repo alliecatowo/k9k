@@ -35,6 +35,488 @@ struct OnboardingRecoveryTests {
     }
 
     @MainActor
+    private static func presentation(
+        for store: ClusterStore,
+        homeDirectories: [String]? = nil
+    ) -> OnboardingRecoveryPresentation {
+        OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: store.connectionState,
+                kubeconfigStatus: store.kubeconfigStatus,
+                contexts: store.contexts,
+                selectedContext: store.selectedContext,
+                connectionDiagnostic: store.connectionDiagnostic,
+                contextSelectionError: store.contextSelectionError,
+                explicitKubeconfigPath: store.explicitKubeconfigPath,
+                isDisposableOnly: store.isDisposableOnly,
+                isReadOnly: store.isReadOnly,
+                isBusy: store.isLoading || store.isSelectingContext
+            ),
+            homeDirectories: homeDirectories
+        )
+    }
+
+    private static func allRenderedStrings(in presentation: OnboardingRecoveryPresentation) -> [String] {
+        var strings: [String] = [
+            presentation.sidebarStatusTitle,
+            presentation.headline,
+            presentation.summary,
+        ]
+        if let banner = presentation.disposablePolicyBanner {
+            strings.append(banner.title)
+            strings.append(banner.summary)
+            strings.append(contentsOf: banner.permittedRules)
+        }
+        strings.append(contentsOf: presentation.actions.map(\.title))
+        for step in presentation.handoffSteps {
+            strings.append(step.title)
+            strings.append(step.detail)
+        }
+        if let selectionError = presentation.contextSelectionError {
+            strings.append(selectionError)
+        }
+        if let diagnostics = presentation.diagnosticsSection {
+            strings.append(diagnostics.sectionTitle)
+            strings.append(diagnostics.headlineSummary)
+            strings.append(contentsOf: renderedTechnicalDetailsStrings(diagnostics.technicalDetails))
+        }
+        if let recovery = presentation.connectionRecoverySection {
+            strings.append(recovery.sectionTitle)
+            if let hint = recovery.recoveryHint { strings.append(hint) }
+            strings.append(recovery.technicalDetailsLabel)
+            strings.append(recovery.redactedRawDetail)
+        }
+        if let sourceLine = presentation.sourceSummaryLine {
+            strings.append(sourceLine)
+        }
+        if let sourceDetails = presentation.sourceTechnicalDetails {
+            strings.append(contentsOf: renderedTechnicalDetailsStrings(sourceDetails))
+        }
+        return strings
+    }
+
+    private static func renderedTechnicalDetailsStrings(_ details: OnboardingTechnicalDetails) -> [String] {
+        var strings = [details.label, details.sourceDisplayName]
+        for file in details.files {
+            strings.append(file.redactedPath)
+            strings.append(file.statusLabel)
+            if let error = file.redactedError { strings.append(error) }
+        }
+        if let standalone = details.standaloneError { strings.append(standalone) }
+        for item in details.diagnostics {
+            strings.append(item.code)
+            strings.append(item.redactedMessage)
+        }
+        return strings
+    }
+
+    private static func assertNoForbiddenSubstrings(
+        _ forbidden: [String],
+        in presentation: OnboardingRecoveryPresentation,
+        context: String
+    ) {
+        let corpus = allRenderedStrings(in: presentation).joined(separator: "\n")
+        for needle in forbidden where !needle.isEmpty {
+            precondition(
+                !corpus.contains(needle),
+                "\(context): leaked forbidden string \(needle.debugDescription) in presentation corpus"
+            )
+        }
+    }
+
+    private static func runOnboardingPresentationUnitTests() {
+        let syntheticHomes = ["/Users/alice", "/var/folders/xx/k9k-test/home"]
+
+        // A. Redaction invariants: home paths, tokens, JWTs, PEM blocks, URL credentials, and prose preservation.
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/Users/alice/.kube/config", homeDirectories: syntheticHomes) == "~/.kube/config",
+            "must redact macOS home path to ~/"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/private/Users/alice/work/kind.yaml", homeDirectories: syntheticHomes) == "~/work/kind.yaml",
+            "must redact /private/Users home path to ~/"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/Users/alice.smith/fixtures/cluster.yaml", homeDirectories: syntheticHomes) == "~/fixtures/cluster.yaml",
+            "must redact dotted username home path to ~/"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactText("Home directory /Users/alice.", homeDirectories: syntheticHomes) == "Home directory ~.",
+            "must preserve trailing sentence period when redacting bare home path"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/home/operator/kube.yaml", homeDirectories: syntheticHomes) == "~/kube.yaml",
+            "must redact Linux /home/<user> path to ~/"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/var/folders/xx/k9k-test/home/fixture.yaml", homeDirectories: syntheticHomes) == "~/fixture.yaml",
+            "must redact isolated HOME directory path to ~/"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactPath("/tmp/k9k-fixture/kubeconfig.yaml", homeDirectories: syntheticHomes) == "/tmp/k9k-fixture/kubeconfig.yaml",
+            "non-home /tmp fixture path should remain readable"
+        )
+        precondition(
+            SensitiveMetadataRedactor.redactText("https://example.com/Users/docs", homeDirectories: syntheticHomes) == "https://example.com/Users/docs",
+            "must not corrupt /Users/ inside HTTP URLs"
+        )
+
+        let secretPayload = """
+        open /Users/alice/.kube/config failed: Authorization: Bearer secret-bearer-999
+        header "Authorization": "Basic dXNlcjpwYXNz"
+        standalone Bearer standalone-tok-777 and eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.sig987654
+        https://admin:hunter2@127.0.0.1:6443/api?token=query-secret-1&watch=1
+        token: yaml-secret-2
+        "password": "json-secret-3"
+        client-key-data: LS0tLS1CRUdJTg==
+        -----BEGIN PRIVATE KEY-----
+        MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=
+        -----END PRIVATE KEY-----
+        truncated -----BEGIN CERTIFICATE----- MIIBIjANBgkq
+        """
+        let redactedPayload = SensitiveMetadataRedactor.redactText(secretPayload, homeDirectories: syntheticHomes)
+        for leak in [
+            "/Users/alice",
+            "secret-bearer-999",
+            "dXNlcjpwYXNz",
+            "standalone-tok-777",
+            "eyJhbGciOiJSUzI1NiJ9",
+            "hunter2",
+            "query-secret-1",
+            "yaml-secret-2",
+            "json-secret-3",
+            "LS0tLS1CRUdJTg==",
+            "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=",
+            "MIIBIjANBgkq",
+        ] {
+            precondition(!redactedPayload.contains(leak), "SensitiveMetadataRedactor leaked \(leak.debugDescription) in: \(redactedPayload)")
+        }
+        precondition(redactedPayload.contains("~/.kube/config"), "redacted payload must preserve ~/ relative path")
+        precondition(redactedPayload.contains("[REDACTED]"), "redacted payload must include [REDACTED] marker")
+        precondition(redactedPayload.contains("[REDACTED PEM]"), "redacted payload must include [REDACTED PEM] marker")
+        precondition(
+            SensitiveMetadataRedactor.redactText(redactedPayload, homeDirectories: syntheticHomes) == redactedPayload,
+            "SensitiveMetadataRedactor.redactText must be idempotent"
+        )
+
+        let rbacMessage = #"pods "web-0" is forbidden: User "restricted" cannot get resource "pods/log" in API group "" in the namespace "team-a""#
+        precondition(
+            SensitiveMetadataRedactor.redactText(rbacMessage, homeDirectories: syntheticHomes) == rbacMessage,
+            "redactor must preserve Kubernetes RBAC diagnostics untouched"
+        )
+        let proseHint = "Refresh your cluster credentials or login token, switch to another context, or reload kubeconfig."
+        precondition(
+            SensitiveMetadataRedactor.redactText(proseHint, homeDirectories: syntheticHomes) == proseHint,
+            "redactor must preserve plain-language credential prose untouched"
+        )
+
+        // B. Missing disposable kubeconfig zero state + progressive disclosure defaults.
+        let missingDisposableStatus = KubeconfigStatus(
+            state: "missing",
+            source: "disposable",
+            paths: [],
+            currentContext: nil,
+            activeContext: nil,
+            contextCount: 0,
+            diagnostics: [
+                KubeconfigDiagnostic(
+                    code: "disposable_kubeconfig_required",
+                    severity: "warning",
+                    message: "Disposable-only mode does not read ~/.kube/config. Select an isolated disposable kubeconfig file."
+                ),
+            ],
+            error: "Disposable-only mode is active. Choose an explicit disposable kubeconfig file outside ~/.kube."
+        )
+        let disposableZero = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .needsKubeconfig,
+                kubeconfigStatus: missingDisposableStatus,
+                explicitKubeconfigPath: "/tmp/ignored-in-disposable.yaml",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(disposableZero.stateKind == .missingDisposableKubeconfig, "expected .missingDisposableKubeconfig")
+        precondition(disposableZero.sidebarStatusTitle == "Setup Required", "expected Setup Required sidebar title")
+        precondition(disposableZero.headline == "Connect a Kubernetes Cluster", "expected Connect a Kubernetes Cluster headline")
+        precondition(disposableZero.disposablePolicyBanner?.title == "Disposable-Only Session", "expected Disposable-Only Session banner")
+        precondition(disposableZero.disposablePolicyBanner?.blocksDefaultFallback == true, "disposable banner must indicate blocked default fallback")
+        let policyText = (disposableZero.disposablePolicyBanner?.permittedRules ?? []).joined(separator: " ")
+        precondition(policyText.contains("127.0.0.1") && policyText.contains("[::1]"), "disposable banner must explain loopback HTTPS fixture requirement")
+        precondition(policyText.contains("exec") && policyText.contains("remote clusters"), "disposable banner must explain blocked exec auth and remote clusters")
+        precondition(disposableZero.actions.first?.kind == .chooseKubeconfig && disposableZero.actions.first?.isProminent == true, "Choose Kubeconfig… must be prominent on disposable zero state")
+        precondition(disposableZero.actions.contains(where: { $0.kind == .reloadKubeconfig && $0.accessibilityIdentifier == "onboarding.reloadButton" }), "Reload Kubeconfig action must be present")
+        precondition(!disposableZero.actions.contains(where: { $0.kind == .useDefaultKubeconfig || $0.title == "Use Default Kubeconfig" }), "disposable-only mode must never offer Use Default Kubeconfig")
+        precondition(!disposableZero.actions.contains(where: { $0.kind == .manageContexts }), "zero contexts must not offer Manage Contexts…")
+        precondition(disposableZero.handoffSteps.count == 3, "expected 3 handoff steps")
+        precondition(disposableZero.handoffSteps[0].status == .active && disposableZero.handoffSteps[1].status == .upcoming && disposableZero.handoffSteps[2].status == .upcoming, "zero state handoff steps must highlight Step 1 only")
+        precondition(disposableZero.handoffSteps[2].title == "Browse Read-Only", "read-only onboarding must guide toward Browse Read-Only")
+        precondition(!disposableZero.handoffReadiness.isReadyToBrowse, "zero state must not be ready to browse")
+        precondition(disposableZero.diagnosticsSection == nil, "first-run disposable zero state should stay calm without Diagnostics error card")
+        precondition(disposableZero.sourceTechnicalDetails?.label == "Technical Details", "source disclosure must be titled Technical Details")
+        precondition(disposableZero.sourceTechnicalDetails?.isExpandedByDefault == false, "Technical Details must start collapsed by default")
+
+        // C. Normal mode vs disposable-only mode default fallback contrast + normal onboarding -> handoff path.
+        let normalMissing = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .needsKubeconfig,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "missing",
+                    source: "default",
+                    paths: [KubeconfigFileStatus(path: "/Users/alice/.kube/config", exists: false, readable: false, error: nil)],
+                    currentContext: nil,
+                    activeContext: nil,
+                    contextCount: 0,
+                    diagnostics: [KubeconfigDiagnostic(code: "kubeconfig_missing", severity: "error", message: "No kubeconfig file exists at /Users/alice/.kube/config.")],
+                    error: "No kubeconfig file was found at the configured location."
+                ),
+                explicitKubeconfigPath: "/tmp/custom-normal.yaml",
+                isDisposableOnly: false,
+                isReadOnly: false
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(normalMissing.stateKind == .missingKubeconfig, "expected .missingKubeconfig in normal mode")
+        precondition(normalMissing.sidebarStatusTitle == "Setup Required", "normal missing must report Setup Required")
+        precondition(normalMissing.disposablePolicyBanner == nil, "normal mode must not show disposable banner")
+        precondition(
+            normalMissing.actions.contains(where: { $0.kind == .useDefaultKubeconfig && $0.title == "Use Default Kubeconfig" && $0.accessibilityIdentifier == "onboarding.useDefaultButton" }),
+            "normal mode with explicit kubeconfig path should offer Use Default Kubeconfig"
+        )
+        precondition(normalMissing.handoffSteps[2].title == "Browse Cluster", "writable onboarding step 3 should be Browse Cluster")
+        precondition(normalMissing.sourceTechnicalDetails?.isExpandedByDefault == false, "normal zero state Technical Details must start collapsed")
+        assertNoForbiddenSubstrings(["/Users/alice"], in: normalMissing, context: "normalMissing")
+
+        let sampleContexts = [
+            KubeContext(name: "dev-readonly", cluster: "local-kind", user: "reader", namespace: "team-a", active: false),
+            KubeContext(name: "dev-admin", cluster: "local-kind", user: "admin", namespace: "default", active: false),
+        ]
+        let selectingContext = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .needsContextSelection,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "no_current_context",
+                    source: "explicit",
+                    paths: [KubeconfigFileStatus(path: "/Users/alice/fixtures/personas.yaml", exists: true, readable: true, error: nil)],
+                    currentContext: nil,
+                    activeContext: nil,
+                    contextCount: 2,
+                    diagnostics: [KubeconfigDiagnostic(code: "current_context_unset", severity: "warning", message: "Select one of the available contexts to connect.")],
+                    error: "Kubeconfig defines contexts, but no current-context is selected."
+                ),
+                contexts: sampleContexts,
+                explicitKubeconfigPath: "/Users/alice/fixtures/personas.yaml",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(selectingContext.stateKind == .needsContextSelection, "expected .needsContextSelection")
+        precondition(selectingContext.headline == "Select a Kubernetes Context", "unexpected context-selection headline")
+        precondition(selectingContext.showsAvailableContexts && selectingContext.showsContextsBeforeDiagnostics, "context selection must present Available Contexts prominently")
+        precondition(selectingContext.actions.contains(where: { $0.kind == .manageContexts && $0.accessibilityIdentifier == "onboarding.manageContextsButton" }), "expected Manage Contexts… action")
+        precondition(selectingContext.handoffSteps[0].status == .completed && selectingContext.handoffSteps[1].status == .active && selectingContext.handoffSteps[2].status == .upcoming, "context selection steps mismatch")
+        precondition(selectingContext.handoffReadiness == .needsContextSelection(availableContextCount: 2), "unexpected handoffReadiness for context selection")
+        precondition(selectingContext.sourceTechnicalDetails?.isExpandedByDefault == false, "context-selection Technical Details must start collapsed")
+        assertNoForbiddenSubstrings(["/Users/alice", "Use Default Kubeconfig"], in: selectingContext, context: "selectingContext")
+
+        let connecting = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .connecting,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "ready", source: "explicit", paths: [], currentContext: "dev-readonly", activeContext: "dev-readonly", contextCount: 2, diagnostics: [], error: nil
+                ),
+                contexts: sampleContexts,
+                selectedContext: sampleContexts[0],
+                isDisposableOnly: true,
+                isReadOnly: true,
+                isBusy: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(connecting.stateKind == .connecting && connecting.isConnecting, "expected .connecting presentation")
+        precondition(connecting.actions.allSatisfy(\.isDisabled), "all actions must be disabled while connecting")
+        precondition(connecting.handoffReadiness == .connecting, "expected .connecting handoff readiness")
+
+        let readyHandoff = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .ready,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "ready", source: "explicit", paths: [], currentContext: "dev-readonly", activeContext: "dev-readonly", contextCount: 2, diagnostics: [], error: nil
+                ),
+                contexts: sampleContexts,
+                selectedContext: sampleContexts[0],
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(readyHandoff.stateKind == .ready, "expected .ready presentation")
+        precondition(readyHandoff.handoffSteps.allSatisfy { $0.status == .completed }, "all handoff steps must complete when ready")
+        precondition(readyHandoff.handoffReadiness == .readyToBrowse(contextName: "dev-readonly", isReadOnly: true), "ready handoff must report context and read-only status")
+        precondition(readyHandoff.handoffReadiness.isReadyToBrowse, "isReadyToBrowse must be true on .ready")
+        precondition(!readyHandoff.showsAvailableContexts, "ready state must not render onboarding contexts list")
+
+        // D. Empty kubeconfig (0 contexts) + bare home path basename redaction check.
+        let emptyPresentation = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .needsKubeconfig,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "empty",
+                    source: "explicit",
+                    paths: [KubeconfigFileStatus(path: "/Users/alice", exists: true, readable: true, error: nil)],
+                    currentContext: nil,
+                    activeContext: nil,
+                    contextCount: 0,
+                    diagnostics: [KubeconfigDiagnostic(code: "kubeconfig_empty", severity: "warning", message: "No contexts are defined in the loaded kubeconfig.")],
+                    error: "Kubeconfig was loaded, but it defines no Kubernetes contexts."
+                ),
+                explicitKubeconfigPath: "/Users/alice",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(emptyPresentation.stateKind == .emptyKubeconfig, "expected .emptyKubeconfig")
+        precondition(emptyPresentation.sidebarStatusTitle == "Setup Required", "empty kubeconfig must report Setup Required")
+        precondition(emptyPresentation.headline == "No Contexts in Kubeconfig", "unexpected empty kubeconfig headline")
+        precondition(emptyPresentation.handoffSteps[0].status == .blocked, "empty kubeconfig must flag Step 1 as blocked")
+        precondition(emptyPresentation.diagnosticsSection?.sectionTitle == "Diagnostics", "empty kubeconfig should show Diagnostics")
+        precondition(emptyPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "empty Technical Details must start collapsed")
+        precondition(emptyPresentation.sourceTechnicalDetails == nil, "must not duplicate Technical Details when Diagnostics owns it")
+        assertNoForbiddenSubstrings(["/Users/alice", "alice", "Use Default Kubeconfig"], in: emptyPresentation, context: "emptyPresentation")
+
+        // E. Malformed YAML failure path + strict redaction inside Diagnostics & Technical Details.
+        let malformedPresentation = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .invalidKubeconfig,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "invalid",
+                    source: "explicit",
+                    paths: [
+                        KubeconfigFileStatus(
+                            path: "/Users/alice/broken-secret.yaml",
+                            exists: true,
+                            readable: false,
+                            error: "open /Users/alice/broken-secret.yaml: token=leak-file-err-1"
+                        ),
+                    ],
+                    currentContext: nil,
+                    activeContext: nil,
+                    contextCount: 0,
+                    diagnostics: [
+                        KubeconfigDiagnostic(
+                            code: "kubeconfig_parse_error",
+                            severity: "error",
+                            message: "Kubeconfig could not be parsed near token: leak-yaml-2 and -----BEGIN PRIVATE KEY----- MIIEvLeak"
+                        ),
+                    ],
+                    error: "Authorization: Bearer leak-standalone-3 in /Users/alice/broken-secret.yaml"
+                ),
+                explicitKubeconfigPath: "/Users/alice/broken-secret.yaml",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(malformedPresentation.stateKind == .malformedKubeconfig, "expected .malformedKubeconfig")
+        precondition(malformedPresentation.headline == "Kubeconfig Could Not Be Loaded", "expected Kubeconfig Could Not Be Loaded headline")
+        precondition(malformedPresentation.actions.first?.kind == .chooseKubeconfig && malformedPresentation.actions.first?.isProminent == true, "malformed YAML must highlight Choose Kubeconfig…")
+        precondition(malformedPresentation.handoffSteps[0].status == .blocked, "malformed YAML must mark Step 1 blocked")
+        precondition(malformedPresentation.diagnosticsSection?.sectionTitle == "Diagnostics", "malformed YAML must render Diagnostics section")
+        precondition(malformedPresentation.diagnosticsSection?.technicalDetails.label == "Technical Details", "malformed YAML disclosure must be titled Technical Details")
+        precondition(malformedPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "malformed YAML Technical Details must start collapsed")
+        precondition(malformedPresentation.sourceTechnicalDetails == nil, "malformed YAML must not render a second Technical Details disclosure")
+        assertNoForbiddenSubstrings(
+            ["/Users/alice", "leak-file-err-1", "leak-yaml-2", "MIIEvLeak", "leak-standalone-3", "Use Default Kubeconfig"],
+            in: malformedPresentation,
+            context: "malformedPresentation"
+        )
+
+        // F. Blocked non-loopback / exec-auth context under disposable-only policy.
+        let blockedContext = KubeContext(name: "prod-external", cluster: "prod-cluster", user: "exec-user", namespace: nil, active: false)
+        let blockedPresentation = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .invalidContext,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "invalid_current_context",
+                    source: "explicit",
+                    paths: [KubeconfigFileStatus(path: "/Users/alice/external-prod.yaml", exists: true, readable: true, error: nil)],
+                    currentContext: "prod-external",
+                    activeContext: nil,
+                    contextCount: 1,
+                    diagnostics: [
+                        KubeconfigDiagnostic(
+                            code: "disposable_policy_blocked",
+                            severity: "error",
+                            message: "Disposable-only mode refuses non-loopback cluster endpoint; only explicit 127.0.0.1 or ::1 HTTPS endpoints are permitted."
+                        ),
+                    ],
+                    error: #"Current context "prod-external" is blocked by disposable-only policy."#
+                ),
+                contexts: [blockedContext],
+                explicitKubeconfigPath: "/Users/alice/external-prod.yaml",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(blockedPresentation.stateKind == .blockedByDisposablePolicy && blockedPresentation.isDisposablePolicyBlocked, "expected .blockedByDisposablePolicy")
+        precondition(blockedPresentation.headline == "Context Blocked by Disposable-Only Policy", "expected Context Blocked by Disposable-Only Policy headline")
+        precondition(blockedPresentation.disposablePolicyBanner?.title == "Disposable-Only Session", "expected Disposable-Only Session banner on policy block")
+        precondition(blockedPresentation.actions.first?.kind == .chooseKubeconfig && blockedPresentation.actions.first?.isProminent == true, "policy block must highlight Choose Kubeconfig…")
+        precondition(blockedPresentation.actions.contains(where: { $0.kind == .manageContexts }), "policy block with contexts must offer Manage Contexts…")
+        precondition(!blockedPresentation.actions.contains(where: { $0.kind == .useDefaultKubeconfig }), "policy block must never offer Use Default Kubeconfig")
+        precondition(blockedPresentation.handoffSteps[0].status == .completed && blockedPresentation.handoffSteps[1].status == .blocked && blockedPresentation.handoffSteps[2].status == .upcoming, "policy block handoff steps mismatch")
+        precondition(blockedPresentation.diagnosticsSection?.isPolicyBlock == true, "policy block must style Diagnostics as policy block")
+        precondition(blockedPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "policy block Technical Details must start collapsed")
+        precondition(blockedPresentation.showsAvailableContexts && !blockedPresentation.showsContextsBeforeDiagnostics, "policy block must explain policy before listing contexts")
+        assertNoForbiddenSubstrings(["/Users/alice", "Use Default Kubeconfig"], in: blockedPresentation, context: "blockedPresentation")
+
+        // G. Connection failure recovery (401 Unauthorized) + redacted Recovery Details disclosure.
+        let authFailureDiagnostic = OperationalDiagnostic.forDiscovery(
+            CoreError(
+                code: "kubernetes_error",
+                message: "Unauthorized: Authorization: Bearer leak-auth-token-888 while reading /Users/alice/.kube/token",
+                details: .object(["category": .string("unauthorized")])
+            ),
+            contextName: "expired"
+        )
+        let authFailurePresentation = OnboardingRecoveryPresentation.make(
+            from: OnboardingRecoverySnapshot(
+                connectionState: .authenticationFailed,
+                kubeconfigStatus: KubeconfigStatus(
+                    state: "ready",
+                    source: "explicit",
+                    paths: [KubeconfigFileStatus(path: "/Users/alice/personas.yaml", exists: true, readable: true, error: nil)],
+                    currentContext: "expired",
+                    activeContext: "expired",
+                    contextCount: 2,
+                    diagnostics: [],
+                    error: nil
+                ),
+                contexts: sampleContexts,
+                selectedContext: KubeContext(name: "expired", cluster: "local-kind", user: "expired-user", namespace: "team-a", active: true),
+                connectionDiagnostic: authFailureDiagnostic,
+                explicitKubeconfigPath: "/Users/alice/personas.yaml",
+                isDisposableOnly: true,
+                isReadOnly: true
+            ),
+            homeDirectories: syntheticHomes
+        )
+        precondition(authFailurePresentation.stateKind == .authenticationFailed, "expected .authenticationFailed")
+        precondition(authFailurePresentation.actions.first?.kind == .retryConnection && authFailurePresentation.actions.first?.isProminent == true, "auth failure must highlight Retry Connection")
+        precondition(authFailurePresentation.actions.first?.accessibilityIdentifier == "onboarding.reloadButton", "Retry Connection must preserve onboarding.reloadButton identifier")
+        precondition(authFailurePresentation.handoffSteps[0].status == .completed && authFailurePresentation.handoffSteps[1].status == .completed && authFailurePresentation.handoffSteps[2].status == .blocked, "auth failure must mark Step 3 blocked")
+        precondition(authFailurePresentation.connectionRecoverySection?.sectionTitle == "Recovery Details", "expected Recovery Details section")
+        precondition(authFailurePresentation.connectionRecoverySection?.technicalDetailsLabel == "Technical Details", "expected Technical Details label")
+        precondition(authFailurePresentation.connectionRecoverySection?.isExpandedByDefault == false, "Recovery Details Technical Details must start collapsed")
+        precondition(authFailurePresentation.sourceTechnicalDetails == nil, "must not duplicate Technical Details when Recovery Details owns it")
+        assertNoForbiddenSubstrings(["leak-auth-token-888", "/Users/alice", "Use Default Kubeconfig"], in: authFailurePresentation, context: "authFailurePresentation")
+    }
+
+    @MainActor
     private static func runAll(serverURL: String, unreachableURL: String, scratch: URL) async throws {
         // Pure model unit assertions first.
         precondition(NamespaceValidator.isValidDNS1123Label("team-a"), "valid DNS-1123 label rejected")
@@ -42,6 +524,7 @@ struct OnboardingRecoveryTests {
         precondition(!NamespaceValidator.isValidDNS1123Label("Team_A"), "uppercase/underscore namespace accepted")
         precondition(!NamespaceValidator.isValidDNS1123Label("-bad"), "leading hyphen namespace accepted")
         precondition(!NamespaceValidator.isValidDNS1123Label(""), "empty namespace accepted")
+        runOnboardingPresentationUnitTests()
 
         let emptyPath = scratch.appendingPathComponent("empty.yaml")
         try "apiVersion: v1\nkind: Config\ncontexts: []\n".write(to: emptyPath, atomically: true, encoding: .utf8)
@@ -202,6 +685,13 @@ struct OnboardingRecoveryTests {
         precondition(store.selectedContext == nil, "missing kubeconfig must not set selectedContext")
         precondition(store.contexts.isEmpty, "missing explicit KUBECONFIG must never fall back to HOME/.kube/config")
         precondition(store.errorMessage == nil, "first-run missing kubeconfig must render inline, not modal alert: \(String(describing: store.errorMessage))")
+        let initialPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(initialPresentation.stateKind == .missingDisposableKubeconfig, "live disposable startup must classify as .missingDisposableKubeconfig")
+        precondition(initialPresentation.sidebarStatusTitle == "Setup Required", "live disposable startup must report Setup Required")
+        precondition(initialPresentation.disposablePolicyBanner?.title == "Disposable-Only Session", "live disposable startup must show Disposable-Only Session banner")
+        precondition(!initialPresentation.actions.contains(where: { $0.kind == .useDefaultKubeconfig }), "live disposable startup must hide Use Default Kubeconfig")
+        precondition(initialPresentation.sourceTechnicalDetails?.isExpandedByDefault == false, "live disposable startup Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "decoy-secret", "decoy-user-prod", "Use Default Kubeconfig"], in: initialPresentation, context: "live initial disposable")
 
         // Disposable-only guard must refuse useDefault and ~/.kube paths cleanly inline.
         await store.reloadKubeconfig(useDefault: true)
@@ -224,6 +714,11 @@ struct OnboardingRecoveryTests {
             "expected kubeconfig_missing diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
         )
         precondition(store.selectedContext == nil && store.contexts.isEmpty && store.errorMessage == nil, "missing explicit kubeconfig must stay cleanly disconnected inline")
+        let missingExplicitPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(missingExplicitPresentation.stateKind == .missingKubeconfig, "live missing explicit kubeconfig must classify as .missingKubeconfig")
+        precondition(!missingExplicitPresentation.actions.contains(where: { $0.kind == .useDefaultKubeconfig }), "disposable missing explicit kubeconfig must hide Use Default Kubeconfig")
+        precondition(missingExplicitPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "live missing explicit Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "Use Default Kubeconfig"], in: missingExplicitPresentation, context: "live missing explicit")
 
         // Valid kubeconfig with zero contexts reports state="empty" + kubeconfig_empty.
         await store.reloadKubeconfig(path: emptyPath.path)
@@ -235,6 +730,10 @@ struct OnboardingRecoveryTests {
             "expected kubeconfig_empty diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
         )
         precondition(store.errorMessage == nil, "empty kubeconfig must render inline without modal alert")
+        let liveEmptyPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveEmptyPresentation.stateKind == .emptyKubeconfig && liveEmptyPresentation.headline == "No Contexts in Kubeconfig", "live empty kubeconfig presentation mismatch")
+        precondition(liveEmptyPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "live empty kubeconfig Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "Use Default Kubeconfig"], in: liveEmptyPresentation, context: "live empty")
 
         // 2. Malformed YAML kubeconfig
         await store.reloadKubeconfig(path: invalidPath.path)
@@ -242,6 +741,11 @@ struct OnboardingRecoveryTests {
         precondition(store.kubeconfigStatus?.state == "invalid", "expected invalid status")
         precondition(store.kubeconfigStatus?.diagnostics.isEmpty == false, "invalid kubeconfig must carry diagnostics")
         precondition(store.selectedContext == nil, "invalid kubeconfig must keep selectedContext nil")
+        let liveInvalidPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveInvalidPresentation.stateKind == .malformedKubeconfig && liveInvalidPresentation.headline == "Kubeconfig Could Not Be Loaded", "live invalid YAML presentation mismatch")
+        precondition(liveInvalidPresentation.actions.first?.kind == .chooseKubeconfig && liveInvalidPresentation.actions.first?.isProminent == true, "live invalid YAML must highlight Choose Kubeconfig…")
+        precondition(liveInvalidPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "live invalid YAML Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "Use Default Kubeconfig"], in: liveInvalidPresentation, context: "live invalid")
 
         // 2b. External (non-loopback) cluster must be blocked before any connection attempt in disposable-only mode
         await store.reloadKubeconfig(path: externalClusterPath.path)
@@ -251,6 +755,12 @@ struct OnboardingRecoveryTests {
             store.kubeconfigStatus?.diagnostics.contains(where: { $0.code == "disposable_policy_blocked" }) == true,
             "blocked external cluster must emit disposable_policy_blocked diagnostic, got \(String(describing: store.kubeconfigStatus?.diagnostics))"
         )
+        let liveBlockedPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveBlockedPresentation.stateKind == .blockedByDisposablePolicy, "live external cluster must classify as .blockedByDisposablePolicy")
+        precondition(liveBlockedPresentation.headline == "Context Blocked by Disposable-Only Policy", "live blocked external headline mismatch")
+        precondition(liveBlockedPresentation.actions.contains(where: { $0.kind == .manageContexts }), "live blocked external must offer Manage Contexts…")
+        precondition(liveBlockedPresentation.diagnosticsSection?.isPolicyBlock == true && liveBlockedPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "live blocked external Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "synthetic-token", "api.prod.example.com", "Use Default Kubeconfig"], in: liveBlockedPresentation, context: "live blocked external")
         if let prodExternal = store.contexts.first(where: { $0.name == "prod-external" }) {
             let externalInspection = await store.inspectKubeconfigContext(prodExternal)
             precondition(externalInspection?.hasErrors == true, "inspectKubeconfigContext must report error for blocked external context")
@@ -284,12 +794,23 @@ struct OnboardingRecoveryTests {
             "broken-ref inspection must include auth_reference_missing"
         )
         precondition(store.errorMessage == nil, "broken-current inspection must stay inline without modal alert")
+        let liveBrokenRefPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveBrokenRefPresentation.stateKind == .invalidContext && !liveBrokenRefPresentation.isDisposablePolicyBlocked, "live broken current-context must classify as non-policy .invalidContext")
+        precondition(liveBrokenRefPresentation.handoffSteps[1].status == .blocked, "live broken current-context must mark Step 2 blocked")
+        precondition(liveBrokenRefPresentation.diagnosticsSection?.technicalDetails.isExpandedByDefault == false, "live broken current-context Technical Details must start collapsed")
 
-        // 3. Unset current-context with selectable contexts
+        // 3. Unset current-context with selectable contexts (explicit recovery from broken-current.yaml)
         await store.reloadKubeconfig(path: multiPersonaPath.path)
         precondition(store.connectionState == .needsContextSelection, "expected .needsContextSelection, got \(store.connectionState)")
         precondition(store.contexts.count == 8, "expected 8 synthetic contexts, got \(store.contexts.count)")
         precondition(store.selectedContext == nil, "unset current-context must not falsely select contexts.first")
+        let liveSelectContextPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveSelectContextPresentation.stateKind == .needsContextSelection, "live multi-persona startup must classify as .needsContextSelection")
+        precondition(liveSelectContextPresentation.showsAvailableContexts && liveSelectContextPresentation.showsContextsBeforeDiagnostics, "live multi-persona must show Available Contexts before Diagnostics")
+        precondition(liveSelectContextPresentation.handoffSteps[0].status == .completed && liveSelectContextPresentation.handoffSteps[1].status == .active, "live multi-persona must advance from Step 1 to Step 2")
+        precondition(liveSelectContextPresentation.handoffReadiness == .needsContextSelection(availableContextCount: 8), "live multi-persona handoffReadiness mismatch")
+        precondition(liveSelectContextPresentation.sourceTechnicalDetails?.isExpandedByDefault == false, "live multi-persona Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "restricted-token", "admin-token", "Use Default Kubeconfig"], in: liveSelectContextPresentation, context: "live multi-persona")
 
         // Attempting to connect to broken-ref from onboarding surfaces inline contextSelectionError (no modal alert!).
         guard let brokenRef = store.contexts.first(where: { $0.name == "broken-ref" }),
@@ -321,6 +842,9 @@ struct OnboardingRecoveryTests {
         precondition(store.connectionState == .ready, "restricted context should connect in read-only mode, got \(store.connectionState)")
         precondition(store.contextSelectionError == nil, "successful context selection must clear contextSelectionError")
         precondition(store.selectedContext?.name == "restricted", "active context mismatch")
+        let liveReadyPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveReadyPresentation.stateKind == .ready && liveReadyPresentation.handoffSteps.allSatisfy { $0.status == .completed }, "live restricted connect must complete all onboarding handoff steps")
+        precondition(liveReadyPresentation.handoffReadiness == .readyToBrowse(contextName: "restricted", isReadOnly: true), "live restricted handoffReadiness must reflect read-only active context")
         precondition(store.namespaceDiagnostic?.category == .forbidden, "expected forbidden namespaceDiagnostic")
         precondition(store.errorMessage == nil, "namespace list 403 must be inline, not modal: \(String(describing: store.errorMessage))")
         precondition(store.selectedNamespace == "team-a", "must auto-select context default namespace team-a, got \(store.selectedNamespace)")
@@ -424,6 +948,11 @@ struct OnboardingRecoveryTests {
         await store.selectContext(expired)
         precondition(store.connectionState == .authenticationFailed, "expected .authenticationFailed for expired token, got \(store.connectionState)")
         precondition(store.connectionDiagnostic?.category == .unauthorized, "expected unauthorized connectionDiagnostic")
+        let liveExpiredPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveExpiredPresentation.stateKind == .authenticationFailed, "live expired token must classify as .authenticationFailed")
+        precondition(liveExpiredPresentation.actions.first?.kind == .retryConnection && liveExpiredPresentation.actions.first?.isProminent == true, "live expired token must highlight Retry Connection")
+        precondition(liveExpiredPresentation.connectionRecoverySection?.isExpandedByDefault == false, "live expired token Recovery Details Technical Details must start collapsed")
+        assertNoForbiddenSubstrings([isoHome, "expired-token", "Use Default Kubeconfig"], in: liveExpiredPresentation, context: "live expired")
         // Verify context switch cleared stale per-context filters, custom namespaces, and diagnostics!
         precondition(store.searchText.isEmpty && store.labelSelector.isEmpty && store.fieldSelector.isEmpty, "context switch must clear search and selectors")
         precondition(store.customNamespaces.isEmpty, "context switch must clear customNamespaces")
@@ -460,10 +989,15 @@ struct OnboardingRecoveryTests {
         precondition(store.connectionDiagnostic?.category == .unavailable, "discovery 503 must classify as .unavailable, got \(String(describing: store.connectionDiagnostic))")
         precondition(store.selectedContext?.name == "flaky", "flaky context should stay selected across discovery 503")
         precondition(!store.canNavigateBack && !store.canNavigateForward && store.recentResourceNavigation.isEmpty, "pre-recovery flaky context must expose no navigation history")
+        let liveFlakyBlockedPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveFlakyBlockedPresentation.stateKind == .unreachable && liveFlakyBlockedPresentation.handoffSteps[2].status == .blocked, "flaky 503 must block Step 3 before retry recovery")
+        precondition(!liveFlakyBlockedPresentation.handoffReadiness.isReadyToBrowse, "flaky 503 must not be ready to browse before retry")
 
         // Retry discovery via reloadKubeconfig() -> recovers to .ready, then initial pods-list hits 503.
         await store.reloadKubeconfig()
         precondition(store.connectionState == .ready, "retry reloadKubeconfig must recover flaky discovery to .ready, got \(store.connectionState)")
+        let liveFlakyRecoveredPresentation = presentation(for: store, homeDirectories: [isoHome])
+        precondition(liveFlakyRecoveredPresentation.stateKind == .ready && liveFlakyRecoveredPresentation.handoffReadiness == .readyToBrowse(contextName: "flaky", isReadOnly: true), "explicit reloadKubeconfig retry must transition presentation from .unreachable to .readyToBrowse")
         precondition(store.connectionDiagnostic == nil, "connectionDiagnostic must clear after discovery recovery")
         precondition(store.selectedContext?.name == "flaky", "selectedContext must stay flaky after reloadKubeconfig")
         precondition(store.selectedResourceType?.gvr == "v1/pods", "recovered flaky context must land on v1/pods, got \(String(describing: store.selectedResourceType?.gvr))")

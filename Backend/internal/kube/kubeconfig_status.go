@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/k9k-app/k9k/backend/internal/api"
@@ -58,22 +60,104 @@ func isPathWithinDir(candidate, dir string) bool {
 	return strings.HasPrefix(candidate, dir+string(filepath.Separator))
 }
 
+func expandLeadingTilde(raw, home string) string {
+	if home == "" {
+		return raw
+	}
+	if raw == "~" {
+		return home
+	}
+	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, "~"+string(filepath.Separator)) {
+		return filepath.Join(home, raw[2:])
+	}
+	return raw
+}
+
+func cleanLexicalPath(raw string) string {
+	cleaned := filepath.Clean(raw)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		return filepath.Clean(abs)
+	}
+	return cleaned
+}
+
 func isPathWithinUserKubeDir(candidate string) bool {
-	home := strings.TrimSpace(os.Getenv("HOME"))
-	if home == "" || strings.TrimSpace(candidate) == "" {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
 		return false
 	}
-	lexicalUserKube := filepath.Clean(filepath.Join(home, ".kube"))
-	canonicalUserKube := resolveCanonicalPath(lexicalUserKube)
-	lexicalCandidate := filepath.Clean(candidate)
-	if abs, err := filepath.Abs(lexicalCandidate); err == nil {
-		lexicalCandidate = abs
-	}
-	canonicalCandidate := resolveCanonicalPath(candidate)
 
-	return isPathWithinDir(lexicalCandidate, lexicalUserKube) ||
-		isPathWithinDir(canonicalCandidate, lexicalUserKube) ||
-		isPathWithinDir(canonicalCandidate, canonicalUserKube)
+	// Unconditionally reject tilde-relative paths targeting ~/.kube (including
+	// lexical traversals such as ~/.config/../.kube/config) without touching
+	// any directory on disk.
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~"+string(filepath.Separator)) {
+		relClean := filepath.Clean(trimmed[2:])
+		if relClean == ".kube" || strings.HasPrefix(relClean, ".kube"+string(filepath.Separator)) {
+			return true
+		}
+	}
+
+	envHome := strings.TrimSpace(os.Getenv("HOME"))
+	realHome := ""
+	if currentUser, err := user.Current(); err == nil {
+		realHome = strings.TrimSpace(currentUser.HomeDir)
+	}
+	if envHome == "" && realHome == "" {
+		return false
+	}
+
+	lexicalCandidates := []string{cleanLexicalPath(trimmed)}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~"+string(filepath.Separator)) {
+		if envHome != "" {
+			lexicalCandidates = append(lexicalCandidates, cleanLexicalPath(expandLeadingTilde(trimmed, envHome)))
+		}
+		if realHome != "" && filepath.Clean(realHome) != filepath.Clean(envHome) {
+			lexicalCandidates = append(lexicalCandidates, cleanLexicalPath(expandLeadingTilde(trimmed, realHome)))
+		}
+	}
+
+	// Check both env HOME/.kube and real account user.Current().HomeDir/.kube
+	// strictly lexically FIRST so paths targeting the real home directory are
+	// rejected before any EvalSymlinks or stat syscall can touch real home.
+	var lexicalKubeDirs []string
+	var lexicalEnvKube string
+	if envHome != "" {
+		lexicalEnvKube = cleanLexicalPath(filepath.Join(envHome, ".kube"))
+		lexicalKubeDirs = append(lexicalKubeDirs, lexicalEnvKube)
+	}
+	if realHome != "" {
+		lexicalRealKube := filepath.Clean(filepath.Join(realHome, ".kube"))
+		lexicalKubeDirs = append(lexicalKubeDirs, lexicalRealKube)
+	}
+
+	for _, lexCand := range lexicalCandidates {
+		for _, kubeDir := range lexicalKubeDirs {
+			if isPathWithinDir(lexCand, kubeDir) {
+				return true
+			}
+		}
+	}
+
+	// Resolve symlinks only for paths that did not lexically target ~/.kube
+	// (for example /tmp/alias.yaml -> $HOME/.kube/config). Never call
+	// EvalSymlinks on realHome itself.
+	resolveInput := trimmed
+	if envHome != "" && (trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~"+string(filepath.Separator))) {
+		resolveInput = expandLeadingTilde(trimmed, envHome)
+	}
+	canonicalCandidate := resolveCanonicalPath(resolveInput)
+	for _, kubeDir := range lexicalKubeDirs {
+		if isPathWithinDir(canonicalCandidate, kubeDir) {
+			return true
+		}
+	}
+	if envHome != "" && (realHome == "" || filepath.Clean(envHome) != filepath.Clean(realHome)) {
+		canonicalEnvKube := resolveCanonicalPath(lexicalEnvKube)
+		if isPathWithinDir(canonicalCandidate, canonicalEnvKube) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateDisposablePath(path string) error {
@@ -120,6 +204,9 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 		ctxEntry, exists := raw.Contexts[effectiveContext]
 		if !exists || ctxEntry == nil {
 			return fmt.Errorf("%w: disposable-only context %q is not defined", api.ErrContextInvalid, effectiveContext)
+		}
+		if strings.TrimSpace(ctxEntry.Cluster) == "" {
+			return fmt.Errorf("%w: disposable-only context %q has no cluster reference", api.ErrContextInvalid, effectiveContext)
 		}
 		clusterEntry, hasCluster := raw.Clusters[ctxEntry.Cluster]
 		if !hasCluster || clusterEntry == nil {
@@ -219,6 +306,9 @@ func defaultLoadingRules() (*clientcmd.ClientConfigLoadingRules, string) {
 		for _, entry := range filepath.SplitList(envValue) {
 			trimmed := strings.TrimSpace(entry)
 			if trimmed == "" {
+				continue
+			}
+			if disposable && isPathWithinUserKubeDir(trimmed) {
 				continue
 			}
 			cleaned := filepath.Clean(trimmed)
@@ -434,6 +524,13 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 				))
 			}
 		}
+		if activeCtx, exists := raw.Contexts[effectiveActive]; exists && activeCtx != nil &&
+			activeCtx.Namespace != "" && len(validation.IsDNS1123Label(activeCtx.Namespace)) != 0 {
+			status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
+				"namespace_invalid", "warning",
+				fmt.Sprintf("Context %q has an invalid default namespace name %q.", effectiveActive, activeCtx.Namespace),
+			))
+		}
 		return status, nil
 	}
 
@@ -557,6 +654,11 @@ func contextStructuralDiagnostics(raw *clientcmdapi.Config, name string) []api.K
 			"cluster_reference_missing", "error",
 			fmt.Sprintf("Context %q references missing cluster %q.", name, contextValue.Cluster),
 		))
+	} else if strings.TrimSpace(entry.Server) == "" {
+		diagnostics = append(diagnostics, kubeconfigDiagnostic(
+			"cluster_server_empty", "error",
+			fmt.Sprintf("Cluster %q referenced by context %q has no server endpoint configured.", contextValue.Cluster, name),
+		))
 	}
 	if contextValue.AuthInfo != "" {
 		if entry, ok := raw.AuthInfos[contextValue.AuthInfo]; !ok || entry == nil {
@@ -575,18 +677,51 @@ func contextStructuralDiagnostics(raw *clientcmdapi.Config, name string) []api.K
 	return diagnostics
 }
 
+func joinErrorDiagnosticMessages(diagnostics []api.KubeconfigDiagnostic) string {
+	messages := make([]string, 0, len(diagnostics))
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == "error" && strings.TrimSpace(diagnostic.Message) != "" {
+			messages = append(messages, strings.TrimSpace(diagnostic.Message))
+		}
+	}
+	return strings.Join(messages, " ")
+}
+
+var (
+	sensitiveURLPattern        = regexp.MustCompile(`https?://[^\s"'<>),;]+`)
+	sensitiveAuthHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	sensitiveJWTPattern        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b`)
+	sensitivePEMPattern        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]+-----.*`)
+	sensitiveFieldPattern      = regexp.MustCompile(`(?i)\b(token|password|client-key-data|client-certificate-data|certificate-authority-data|client-key|client-certificate|certificate-authority|tokenFile|id-token|refresh-token|access-token|client-secret)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;\]]+)`)
+)
+
+// redactSensitiveDiagnosticText scrubs endpoints, auth headers, JWTs, PEM
+// fragments, and credential-bearing kubeconfig field values before any error
+// string crosses IPC into native diagnostic surfaces.
+func redactSensitiveDiagnosticText(raw string) string {
+	message := strings.TrimSpace(raw)
+	if message == "" {
+		return ""
+	}
+	if newline := strings.IndexByte(message, '\n'); newline >= 0 {
+		message = strings.TrimSpace(message[:newline])
+	}
+	message = sensitivePEMPattern.ReplaceAllString(message, "[REDACTED]")
+	message = sensitiveAuthHeaderPattern.ReplaceAllString(message, "$1 [REDACTED]")
+	message = sensitiveJWTPattern.ReplaceAllString(message, "[REDACTED]")
+	message = sensitiveFieldPattern.ReplaceAllString(message, "$1$2[REDACTED]")
+	message = sensitiveURLPattern.ReplaceAllString(message, "[redacted-endpoint]")
+	if runes := []rune(message); len(runes) > 240 {
+		message = string(runes[:240]) + "…"
+	}
+	return message
+}
+
 // sanitizeParseError keeps structural YAML/OS parse diagnostics helpful while
-// trimming excessively long lines or potential raw file fragments.
+// redacting sensitive values and trimming excessively long lines.
 func sanitizeParseError(err error) string {
 	if err == nil {
 		return ""
 	}
-	message := strings.TrimSpace(err.Error())
-	if newline := strings.IndexByte(message, '\n'); newline >= 0 {
-		message = strings.TrimSpace(message[:newline])
-	}
-	if len(message) > 240 {
-		message = message[:240] + "…"
-	}
-	return message
+	return redactSensitiveDiagnosticText(err.Error())
 }
