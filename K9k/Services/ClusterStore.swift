@@ -184,8 +184,18 @@ final class ClusterStore {
     var isTransitioningWorkspace: Bool { workspaceTransitionDepth > 0 }
     /// Context switching has a separate lifecycle from ordinary resource
     /// loading. ClusterStore is MainActor-isolated but reentrant at awaits, so
-    /// this gate prevents two toolbar/settings selections from interleaving.
+    /// this gate keeps selections and kubeconfig reloads from interleaving.
+    /// A selection made during a switch waits for it, and only the newest one
+    /// still waiting then runs. A reload requested while the gate is held is ignored.
     private(set) var isSelectingContext = false
+    private var nextContextSelectionTicket = 0
+    /// Tickets of selections waiting for the gate, oldest first. A cancelled
+    /// caller removes only its own, so an earlier choice stays live.
+    private(set) var waitingContextSelections: [Int] = []
+    // A context picked around a reload came from a list that may no longer
+    // describe the same clusters, so it is rejected rather than applied.
+    private var kubeconfigReloadCount = 0
+    private var isReloadingKubeconfig = false
     var isReadOnly = false {
         didSet {
             guard canPersistPreferences else { return }
@@ -643,6 +653,9 @@ final class ClusterStore {
             workspaceTransitionDepth = max(0, workspaceTransitionDepth - 1)
             isSelectingContext = false
         }
+        isReloadingKubeconfig = true
+        kubeconfigReloadCount &+= 1
+        defer { isReloadingKubeconfig = false }
         isLoading = true
         defer { isLoading = false }
         contextSelectionError = nil
@@ -813,7 +826,22 @@ final class ClusterStore {
 
     func selectContext(_ context: KubeContext) async {
         guard !isShutDown && !Task.isCancelled else { return }
-        guard !isSelectingContext else { return }
+        let reloadCount = kubeconfigReloadCount
+        nextContextSelectionTicket &+= 1
+        let ticket = nextContextSelectionTicket
+        waitingContextSelections.append(ticket)
+        defer { waitingContextSelections.removeAll { $0 == ticket } }
+        while !isReloadingKubeconfig && (isSelectingContext || waitingContextSelections.last != ticket) {
+            // Throws as soon as the caller is cancelled.
+            guard (try? await Task.sleep(for: .milliseconds(50))) != nil,
+                  !isShutDown, waitingContextSelections.contains(ticket) else { return }
+        }
+        // Whatever happens to this choice now, it replaces the older ones.
+        waitingContextSelections.removeAll()
+        guard !isReloadingKubeconfig, reloadCount == kubeconfigReloadCount else {
+            errorMessage = "Context “\(context.name)” was not selected because the kubeconfig was reloading. Choose it again."
+            return
+        }
         isSelectingContext = true
         workspaceTransitionDepth += 1
         defer {

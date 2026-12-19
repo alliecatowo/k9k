@@ -1341,6 +1341,64 @@ struct OnboardingRecoveryTests {
         await store.navigateBack()
         precondition(store.selectedResourceType?.gvr == "apps/v1/replicasets", "linear Back stack must still return to ReplicaSet before the repeated Pod visit")
 
+        // A choice made while a switch is in flight runs after it (issue #26):
+        // the newest choice wins and is never silently dropped.
+        func startSelection(_ context: KubeContext) async -> Task<Void, Never> {
+            let task = Task { await store.selectContext(context) }
+            await Task.yield()
+            return task
+        }
+        func switchThenChoose(_ first: KubeContext, _ later: [KubeContext]) async {
+            let inFlight = await startSelection(first)
+            while !store.isSelectingContext { await Task.yield() }
+            var waiting: [Task<Void, Never>] = []
+            for context in later {
+                let ticket = store.waitingContextSelections.last
+                waiting.append(await startSelection(context))
+                while store.waitingContextSelections.last == ticket { await Task.yield() }
+            }
+            precondition(store.isSelectingContext, "later choices must arrive while the first switch is in flight")
+            for task in waiting { await task.value }
+            await inFlight.value
+            precondition(!store.isSelectingContext && !store.isLoading, "waiting switches must release the selection gate")
+        }
+        await switchThenChoose(ctxB, [ctxA])
+        precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "later ctx-a must win, got \(String(describing: store.selectedContext?.name))")
+        await switchThenChoose(ctxB, [ctxA, ctxB])
+        precondition(store.selectedContext?.name == "ctx-b", "the newest choice must win over an older waiting one")
+        let missing = KubeContext(name: "ctx-missing", cluster: "local-fake", user: "admin-user", namespace: nil, active: false)
+        await switchThenChoose(missing, [ctxA])
+        precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "a waiting choice must still run after the in-flight switch fails")
+        store.errorMessage = nil
+
+        // A cancelled waiting caller switches nothing and leaves the earlier
+        // waiting choice in place.
+        await store.selectContext(ctxB)
+        let owner = await startSelection(ctxB)
+        while !store.isSelectingContext { await Task.yield() }
+        let kept = await startSelection(ctxA)
+        while store.waitingContextSelections.count < 1 { await Task.yield() }
+        let cancelled = await startSelection(ctxB)
+        while store.waitingContextSelections.count < 2 { await Task.yield() }
+        cancelled.cancel()
+        await cancelled.value
+        await kept.value
+        await owner.value
+        precondition(store.selectedContext?.name == "ctx-a", "a cancelled choice must not supersede the earlier one, got \(String(describing: store.selectedContext?.name))")
+        precondition(store.waitingContextSelections.isEmpty, "no selection may be left waiting")
+
+        // A choice made during a reload is rejected visibly.
+        for reloadPath in [navContextsPath.path, nil] as [String?] {
+            await store.selectContext(ctxA)
+            let reload = Task { await store.reloadKubeconfig(path: reloadPath) }
+            while !store.isSelectingContext { await Task.yield() }
+            await store.selectContext(ctxB)
+            await reload.value
+            precondition(store.selectedContext?.name == "ctx-a", "a choice made during a reload must not be applied, got \(String(describing: store.selectedContext?.name))")
+            precondition(store.errorMessage?.contains("ctx-b") == true, "the rejected choice must be reported, got \(String(describing: store.errorMessage))")
+            store.errorMessage = nil
+        }
+
         // 4) Same-file reloadKubeconfig() after rewriting nav-contexts.yaml on disk (removing ctx-a so current-context ctx-b takes over) clears prior transient state & seeds fresh Entry 0.
         await store.reloadKubeconfig(path: navContextsPath.path)
         precondition(store.connectionState == .ready && store.selectedContext?.name == "ctx-a", "resetting to nav-contexts.yaml must land on ctx-a")
