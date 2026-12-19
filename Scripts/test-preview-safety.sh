@@ -291,6 +291,11 @@ else
   done
 fi
 
+if [ "${1:-}" = "--docs-only" ]; then
+  printf '\nPreview docs QA summary: %d passed, %d failed\n' "$passed" "$failed"
+  exit $((failed > 0))
+fi
+
 # =============================================================================
 # 2. Scripts/package-preview.sh syntax, flags, and valid dry-run
 # =============================================================================
