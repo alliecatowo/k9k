@@ -9,6 +9,7 @@ xcrun swiftc \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
   -target arm64-apple-macos26.0 \
   -swift-version 6 \
+  "$root/K9k/Models/ClusterModels.swift" \
   "$root/K9k/Features/NamespaceFavoritesMenu.swift" \
   "$root/IntegrationTests/NamespaceFavoritesMenuTests.swift" \
   -o "$scratch/namespace-favorites-menu-tests"

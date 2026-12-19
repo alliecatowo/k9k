@@ -110,12 +110,12 @@ struct AccessCheckView: View {
     }
 
     private var quickScopeNamespaces: [String] {
-        var candidates = Set(store.namespaces.filter { $0 != "All Namespaces" && !$0.isEmpty })
+        var candidates = Set(store.namespaces.filter { $0 != NamespaceSelection.all && !$0.isEmpty })
         if let ctxNS = store.selectedContext?.namespace?.trimmingCharacters(in: .whitespacesAndNewlines), !ctxNS.isEmpty {
             candidates.insert(ctxNS)
         }
         if let suggested = store.suggestedRecoveryNamespace?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !suggested.isEmpty, suggested != "All Namespaces" {
+           !suggested.isEmpty, suggested != NamespaceSelection.all {
             candidates.insert(suggested)
         }
         return Array(candidates.sorted().prefix(12))

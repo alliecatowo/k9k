@@ -92,7 +92,7 @@ struct KubeconfigContextManagerView: View {
     }
 
     private var duplicateNamespaceChoices: [String] {
-        var names = Set(store.namespaces.filter { $0 != "All Namespaces" && !$0.isEmpty })
+        var names = Set(store.namespaces.filter { $0 != NamespaceSelection.all && !$0.isEmpty })
         if let ctxNS = selectedContext?.namespace?.trimmingCharacters(in: .whitespacesAndNewlines), !ctxNS.isEmpty {
             names.insert(ctxNS)
         }

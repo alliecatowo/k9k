@@ -7,7 +7,7 @@ import Foundation
 /// favourites exist, so the menu has no actions; the toolbar then disables it
 /// and explains why instead of opening an empty menu.
 struct NamespaceFavoritesMenu: Equatable {
-    static let allNamespaces = "All Namespaces"
+    static let allNamespaces = NamespaceSelection.all
     static let unavailableExplanation = "Choose a single namespace in the Namespace picker to favourite it."
 
     enum Toggle: Equatable {

@@ -66,6 +66,8 @@ jobs:
         run: Scripts/build-core.sh && Scripts/build-app.sh
       - name: Test bounded benchmark history
         run: Scripts/test-benchmark-history.sh
+      - name: Test namespace favourites menu
+        run: sh Scripts/test-namespace-favorites-menu.sh
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
       - name: Test disposable preference cleanup on quit

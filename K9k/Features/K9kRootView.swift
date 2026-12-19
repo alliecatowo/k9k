@@ -766,7 +766,7 @@ struct SettingsView: View {
         func appendIfValid(_ candidate: String?) {
             guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !trimmed.isEmpty,
-                  trimmed != "All Namespaces",
+                  trimmed != NamespaceSelection.all,
                   seen.insert(trimmed).inserted else { return }
             options.append(trimmed)
         }
