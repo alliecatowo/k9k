@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -177,4 +179,23 @@ func hasRelationshipEdge(graph RelationshipGraph, from, to, relation string) boo
 		}
 	}
 	return false
+}
+
+func TestRelationshipsWarningsAreRedacted(t *testing.T) {
+	client := &fakeCluster{
+		object:    relationshipFixture("v1", "Pod", "demo", "web", "pod-uid", nil),
+		discovery: []ResourceType{{Version: "v1", Resource: "pods", Kind: "Pod", Namespaced: true}},
+		listErr:   errors.New("exec plugin failed reading /Users/someone/.kube/token: token=not-a-real-token"),
+	}
+	graph, err := NewServer(client, nil, nil).relationships(t.Context(), resourceParams{GVR: "v1/pods", Namespace: "demo", Name: "web"})
+	if err != nil {
+		t.Fatalf("relationships: %v", err)
+	}
+	joined := strings.Join(graph.Warnings, "\n")
+	if !strings.Contains(joined, "Could not inspect Pod") || !strings.Contains(joined, "[REDACTED]") {
+		t.Fatalf("warnings = %q", joined)
+	}
+	if strings.Contains(joined, "not-a-real-token") || strings.Contains(joined, "someone") {
+		t.Errorf("warning leaked credential or home path: %q", joined)
+	}
 }

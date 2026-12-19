@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/k9k-app/k9k/backend/internal/protocol"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -410,7 +411,9 @@ func (g *RelationshipGraph) addBoundedEdge(from, to, relation string) {
 }
 
 func (g *RelationshipGraph) addWarning(warning string) {
-	warning = strings.TrimSpace(warning)
+	// Warnings travel inside a successful result, so the protocol's error
+	// redaction never sees them; client-go error text is sanitized here.
+	warning = strings.TrimSpace(protocol.SanitizeErrorMessage(warning))
 	if warning == "" {
 		return
 	}

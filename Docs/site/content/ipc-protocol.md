@@ -38,6 +38,8 @@ Kubernetes API errors returned with `code: "kubernetes_error"` (as well as manif
 
 This allows the native UI to render exact permission, authentication, and reachability recovery actions (including prefilled `SelfSubjectAccessReview` checks) without parsing raw error prose.
 
+Error text is redacted before it leaves the helper: response `error.message`, `details` strings, `exec`/`portforward`/`logs` stream error messages, `config` file errors, `relationships.get` warnings, and `node.drain` failure reasons have private keys, bearer/basic tokens, JWTs, URL credentials, and `key=value` secrets replaced with `[REDACTED]`, and home directories shortened to `~`. TLS verification failures report `category: "unreachable"`, `reason: "TLSError"`, `retryable: false`.
+
 ## Resource listing, watching, and rollouts
 
 `resource.listPage` is the bounded browser read path. It accepts normal resource scope and selector parameters plus `limit` (1–500, default 250), an opaque `continue` token, and at most 32 simple dot-path `columns`. Its `{ items, resourceVersion, continue?, remainingItemCount? }` response deliberately omits each item's full raw object. Pass its `resourceVersion` to `resource.watch`; when `compact: true`, watch events use the same lean projection and the server emits bookmark revisions as `resource.watch.bookmark`. Retrieve the selected object's complete document with `resource.get` only when an inspector needs it.

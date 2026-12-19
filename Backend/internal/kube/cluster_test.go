@@ -1073,3 +1073,21 @@ func TestRolloutHistoryReturnsBoundedStatefulSetControllerRevisions(t *testing.T
 		t.Fatalf("forbidden controllerrevisions err = %T (%v), want *api.ResourceActionError(list/controllerrevisions)", err, err)
 	}
 }
+
+func TestDrainNodeFailureReasonIsRedacted(t *testing.T) {
+	controller := true
+	typed := fake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker"}, Spec: corev1.NodeSpec{Unschedulable: true}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "managed", Namespace: "demo", OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs", Controller: &controller}}}, Spec: corev1.PodSpec{NodeName: "worker"}},
+	)
+	typed.PrependReactor("create", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("webhook denied: password=not-a-real-password")
+	})
+	result, err := (&Cluster{typed: typed}).DrainNode(context.Background(), api.NodeDrainRequest{Node: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Failures) != 1 || !strings.Contains(result.Failures[0].Reason, "[REDACTED]") || strings.Contains(result.Failures[0].Reason, "not-a-real-password") {
+		t.Errorf("failures = %#v", result.Failures)
+	}
+}
