@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/k9k-app/k9k/backend/internal/api"
+	"github.com/k9k-app/k9k/backend/internal/protocol"
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -1136,7 +1137,7 @@ func (c *Cluster) DrainNode(ctx context.Context, request api.NodeDrainRequest) (
 			continue
 		}
 		if err := typed.PolicyV1().Evictions(pod.Namespace).Evict(ctx, &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}); err != nil {
-			entry.Reason = err.Error()
+			entry.Reason = protocol.SanitizeErrorMessage(err.Error())
 			result.Failures = append(result.Failures, entry)
 			continue
 		}
