@@ -1352,7 +1352,11 @@ struct OnboardingRecoveryTests {
             let inFlight = await startSelection(first)
             while !store.isSelectingContext { await Task.yield() }
             var waiting: [Task<Void, Never>] = []
-            for context in later { waiting.append(await startSelection(context)) }
+            for context in later {
+                let ticket = store.waitingContextSelections.last
+                waiting.append(await startSelection(context))
+                while store.waitingContextSelections.last == ticket { await Task.yield() }
+            }
             precondition(store.isSelectingContext, "later choices must arrive while the first switch is in flight")
             for task in waiting { await task.value }
             await inFlight.value
@@ -1367,14 +1371,21 @@ struct OnboardingRecoveryTests {
         precondition(store.selectedContext?.name == "ctx-a" && store.connectionState == .ready, "a waiting choice must still run after the in-flight switch fails")
         store.errorMessage = nil
 
-        // A cancelled waiting caller switches nothing.
+        // A cancelled waiting caller switches nothing and leaves the earlier
+        // waiting choice in place.
+        await store.selectContext(ctxB)
         let owner = await startSelection(ctxB)
         while !store.isSelectingContext { await Task.yield() }
-        let cancelled = await startSelection(ctxA)
+        let kept = await startSelection(ctxA)
+        while store.waitingContextSelections.count < 1 { await Task.yield() }
+        let cancelled = await startSelection(ctxB)
+        while store.waitingContextSelections.count < 2 { await Task.yield() }
         cancelled.cancel()
         await cancelled.value
+        await kept.value
         await owner.value
-        precondition(store.selectedContext?.name == "ctx-b", "a cancelled choice must not be applied")
+        precondition(store.selectedContext?.name == "ctx-a", "a cancelled choice must not supersede the earlier one, got \(String(describing: store.selectedContext?.name))")
+        precondition(store.waitingContextSelections.isEmpty, "no selection may be left waiting")
 
         // A choice made during a reload is rejected visibly.
         for reloadPath in [navContextsPath.path, nil] as [String?] {
