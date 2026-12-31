@@ -4,11 +4,25 @@ import SwiftUI
 /// SelfSubjectAccessReview through the selected kubeconfig context rather than
 /// trying to infer effective rights from Role and RoleBinding objects.
 struct AccessCheckView: View {
+    private static let maxQuickScopeNamespaces = 12
+    private static let subresourcePresets = [
+        "log", "exec", "attach", "portforward", "scale", "status", "ephemeralcontainers", "eviction",
+    ]
+    private static let knownClusterScopedResources: Set<String> = [
+        "namespaces", "nodes", "persistentvolumes", "storageclasses",
+        "clusterroles", "clusterrolebindings", "customresourcedefinitions",
+        "priorityclasses", "ingressclasses", "csidrivers", "csinodes",
+        "runtimeclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations",
+        "apiservices", "volumeattachments", "flowschemas", "prioritylevelconfigurations",
+    ]
+
     @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let initialType: ResourceType?
     let initialResource: ResourceSummary?
     let prefill: AccessCheckPrefill?
+
     @State private var typeID: String
     @State private var verb: String
     @State private var namespace: String
@@ -19,11 +33,7 @@ struct AccessCheckView: View {
     @State private var checkErrorCategory: CoreErrorCategory?
     @State private var checkError: String?
     @State private var isChecking = false
-
-    private static let knownClusterScopedResources: Set<String> = [
-        "namespaces", "nodes", "persistentvolumes", "storageclasses",
-        "clusterroles", "clusterrolebindings", "customresourcedefinitions",
-    ]
+    @State private var checkTask: Task<Void, Never>?
 
     init(initialType: ResourceType?, initialResource: ResourceSummary?, prefill: AccessCheckPrefill? = nil) {
         self.initialType = initialType
@@ -48,7 +58,7 @@ struct AccessCheckView: View {
         var types = store.discoveredResources
         if let prefill,
            let synthetic = Self.resourceType(fromGVR: prefill.gvr, explicitNamespace: prefill.namespace),
-           !types.contains(where: { $0.id == synthetic.id }) {
+           !types.contains(where: { $0.gvr.caseInsensitiveCompare(synthetic.gvr) == .orderedSame }) {
             types.append(synthetic)
         }
         return types.sorted { $0.kind.localizedStandardCompare($1.kind) == .orderedAscending }
@@ -109,7 +119,14 @@ struct AccessCheckView: View {
             && !NamespaceValidator.isValidDNS1123Label(trimmedNamespace)
     }
 
-    private var quickScopeNamespaces: [String] {
+    private var canSubmitCheck: Bool {
+        selectedType != nil
+            && !isChecking
+            && store.connectionState == .ready
+            && !hasInvalidNamespaceInput
+    }
+
+    private var allQuickScopeNamespaces: [String] {
         var candidates = Set(store.namespaces.filter { $0 != NamespaceSelection.all && !$0.isEmpty })
         if let ctxNS = store.selectedContext?.namespace?.trimmingCharacters(in: .whitespacesAndNewlines), !ctxNS.isEmpty {
             candidates.insert(ctxNS)
@@ -118,7 +135,11 @@ struct AccessCheckView: View {
            !suggested.isEmpty, suggested != NamespaceSelection.all {
             candidates.insert(suggested)
         }
-        return Array(candidates.sorted().prefix(12))
+        return candidates.sorted()
+    }
+
+    private var quickScopeNamespaces: [String] {
+        Array(allQuickScopeNamespaces.prefix(Self.maxQuickScopeNamespaces))
     }
 
     private static func resourceType(fromGVR gvr: String, explicitNamespace: String) -> ResourceType? {
@@ -136,28 +157,17 @@ struct AccessCheckView: View {
     }
 
     var body: some View {
+        let secondary = ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         VStack(spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Kubernetes Access Check").font(.headline)
-                    Text("Uses the active context’s SelfSubjectAccessReview — equivalent to kubectl auth can-i.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if store.connectionState == .ready, let context = store.selectedContext {
-                        Text("Active context: \(context.name)\(context.namespace?.isEmpty == false ? " · Default namespace: \(context.namespace!)" : "")")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Label("No connected context is active — connect to a valid context to run an access review.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
+            ActiveContextSheetHeader(
+                title: "Kubernetes Access Check",
+                subtitle: "Uses the active context’s SelfSubjectAccessReview — equivalent to kubectl auth can-i.",
+                disconnectedMessage: "No connected context is active — connect to a valid context to run an access review.",
+                onClose: {
+                    checkTask?.cancel()
+                    dismiss()
                 }
-                Spacer()
-                Button("Close") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
+            )
             Divider()
 
             Form {
@@ -165,7 +175,7 @@ struct AccessCheckView: View {
                     Section("Suggested Check") {
                         Text(prefill.summary)
                             .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -175,12 +185,15 @@ struct AccessCheckView: View {
                             Text(type.group.isEmpty ? type.kind : "\(type.kind) (\(type.group))").tag(type.id)
                         }
                     }
+                    .disabled(isChecking)
                     Picker("Verb", selection: $verb) {
                         ForEach(["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"], id: \.self) { Text($0).tag($0) }
                     }
+                    .disabled(isChecking)
                     if selectedType?.namespaced == true {
                         HStack(spacing: 8) {
                             TextField("Namespace (blank = all namespaces)", text: $namespace)
+                                .disabled(isChecking)
                             Menu("Scope…") {
                                 Button("All Namespaces (cluster-wide)") { namespace = "" }
                                 if !quickScopeNamespaces.isEmpty {
@@ -188,10 +201,15 @@ struct AccessCheckView: View {
                                     ForEach(quickScopeNamespaces, id: \.self) { ns in
                                         Button(ns) { namespace = ns }
                                     }
+                                    if allQuickScopeNamespaces.count > Self.maxQuickScopeNamespaces {
+                                        Divider()
+                                        Text("+ \(allQuickScopeNamespaces.count - Self.maxQuickScopeNamespaces) more — type manually")
+                                    }
                                 }
                             }
                             .controlSize(.small)
                             .fixedSize()
+                            .disabled(isChecking)
                         }
                         if hasInvalidNamespaceInput {
                             Label("Namespace “\(trimmedNamespace)” is not a valid DNS-1123 label (lowercase letters, digits, and hyphens).", systemImage: "exclamationmark.triangle")
@@ -201,19 +219,34 @@ struct AccessCheckView: View {
                         } else if trimmedNamespace.isEmpty {
                             Text("Blank namespace checks cluster-wide access across all namespaces. Enter a namespace to test least-privilege namespaced roles.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         TextField("Resource name (optional)", text: $name)
+                            .disabled(isChecking)
                     } else {
                         TextField("Resource name (optional)", text: $name)
+                            .disabled(isChecking)
                         if selectedType != nil {
                             Text("Cluster-scoped resource (no namespace parameter).")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                         }
                     }
-                    TextField("Subresource (optional, e.g. log, exec, scale)", text: $subresource)
+                    HStack(spacing: 8) {
+                        TextField("Subresource (optional, e.g. log, exec, scale)", text: $subresource)
+                            .disabled(isChecking)
+                        Menu("Presets…") {
+                            Button("None (primary resource)") { subresource = "" }
+                            Divider()
+                            ForEach(Self.subresourcePresets, id: \.self) { preset in
+                                Button(preset) { subresource = preset }
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(isChecking)
+                    }
                 }
 
                 Section("Permission Result") {
@@ -221,14 +254,14 @@ struct AccessCheckView: View {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("Evaluating \(currentTarget?.actionSummary ?? "access") with Kubernetes…")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     } else if let assessment {
                         assessmentContent(assessment)
                     } else {
                         Text("Select a discovered Kubernetes resource and run Check Access to query the API server.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondary)
                     }
                 }
             }
@@ -239,11 +272,11 @@ struct AccessCheckView: View {
             HStack {
                 Text("No resource is read or changed by this check.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                 Spacer()
                 Button(hasStaleResult ? "Re-check Access" : "Check Access") { check() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selectedType == nil || isChecking)
+                    .disabled(!canSubmitCheck)
             }
             .padding()
         }
@@ -257,11 +290,12 @@ struct AccessCheckView: View {
                 checkError = nil
             }
         }
+        .onDisappear { checkTask?.cancel() }
         .task {
             if let prefill, let match = availableTypes.first(where: { $0.gvr.caseInsensitiveCompare(prefill.gvr) == .orderedSame }) {
                 typeID = match.id
             }
-            if prefill != nil, selectedType != nil {
+            if prefill != nil, canSubmitCheck {
                 await performCheck()
             }
         }
@@ -270,6 +304,7 @@ struct AccessCheckView: View {
     @ViewBuilder
     private func assessmentContent(_ assessment: AccessReviewAssessment) -> some View {
         let color = stateColor(for: assessment.state)
+        let secondary = ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Label(assessment.headline, systemImage: assessment.state.symbolName)
@@ -287,7 +322,7 @@ struct AccessCheckView: View {
 
             Text(assessment.summary)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if let missingGrant = assessment.missingGrantSummary {
@@ -301,7 +336,7 @@ struct AccessCheckView: View {
             }
 
             if let evalWarning = assessment.evaluationWarning {
-                Label("Authorizer evaluation warning: \(evalWarning)", systemImage: "exclamationmark.triangle.fill")
+                Label("Authorizer evaluation warning: \(SensitiveMetadataRedactor.redactText(evalWarning))", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
@@ -309,9 +344,9 @@ struct AccessCheckView: View {
             }
 
             if let reason = assessment.authorizerReason {
-                Text("Authorizer reason: \(reason)")
+                Text("Authorizer reason: \(SensitiveMetadataRedactor.redactText(reason))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -324,10 +359,10 @@ struct AccessCheckView: View {
                         HStack(alignment: .top, spacing: 6) {
                             Text("•")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                             Text(step)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -346,14 +381,14 @@ struct AccessCheckView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(isChecking)
+                        .disabled(isChecking || store.connectionState != .ready)
                         .accessibilityIdentifier("accessCheck.scopeSuggestedNamespaceButton")
                     }
                     if assessment.state == .error || (assessment.state == .unverified && assessment.evaluationWarning != nil) {
                         Button("Retry Check") { check() }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(selectedType == nil || isChecking)
+                            .disabled(!canSubmitCheck)
                             .accessibilityIdentifier("accessCheck.retryButton")
                     }
                 }
@@ -377,11 +412,12 @@ struct AccessCheckView: View {
     }
 
     private func check() {
-        Task { await performCheck() }
+        checkTask?.cancel()
+        checkTask = Task { await performCheck() }
     }
 
     private func performCheck() async {
-        guard let selectedType else { return }
+        guard canSubmitCheck, let selectedType else { return }
         let target = AccessCheckTarget(
             verb: verb,
             type: selectedType,
@@ -395,15 +431,17 @@ struct AccessCheckView: View {
         checkErrorCategory = nil
         checkError = nil
         defer { isChecking = false }
-        switch await store.evaluateAccess(
+        let result = await store.evaluateAccess(
             verb: target.verb,
             type: selectedType,
             namespace: target.namespace,
             name: target.name,
             subresource: target.subresource
-        ) {
-        case let .success(result):
-            review = result
+        )
+        guard !Task.isCancelled else { return }
+        switch result {
+        case let .success(value):
+            review = value
         case let .failure(error):
             let classified = OperationalDiagnostic.classify(error)
             checkErrorCategory = classified.category

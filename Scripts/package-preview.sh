@@ -28,7 +28,10 @@ cleanup_preview_tmp() {
     rm -rf "$unpack_dir"
   fi
 }
-trap cleanup_preview_tmp EXIT HUP INT TERM
+trap cleanup_preview_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -95,7 +98,7 @@ if ! command -v ruby >/dev/null 2>&1; then
   exit 1
 fi
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 arch_tag=$(uname -m)
 case "$arch_tag" in
   arm64) go_arch="arm64" ;;
@@ -110,79 +113,33 @@ esac
 # rejects symlinks, system/HOME/repo dirs, and refuses to overwrite any existing
 # directory containing unrelated files.
 validate_outdir() {
-  ruby -e '
+  ruby -I"$root/Scripts/lib" -rpath-guard -e '
     root, outdir = ARGV
     def fail_dir(msg)
       warn "package-preview: #{msg}"
       exit 1
     end
 
-    fail_dir("Output directory must not be empty.") if outdir.nil? || outdir.strip.empty?
-    fail_dir("Output directory must be a single path.") if outdir.include?(":")
-    fail_dir("Output directory contains invalid characters.") if outdir.match?(/[\0\r\n]/)
+    K9kPathGuard.reject_symlinks_in_path!(outdir, "Output directory") { |msg| fail_dir(msg) }
+    K9kPathGuard.reject_if_in_kube!(outdir, "output directory") { |msg| fail_dir(msg) }
 
-    def strip_os_root_symlink(path)
-      [%w[/tmp private/tmp /private/tmp], %w[/var private/var /private/var]].each do |link, target, repl|
-        next unless File.symlink?(link) && File.readlink(link) == target
-        return repl if path == link
-        return "#{repl}#{path[link.length..]}" if path.start_with?("#{link}/")
-      end
-      path
-    end
-
-    uncollapsed = outdir.start_with?("/") ? strip_os_root_symlink(outdir) : File.join(strip_os_root_symlink(Dir.pwd), outdir)
-    stack = []
-    uncollapsed.split("/").each do |seg|
-      next if seg.empty? || seg == "."
-      if seg == ".."
-        stack.pop
-        next
-      end
-      stack << seg
-      cur = "/#{stack.join("/")}"
-      begin
-        stat = File.lstat(cur)
-        fail_dir("Refusing symlink path component in output directory: #{cur}") if stat.symlink?
-      rescue Errno::ENOENT
-        next
-      end
-    end
-
-    def canonical(path)
-      expanded = File.expand_path(path)
-      tail = []
-      cursor = expanded
-      until File.exist?(cursor) || File.symlink?(cursor)
-        parent = File.dirname(cursor)
-        break if parent == cursor
-        tail.unshift(File.basename(cursor))
-        cursor = parent
-      end
-      base = File.exist?(cursor) ? File.realpath(cursor) : strip_os_root_symlink(cursor)
-      tail.empty? ? base : File.join(base, *tail)
-    end
-
-    def within?(cand, dir)
-      cand == dir || cand.start_with?("#{dir}/")
-    end
-
-    real_root = canonical(root)
+    real_root = K9kPathGuard.canonical_real_path(root)
     real_local = File.join(real_root, ".local")
-    real_out = canonical(outdir)
+    real_out = K9kPathGuard.canonical_real_path(outdir)
 
     forbidden = %w[/ /tmp /private/tmp /var /private/var /Users /Applications]
     fail_dir("Refusing unsafe output directory: #{real_out}") if forbidden.include?(real_out) || real_out == real_root || real_out == real_local
-    if within?(real_out, real_root) && !within?(real_out, real_local)
+    if K9kPathGuard.path_within?(real_out, real_root) && !K9kPathGuard.path_within?(real_out, real_local)
       fail_dir("Output directory inside repository must live under .local/ (got #{real_out}).")
     end
 
-    homes = [ENV["HOME"], Dir.home].compact.reject(&:empty?).uniq
-    homes.each do |h|
-      real_h = canonical(h)
-      fail_dir("Refusing to write preview directly into HOME (#{real_h}).") if real_out == real_h
-      real_kube = canonical(File.join(h, ".kube"))
-      fail_dir("Refusing output directory inside ~/.kube (#{real_out}).") if within?(real_out, real_kube)
+    K9kPathGuard.account_home_dirs.each do |h|
+      real_h = K9kPathGuard.canonical_real_path(h)
+      if K9kPathGuard.normalize_for_compare(real_out) == K9kPathGuard.normalize_for_compare(real_h)
+        fail_dir("Refusing to write preview directly into HOME (#{real_h}).")
+      end
     end
+    K9kPathGuard.reject_if_in_kube!(outdir, "output directory", canonical_path: real_out) { |msg| fail_dir(msg) }
 
     if File.exist?(outdir) || File.symlink?(outdir)
       stat = File.lstat(outdir)
@@ -292,8 +249,10 @@ verify_app_bundle() {
   # Offline sequential helper check under K9K_DISPOSABLE_ONLY=1 with isolated
   # temp HOME containing a decoy ~/.kube/config AND an invented external-cluster
   # kubeconfig to confirm zero ~/.kube fallback and zero external connectivity.
+  old_umask=$(umask)
   umask 077
   verify_scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-helper-verify.XXXXXX")
+  umask "$old_umask"
   mkdir -p "$verify_scratch/home/.kube" "$verify_scratch/home/.config"
   cat > "$verify_scratch/home/.kube/config" <<'EOF'
 apiVersion: v1
@@ -451,35 +410,39 @@ verify_zip_archive() {
     echo "Refusing symlinked checksum file: $zip_file.sha256" >&2
     exit 1
   fi
-  if [ -e "$zip_file.sha256" ]; then
-    if [ ! -f "$zip_file.sha256" ]; then
-      echo "Checksum path is not a regular file: $zip_file.sha256" >&2
-      exit 1
-    fi
-    zip_base=$(basename -- "$zip_file")
-    ruby -e '
-      sha_path, expected_name = ARGV
-      lines = File.readlines(sha_path, chomp: true).reject(&:empty?)
-      if lines.length != 1
-        warn "Expected exactly one checksum entry in #{sha_path}, got #{lines.length}"
-        exit 1
-      end
-      m = /\A([0-9a-fA-F]{64}) [ *](.+)\z/.match(lines.first)
-      unless m
-        warn "Malformed SHA-256 checksum line in #{sha_path}"
-        exit 1
-      end
-      recorded = m[2]
-      if recorded != expected_name
-        warn "Checksum filename mismatch in #{sha_path}: recorded #{recorded.inspect}, expected #{expected_name.inspect}"
-        exit 1
-      end
-    ' "$zip_file.sha256" "$zip_base" || exit 1
-    zip_dir=$(CDPATH= cd -- "$(dirname -- "$zip_file")" && pwd)
-    (cd "$zip_dir" && shasum -a 256 -c "${zip_base}.sha256" >/dev/null) || exit 1
+  if [ ! -e "$zip_file.sha256" ]; then
+    echo "Missing required SHA-256 checksum sidecar: $zip_file.sha256" >&2
+    exit 1
   fi
+  if [ ! -f "$zip_file.sha256" ]; then
+    echo "Checksum path is not a regular file: $zip_file.sha256" >&2
+    exit 1
+  fi
+  zip_base=$(basename -- "$zip_file")
+  ruby -e '
+    sha_path, expected_name = ARGV
+    lines = File.readlines(sha_path, chomp: true).reject(&:empty?)
+    if lines.length != 1
+      warn "Expected exactly one checksum entry in #{sha_path}, got #{lines.length}"
+      exit 1
+    end
+    m = /\A([0-9a-fA-F]{64}) [ *](.+)\z/.match(lines.first)
+    unless m
+      warn "Malformed SHA-256 checksum line in #{sha_path}"
+      exit 1
+    end
+    recorded = m[2]
+    if recorded != expected_name
+      warn "Checksum filename mismatch in #{sha_path}: recorded #{recorded.inspect}, expected #{expected_name.inspect}"
+      exit 1
+    end
+  ' "$zip_file.sha256" "$zip_base" || exit 1
+  zip_dir=$(CDPATH='' cd -- "$(dirname -- "$zip_file")" && pwd)
+  (cd "$zip_dir" && shasum -a 256 -c "${zip_base}.sha256" >/dev/null) || exit 1
+  old_umask=$(umask)
   umask 077
   unpack_dir=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-unpack.XXXXXX")
+  umask "$old_umask"
   ditto -x -k "$zip_file" "$unpack_dir" || exit 1
   if [ ! -d "$unpack_dir/K9k.app" ]; then
     echo "Unpacked archive did not contain K9k.app" >&2
@@ -591,12 +554,13 @@ ditto "$built_app" "$preview_app"
 mkdir -p "$preview_app/Contents/Resources"
 cp "$helper" "$preview_app/Contents/Resources/k9k-core"
 chmod 755 "$preview_app/Contents/Resources/k9k-core"
+cp "$root/LICENSE" "$root/NOTICE.md" "$root/THIRD_PARTY_NOTICES.md" "$root/APPLE_SAMPLE_LICENSE.txt" "$preview_app/Contents/Resources/"
 
 if [ "$configuration" = "Release" ]; then
   # Strip N_SO/N_OSO debug-map host paths from the staged Release binary while
   # keeping dSYMs untouched in DerivedData.
   strip -S "$preview_app/Contents/MacOS/K9k" || exit 1
-  if strings - "$preview_app/Contents/MacOS/K9k" | grep -Fq "$root"; then
+  if strings - "$preview_app/Contents/MacOS/K9k" | grep -Fq -- "$root"; then
     echo "Host workspace path leaked into staged Release binary: $preview_app/Contents/MacOS/K9k" >&2
     exit 1
   fi
@@ -619,10 +583,8 @@ verify_app_bundle "$preview_app" "$arch_tag"
 # 5. Archive without AppleDouble sidecars, compute SHA-256, and verify clean unpack.
 zip_name="K9k-preview-macos-${arch_tag}.zip"
 zip_path="$outdir/$zip_name"
-rm -f "$zip_path" "$zip_path.sha256"
-ditto -c -k --keepParent --norsrc --noextattr "$preview_app" "$zip_path"
-zip_sha=$(shasum -a 256 "$zip_path" | awk '{print $1}')
-printf '%s  %s\n' "$zip_sha" "$zip_name" > "$zip_path.sha256"
+"$root/Scripts/archive-app.sh" "$preview_app" "$outdir" "$zip_name"
+zip_sha=$(awk '{print $1}' "$zip_path.sha256")
 
 verify_zip_archive "$zip_path"
 

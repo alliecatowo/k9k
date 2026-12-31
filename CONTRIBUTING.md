@@ -20,11 +20,11 @@ cd k9k
 mise trust && mise install
 mise run bootstrap
 mise run build       # builds the Go helper and K9k.app
-mise run test-go     # Go unit tests
-mise run test-swift  # Xcode build smoke test
+mise run test        # Go race tests, all 13 Swift harnesses, tooling audits, and Xcode build
+mise run check       # non-mutating format check, full test suite, and static analysis
 ```
 
-The `CI` workflow also runs `Scripts/check-go-format.sh`, `go vet`, the race detector and the helper-policy and workspace-geometry scripts in `Scripts/`. Never point tests at a real cluster: use the disposable Kind fixture in `TestCluster/`.
+`mise run check` matches what CI runs (`Scripts/check-go-format.sh`, isolated `go test -race`, `go vet`, `golangci-lint`, all 13 standalone Swift behavioral/UI/geometry harnesses, ShellCheck, and the Kind/preview/packaging audits in `Scripts/check-tooling.sh`). Swift suites in `IntegrationTests/` run through isolated shell scripts (`Scripts/test-*.sh`) rather than an XCTest target so every run starts under a clean temporary `HOME`, `XDG_CONFIG_HOME`, `KUBECONFIG`, and `K9K_DISPOSABLE_ONLY=1` with zero host preference or kubeconfig contact. Never point tests at a real cluster: use the disposable Kind fixture in `TestCluster/`.
 
 ## Making a change
 

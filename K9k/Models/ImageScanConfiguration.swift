@@ -39,17 +39,30 @@ struct ImageScanConfiguration: Codable, Hashable {
             .filter { !$0.isEmpty }
     }
 
+    var trimmedExecutablePath: String {
+        executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var hasInlineSecret: Bool {
+        containsInlineSecret(executablePath) || containsInlineSecret(argumentTemplate)
+    }
+
     /// Returns a user-facing explanation when this configuration cannot be
     /// executed safely. The scanner owns any credentials through its own
     /// Keychain/configuration; K9k never persists them in this preference.
     func validationMessage(fileManager: FileManager = .default) -> String? {
-        let path = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = trimmedExecutablePath
         guard !path.isEmpty else { return "Choose the absolute path to a locally installed scanner." }
         guard path.hasPrefix("/") else { return "The scanner executable must be an absolute path." }
-        guard fileManager.isExecutableFile(atPath: path) else { return "K9k cannot execute \(path). Check that the file exists and is executable." }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              fileManager.isExecutableFile(atPath: path) else {
+            return "K9k cannot execute \(path). Check that the file exists, is not a directory, and is executable."
+        }
         guard !arguments.isEmpty else { return "Add one or more arguments, including \(Self.imagePlaceholder)." }
         guard arguments.contains(where: { $0.contains(Self.imagePlaceholder) }) else { return "The argument template must include \(Self.imagePlaceholder)." }
-        guard !containsInlineSecret(executablePath), !containsInlineSecret(argumentTemplate) else {
+        guard !hasInlineSecret else {
             return "Credentials are not allowed in the scanner configuration. Configure the scanner's Keychain or its own credential store instead."
         }
         return nil
@@ -60,10 +73,13 @@ struct ImageScanConfiguration: Codable, Hashable {
     }
 
     private func containsInlineSecret(_ value: String) -> Bool {
-        let assignment = #"(?i)(?:authorization\s*[:=]|bearer\s+|(?:token|password|secret|api[-_]?key|credential|private[-_]?key)\s*=)"#
-        let sensitiveFlag = #"(?i)(?:^|\s)--?(?:token|password|secret|api[-_]?key|authorization|credential|private[-_]?key)(?:$|\s|=)"#
-        return value.range(of: assignment, options: .regularExpression) != nil ||
-            value.range(of: sensitiveFlag, options: .regularExpression) != nil
+        let patterns = [
+            #"(?i)[a-z][a-z0-9+.-]*://[^\s/@]+@"#,
+            #"(?i)(?:authorization\s*[:=]|bearer\s+|basic\s+|(?:token|password|passwd|secret|api[-_]?key|credential|private[-_]?key|auth)\s*[:=])"#,
+            #"(?i)(?:^|\s)--?[a-z0-9_-]*(?:token|password|passwd|secret|api[-_]?key|authorization|credential|private[-_]?key|username)\b"#,
+            #"(?:^|\s)-p(?:\s|=|$)"#,
+        ]
+        return patterns.contains { value.range(of: $0, options: .regularExpression) != nil }
     }
 }
 
@@ -93,7 +109,7 @@ enum ImageScanPreferences {
     }
 
     static func save(_ configuration: ImageScanConfiguration) {
-        guard AppRuntimeConfiguration.canWriteActivePreferences else { return }
+        guard AppRuntimeConfiguration.canWriteActivePreferences, !configuration.hasInlineSecret else { return }
         guard let data = try? JSONEncoder().encode(configuration) else { return }
         AppRuntimeConfiguration.activePreferences.set(data, forKey: key)
     }
@@ -118,7 +134,26 @@ struct ImageScanFinding: Identifiable, Hashable {
     let package: String
     let installedVersion: String
     let fixedIn: String?
-    var id: String { "\(image)|\(vulnerabilityID)|\(package)|\(installedVersion)" }
+    let occurrence: Int
+    var id: String { "\(image)|\(vulnerabilityID)|\(package)|\(installedVersion)|\(occurrence)" }
+
+    init(
+        image: String,
+        vulnerabilityID: String,
+        severity: String,
+        package: String,
+        installedVersion: String,
+        fixedIn: String?,
+        occurrence: Int = 0
+    ) {
+        self.image = image
+        self.vulnerabilityID = vulnerabilityID
+        self.severity = severity
+        self.package = package
+        self.installedVersion = installedVersion
+        self.fixedIn = fixedIn
+        self.occurrence = occurrence
+    }
 
     var severityRank: Int {
         switch severity.uppercased() {
@@ -172,19 +207,26 @@ enum ImageScanReportNormalizer {
         }
         do {
             let document = try JSONDecoder().decode(GrypeDocument.self, from: data)
-            let findings = document.matches.compactMap { match -> ImageScanFinding? in
+            let findings = document.matches.enumerated().compactMap { index, match -> ImageScanFinding? in
                 guard let id = match.vulnerability?.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
                 let severity = match.vulnerability?.severity?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let package = match.artifact?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let version = match.artifact?.version?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let fixes = match.vulnerability?.fix?.versions?.filter { !$0.isEmpty } ?? []
+                let resolvedSeverity: String
+                if let severity, !severity.isEmpty { resolvedSeverity = severity } else { resolvedSeverity = "Unknown" }
+                let resolvedPackage: String
+                if let package, !package.isEmpty { resolvedPackage = package } else { resolvedPackage = "Unknown package" }
+                let resolvedVersion: String
+                if let version, !version.isEmpty { resolvedVersion = version } else { resolvedVersion = "Unknown version" }
                 return ImageScanFinding(
                     image: image,
                     vulnerabilityID: id,
-                    severity: severity?.isEmpty == false ? severity! : "Unknown",
-                    package: package?.isEmpty == false ? package! : "Unknown package",
-                    installedVersion: version?.isEmpty == false ? version! : "Unknown version",
-                    fixedIn: fixes.isEmpty ? nil : fixes.joined(separator: ", ")
+                    severity: resolvedSeverity,
+                    package: resolvedPackage,
+                    installedVersion: resolvedVersion,
+                    fixedIn: fixes.isEmpty ? nil : fixes.joined(separator: ", "),
+                    occurrence: index
                 )
             }
             return ImageScanNormalizedReport(image: image, findings: findings, diagnostic: nil)

@@ -3,6 +3,9 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -84,7 +87,7 @@ func TestDisposableRejectsInheritedXDGConfigHomeInsideAccountHome(t *testing.T) 
 			if document, err := LoadDocument("", "aliases"); err == nil {
 				t.Fatalf("LoadDocument(\"\") = %#v, want refusal", document)
 			}
-			if _, err := SaveDocument("", "aliases", document(aliasesFile, "", true, []byte(personalAliases)).SHA256, "aliases:\n  hijack: v1/pods\n"); err == nil {
+			if _, err := SaveDocument("", "aliases", document("aliases", "", true, []byte(personalAliases)).SHA256, "aliases:\n  hijack: v1/pods\n"); err == nil {
 				t.Fatal("SaveDocument(\"\") unexpectedly succeeded")
 			}
 			assertPersonalUntouched(t, personal)
@@ -121,7 +124,7 @@ func TestDisposableRejectsExplicitDirectoryAndFileSymlinksIntoAccountHome(t *tes
 	if _, err := LoadDocument(isolated, "aliases"); err == nil {
 		t.Fatal("LoadDocument through file symlink unexpectedly succeeded")
 	}
-	if _, err := SaveDocument(isolated, "aliases", document(aliasesFile, "", true, []byte(personalAliases)).SHA256, "aliases:\n  hijack: v1/pods\n"); err == nil {
+	if _, err := SaveDocument(isolated, "aliases", document("aliases", "", true, []byte(personalAliases)).SHA256, "aliases:\n  hijack: v1/pods\n"); err == nil {
 		t.Fatal("SaveDocument through file symlink unexpectedly succeeded")
 	}
 	assertPersonalUntouched(t, personal)
@@ -181,13 +184,113 @@ func TestOrdinaryModeStillFollowsXDGConfigHomeInsideAccountHome(t *testing.T) {
 }
 
 func TestDisposableFailsClosedWhenAccountHomeUnknown(t *testing.T) {
+	accountHomeMu.Lock()
 	previous := accountHomeDirectory
 	accountHomeDirectory = func() (string, error) { return "", os.ErrNotExist }
-	t.Cleanup(func() { accountHomeDirectory = previous })
+	accountHomeMu.Unlock()
+	t.Cleanup(func() {
+		accountHomeMu.Lock()
+		accountHomeDirectory = previous
+		accountHomeMu.Unlock()
+	})
 	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	if dir, err := DefaultDirectory(); err == nil {
 		t.Fatalf("DefaultDirectory() = %q, want refusal when account home is unknown", dir)
+	}
+}
+
+func TestDisposableGuardsLoadHelpersSymlinkLoopsAndNonRegularFiles(t *testing.T) {
+	accountHome, isolatedHome := useOwnedAccountHome(t)
+	personal := seedPersonalConfig(t, accountHome)
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+
+	// Direct Load* helpers must refuse personal paths in disposable-only mode.
+	if _, err := LoadAliases(personal); err == nil {
+		t.Fatal("LoadAliases(personal) unexpectedly succeeded")
+	}
+	if _, err := LoadHotkeys(filepath.Join(filepath.Dir(personal), hotkeysFile)); err == nil {
+		t.Fatal("LoadHotkeys(personal) unexpectedly succeeded")
+	}
+	if _, err := LoadPlugins(filepath.Join(filepath.Dir(personal), pluginsFile)); err == nil {
+		t.Fatal("LoadPlugins(personal) unexpectedly succeeded")
+	}
+	if _, err := LoadViews(filepath.Join(filepath.Dir(personal), viewsFile)); err == nil {
+		t.Fatal("LoadViews(personal) unexpectedly succeeded")
+	}
+	if _, err := LoadJumps(filepath.Join(filepath.Dir(personal), jumpsFile)); err == nil {
+		t.Fatal("LoadJumps(personal) unexpectedly succeeded")
+	}
+	if _, err := SaveDocument(filepath.Dir(personal), "aliases", document("aliases", "", true, []byte(personalAliases)).SHA256, "aliases:\n  hijack: v1/pods\n"); err == nil {
+		t.Fatal("SaveDocument(personal dir) unexpectedly succeeded")
+	}
+
+	// Symlink loop must fail closed.
+	loopA := filepath.Join(isolatedHome, "loop-a")
+	loopB := filepath.Join(isolatedHome, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDisposablePath(loopA); err == nil {
+		t.Fatal("symlink loop must fail closed")
+	}
+
+	// Dangling symlink using ".." after a symlink into account home.
+	sub := filepath.Join(accountHome, ".config", "k9s")
+	linkToSub := filepath.Join(isolatedHome, "sub-link")
+	if err := os.Symlink(sub, linkToSub); err != nil {
+		t.Fatal(err)
+	}
+	danglingDotDot := filepath.Join(isolatedHome, "dangling-dotdot.yaml")
+	if err := os.Symlink(linkToSub+"/../new-k9s/aliases.yaml", danglingDotDot); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDisposablePath(danglingDotDot); err == nil {
+		t.Fatal("dangling symlink with .. across account-home symlink must be refused")
+	}
+
+	// Relative path refused.
+	if err := checkDisposablePath("relative/aliases.yaml"); err == nil {
+		t.Fatal("relative path must be refused in disposable-only mode")
+	}
+
+	// Oversized file and FIFO rejected without hanging/OOM.
+	oversizedDir := t.TempDir()
+	oversized := filepath.Join(oversizedDir, aliasesFile)
+	if err := os.WriteFile(oversized, []byte("aliases:\n  x: \""+strings.Repeat("a", maxConfigFileBytes+10)+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDocument(oversizedDir, "aliases"); err == nil {
+		t.Fatal("oversized LoadDocument unexpectedly succeeded")
+	}
+
+	if runtime.GOOS != "windows" {
+		fifoDir := t.TempDir()
+		fifoPath := filepath.Join(fifoDir, aliasesFile)
+		if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
+			if _, err := LoadDocument(fifoDir, "aliases"); err == nil {
+				t.Fatal("FIFO LoadDocument unexpectedly succeeded")
+			}
+		}
+	}
+
+	// Truthy disposable env spellings ("true", "yes") must also enforce isolation.
+	for _, spelling := range []string{"true", "yes"} {
+		t.Setenv("K9K_DISPOSABLE_ONLY", spelling)
+		if _, err := LoadAliases(personal); err == nil {
+			t.Fatalf("LoadAliases(personal) succeeded with K9K_DISPOSABLE_ONLY=%q", spelling)
+		}
+	}
+
+	// Darwin APFS firmlink check when accountHome is under /Users/.
+	if runtime.GOOS == "darwin" && strings.HasPrefix(accountHome, "/Users/") {
+		firmlinkPath := "/System/Volumes/Data" + personal
+		if err := checkDisposablePath(firmlinkPath); err == nil {
+			t.Fatalf("firmlink path %q bypassed disposable check", firmlinkPath)
+		}
 	}
 }

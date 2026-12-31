@@ -21,7 +21,7 @@ Cluster → Namespace → Deployments → Inspector → Rollout / Events / Raw J
 - Transfer regular files or directories to and from a Pod through bounded, traversal-safe tar streams over `pods/exec`.
 - Create loopback-only Pod or Service port-forwards, manage several at once, and benchmark a K9k-owned forward.
 - Scale, restart, roll back Deployments, trigger CronJobs, cordon/drain Nodes, and apply UID-protected manifests.
-- Import up to 100 mixed-resource manifests from pasted YAML, files, or a directory: each document is dry-run before a confirmed, explicitly non-atomic apply.
+- Import up to 100 mixed-resource manifests from local YAML files or directories: each document is dry-run before a confirmed, explicitly non-atomic apply, and post-apply removal targets only newly created objects.
 - Manage kubeconfig context references graphically, including default namespace, duplicate, rename, delete, and switch.
 - See K9s aliases, custom views, jumps, hotkeys, and plugins; edit K9s-compatible configuration safely.
 - Browse Helm v3 Secret-backed release revisions with metadata-only defaults and explicitly acknowledged sensitive inspection (rendered manifest, `NOTES.txt`, and release values), perform confirmed Helm SDK rollbacks and typed-name history-preserving uninstalls, dry-run and apply local packaged `.tgz` chart upgrades, and inspect `repositories.yaml` offline without credentials or network fetches.
@@ -51,22 +51,26 @@ Cluster → Namespace → Deployments → Inspector → Rollout / Events / Raw J
 | Shortcut | Command | Scope |
 | --- | --- | --- |
 | `⌘K` | Open Command Palette… | Search resources, contexts, namespaces, K9s aliases, recent destinations, and operational actions. |
-| `⌘F` | Filter Resources | Focus the live table filter (press `Esc` to clear or exit). |
+| `⌘F` | Filter Resources / Log Lines | Focus the live table filter in the workspace, or the log-line filter when Pod Logs is open (press `Esc` to clear or exit). |
 | `⇧⌘F` | Kubernetes Selectors… | Apply server-side label and field selectors to the list and watch. |
-| `⌘R` | Refresh | Relist the current resource or retry connection on onboarding. |
+| `⌘R` | Refresh / Reload Logs | Relist the current resource, retry connection on onboarding, or reload streamed logs while Pod Logs is open. |
 | `⌘[` / `⌘]` | Go Back / Go Forward | Move through recent resource lists within the active Kubernetes context. |
 | `⇧⌘N` | New Cluster Window | Open another K9k workspace window. |
 | `⌥⌘I` | Toggle Inspector | Show or hide the detail inspector panel. |
 | `⌘1` – `⌘4` | Inspector Tabs | Switch directly to Overview (`⌘1`), Events (`⌘2`), Raw JSON (`⌘3`), or Metadata (`⌘4`). |
 | `⌘L` | View Pod Logs | Open live container logs for the selected Pod. |
+| `⌘G` / `⇧⌘G` | Next / Previous Log Match | Jump to the next or previous matching line while filtering Pod logs. |
 | `⇧⌘C` | Manage Contexts… | Inspect context references and switch kubeconfig contexts without exposing credentials. |
 | `⇧⌘O` | Choose Kubeconfig… | Bind K9k strictly to a chosen kubeconfig file. |
 | `⇧⌘R` | Reload Kubeconfig | Re-read kubeconfig from disk and re-evaluate diagnostics. |
 | `⌥⌘N` | Enter Namespace… | Scope to a specific namespace by name when cluster namespace listing is denied. |
 | `⌥⌘L` | Toggle Read-only Mode | Block mutations locally and inside `k9k-core` while keeping inspection and context switching available. |
 | `⇧⌘A` | Check Access… | Run a read-only Kubernetes `SelfSubjectAccessReview` for the active identity. |
+| `⌘,` | Settings… | Review Read-only Mode, kubeconfig status, active context default namespace, and K9s compatibility. |
 | `⌘?` | Keyboard & Navigation Help | Open the native **Navigation & Commands** shortcut and recent-history reference. |
-| `Esc` | Clear / Dismiss | Clear or exit the table filter, or close active sheets and dialogs. |
+| `Esc` | Clear / Dismiss | Clear or exit the active filter, or close active sheets and dialogs. |
+
+See [Signing & notarization](@/signing.md) for distribution details and [Safety model](@/safety.md) for disposable-only and read-only guarantees.
 
 ## Raw object fidelity
 

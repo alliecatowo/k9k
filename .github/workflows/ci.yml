@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # "Go safety and protocol" and "Native macOS app" are required status checks.
 # Never add `paths` filters to the triggers: a workflow that does not start
@@ -25,7 +25,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
       - id: diff
@@ -37,7 +37,8 @@ jobs:
           if [ "$EVENT" = "pull_request" ]; then
             # HEAD is the PR merge commit; its first parent is the base branch.
             # --no-renames lists both sides of a move out of the source tree.
-            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            # core.quotePath=false avoids octal-escaping non-ASCII paths.
+            files=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
             if [ -n "$files" ]; then
               code=false
               while IFS= read -r file; do
@@ -59,12 +60,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Some docs are inputs to the audit, so docs-only changes still run it.
       - name: Audit docs and tooling
         if: needs.changes.outputs.code == 'false'
         run: Scripts/check-tooling.sh --docs-only
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         if: needs.changes.outputs.code != 'false'
         with:
           go-version-file: Backend/go.mod
@@ -84,7 +85,10 @@ jobs:
             chmod -R u+w "$iso" 2>/dev/null || true
             rm -rf "$iso"
           }
-          trap cleanup EXIT HUP INT TERM
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           mkdir -p "$iso/.config"
           HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
             GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" \
@@ -104,8 +108,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
@@ -119,15 +123,25 @@ jobs:
       - name: Test bounded benchmark history
         run: Scripts/test-benchmark-history.sh
       - name: Test namespace favourites menu
-        run: sh Scripts/test-namespace-favorites-menu.sh
+        run: Scripts/test-namespace-favorites-menu.sh
       - name: Test helper policy replay
         run: Scripts/test-core-client-policy.sh
       - name: Test disposable preference cleanup on quit
         timeout-minutes: 3
-        run: sh Scripts/test-disposable-quit-cleanup.sh
+        run: Scripts/test-disposable-quit-cleanup.sh
       - name: Test port-forward retry and shutdown races
         timeout-minutes: 3
-        run: sh Scripts/test-port-forward-retry.sh
+        run: Scripts/test-port-forward-retry.sh
+      - name: Test log stream reload recovery
+        run: Scripts/test-log-stream-reload.sh
+      - name: Test Wave 3 core store and runtime hardening
+        run: Scripts/test-wave3-core.sh
+      - name: Test Wave 4 view models and styling
+        run: Scripts/test-wave4-views.sh
+      - name: Test Wave 5 part 1 operational views
+        run: Scripts/test-wave5-part1.sh
+      - name: Test Wave 5 part 2 operational views
+        run: Scripts/test-wave5-part2.sh
       - name: Test onboarding and permission-error recovery
         env:
           K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
@@ -136,7 +150,7 @@ jobs:
         env:
           K9K_CORE_PATH: ${{ github.workspace }}/DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
           K9K_GO_JOBS: "1"
-        run: ./Scripts/test-macos-ui-harness.sh
+        run: Scripts/test-macos-ui-harness.sh
       - name: Test workspace geometry
         run: Scripts/check-workspace-geometry.sh
       - name: Test release archive failure handling
@@ -146,7 +160,13 @@ jobs:
       - name: Verify bundled helper
         run: |
           iso=$(mktemp -d)
-          trap 'rm -rf "$iso"' EXIT
+          cleanup() {
+            rm -rf "$iso"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           test -x DerivedData/Build/Products/Debug/K9k.app/Contents/Resources/k9k-core
           printf '%s\n%s\n' \
             '{"version":1,"id":"ci-health","operation":"health.ping"}' \

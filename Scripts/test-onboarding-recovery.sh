@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-onboarding-recovery.XXXXXX")
 server_pid=""
@@ -12,39 +12,15 @@ cleanup() {
   fi
   rm -rf "$scratch"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Optional prebuilt k9k-core override (for example from a qualified K9k.app archive).
 core_path=""
 if [ -n "${K9K_CORE_PATH:-}" ]; then
-  core_override="$K9K_CORE_PATH"
-  if [ -L "$core_override" ] || [ ! -f "$core_override" ] || [ ! -x "$core_override" ]; then
-    echo "K9K_CORE_PATH must be a non-symlink executable regular file: $core_override" >&2
-    exit 1
-  fi
-  core_path=$(ruby -e '
-    raw = ARGV[0]
-    strip_os = lambda do |p|
-      [%w[/tmp private/tmp /private/tmp], %w[/var private/var /private/var]].each do |link, target, repl|
-        next unless File.symlink?(link) && File.readlink(link) == target
-        return repl if p == link
-        return "#{repl}#{p[link.length..]}" if p.start_with?("#{link}/")
-      end
-      p
-    end
-    dir = File.realpath(File.dirname(raw))
-    abs = File.join(dir, File.basename(raw))
-    abort("K9K_CORE_PATH must be a non-symlink executable regular file: #{raw}") if File.symlink?(abs) || !File.file?(abs) || !File.executable?(abs)
-    lexical = strip_os.call(File.expand_path(raw))
-    homes = [ENV["HOME"], Dir.home].compact.reject(&:empty?).uniq
-    homes.each do |h|
-      kube = File.join(strip_os.call(File.expand_path(h)), ".kube")
-      if abs == kube || abs.start_with?("#{kube}/") || lexical == kube || lexical.start_with?("#{kube}/")
-        abort("Refusing K9K_CORE_PATH inside ~/.kube: #{abs}")
-      end
-    end
-    puts abs
-  ' "$core_override")
+  core_path=$(ruby "$root/Scripts/lib/path-guard.rb" validate-executable "$K9K_CORE_PATH" "K9K_CORE_PATH")
 fi
 
 # Preserve Go compiler/module caches while strictly isolating HOME, XDG, and KUBECONFIG.
@@ -106,7 +82,7 @@ while [ ! -s "$scratch/server-url.txt" ]; do
     exit 1
   fi
   attempts=$((attempts + 1))
-  if [ "$attempts" -gt 100 ]; then
+  if [ "$attempts" -gt 300 ]; then
     echo "Timed out waiting for local fake Kubernetes API server" >&2
     exit 1
   fi
@@ -120,20 +96,37 @@ export K9K_TEST_UNREACHABLE_URL="$unreachable_url"
 export K9K_TEST_SCRATCH="$scratch"
 
 arch=$(uname -m)
+target_macos="${K9K_MACOSX_DEPLOYMENT_TARGET:-26.0}"
 xcrun swiftc \
   -swift-version 6 \
+  -D K9K_ALLOW_HELPER_OVERRIDE \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
-  -target "${arch}-apple-macos26.0" \
+  -target "${arch}-apple-macos${target_macos}" \
   "$root/K9k/App/AppRuntimeConfiguration.swift" \
   "$root/K9k/Models/ClusterModels.swift" \
-  "$root/K9k/Models/RecoveryModels.swift" \
+  "$root/K9k/Models/KubeconfigStatusModels.swift" \
+  "$root/K9k/Models/SensitiveMetadataRedactor.swift" \
+  "$root/K9k/Models/OperationalDiagnostic.swift" \
+  "$root/K9k/Models/OnboardingRecoveryPresentation.swift" \
   "$root/K9k/Models/EffectiveRBACModels.swift" \
   "$root/K9k/Models/SavedResourceQuery.swift" \
   "$root/K9k/Models/K9sViewColumns.swift" \
   "$root/K9k/Models/ImageScanConfiguration.swift" \
   "$root/K9k/IPC/CoreClient.swift" \
+  "$root/K9k/Features/LogStreamTail.swift" \
   "$root/K9k/Services/PortForwardAttemptCoordinator.swift" \
+  "$root/K9k/Services/TerminationObserver.swift" \
   "$root/K9k/Services/ClusterStore.swift" \
+  "$root/K9k/Services/ClusterStore+Connection.swift" \
+  "$root/K9k/Services/ClusterStore+K9sConfig.swift" \
+  "$root/K9k/Services/ClusterStore+Manifests.swift" \
+  "$root/K9k/Services/ClusterStore+NavigationHistory.swift" \
+  "$root/K9k/Services/ClusterStore+Observability.swift" \
+  "$root/K9k/Services/ClusterStore+PortForward.swift" \
+  "$root/K9k/Services/ClusterStore+RBAC.swift" \
+  "$root/K9k/Services/ClusterStore+ResourceBrowser.swift" \
+  "$root/K9k/Services/ClusterStore+TerminalAndLogs.swift" \
+  "$root/K9k/Services/ClusterStore+WorkloadActions.swift" \
   "$root/IntegrationTests/OnboardingRecoveryTests.swift" \
   -o "$scratch/onboarding-recovery-tests"
 

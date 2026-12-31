@@ -73,6 +73,16 @@ type KubeconfigReference struct {
 	UsedBy []string `json:"usedBy"`
 }
 
+// MarshalJSON normalizes nil UsedBy slices to [] so Swift's non-optional
+// [String] decoding succeeds on early diagnostic returns.
+func (r KubeconfigReference) MarshalJSON() ([]byte, error) {
+	type wire KubeconfigReference
+	if r.UsedBy == nil {
+		r.UsedBy = []string{}
+	}
+	return json.Marshal(wire(r))
+}
+
 // KubeconfigDiagnostic describes a structural kubeconfig issue that can be
 // safely shown in the native settings UI. It contains only names and
 // relationship state, never endpoint or authentication material.
@@ -206,6 +216,7 @@ type HelmReleaseHistory struct {
 // reserved for malformed legacy storage where Helm did not provide a numeric
 // version label; it is shown after valid revisions rather than discarded.
 type HelmReleaseRevision struct {
+	Namespace   string    `json:"namespace,omitempty"`
 	Revision    int       `json:"revision"`
 	Status      string    `json:"status"`
 	StorageName string    `json:"storageName"`
@@ -743,4 +754,29 @@ type ManifestApplyRequest struct {
 	Object   *unstructured.Unstructured
 	DryRun   bool
 	Create   bool
+}
+
+// ServiceForwardTarget is returned by portforward.resolveService to identify
+// a single healthy, non-terminating backing Pod and resolved container port
+// without forcing clients to pull an unpaginated Pod list.
+type ServiceForwardTarget struct {
+	Namespace   string `json:"namespace"`
+	Service     string `json:"service"`
+	Pod         string `json:"pod"`
+	ServicePort int    `json:"servicePort"`
+	TargetPort  int    `json:"targetPort"`
+}
+
+// DiscoveryResult returns discovered API resources alongside any sanitized
+// warnings for aggregated or unreachable API groups that failed to respond.
+type DiscoveryResult struct {
+	Resources []ResourceType `json:"resources"`
+	Warnings  []string       `json:"warnings"`
+}
+
+// ResourcePreconditions optionally pin a generic delete, patch, or scale
+// operation to the exact object UID and/or resourceVersion reviewed by the user.
+type ResourcePreconditions struct {
+	UID             string `json:"expectedUID,omitempty"`
+	ResourceVersion string `json:"expectedResourceVersion,omitempty"`
 }

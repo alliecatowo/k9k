@@ -372,11 +372,11 @@ def assert_effective_rbac_degraded_ok(analysis, label)
     "#{label}: expected static RBAC disclaimer warning"
   )
   assert_true(
-    warnings.any? { |w| w.is_a?(String) && w.include?("Could not list RoleBindings") },
+    warnings.any? { |w| w.is_a?(String) && w.include?("Permission denied listing RoleBindings") },
     "#{label}: expected RoleBindings list-denied warning"
   )
   assert_true(
-    warnings.any? { |w| w.is_a?(String) && w.include?("Could not list ClusterRoleBindings") },
+    warnings.any? { |w| w.is_a?(String) && w.include?("Permission denied listing ClusterRoleBindings") },
     "#{label}: expected ClusterRoleBindings list-denied warning"
   )
 end
@@ -396,7 +396,7 @@ def assert_effective_rbac_ok(analysis, label)
     "#{label}: expected static RBAC disclaimer warning"
   )
   assert_true(
-    warnings.none? { |w| w.is_a?(String) && w.include?("Could not list") },
+    warnings.none? { |w| w.is_a?(String) && (w.include?("Could not list") || w.include?("Permission denied listing")) },
     "#{label}: unexpected binding list permission warning in admin context"
   )
   assert_true(analysis["truncated"] == false, "#{label}: expected truncated=false, got '#{analysis['truncated'].inspect}'")

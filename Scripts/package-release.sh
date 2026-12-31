@@ -58,12 +58,12 @@ verify_arm64_macho() {
   esac
 }
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 out=${2:-"$root/dist"}
 derived="$root/DerivedData-release"
 mkdir -p "$out"
 
-GOOS=darwin GOARCH=arm64 "$root/Scripts/build-core.sh"
+GOOS=darwin GOARCH=arm64 K9K_BUILD_CONFIGURATION=Release "$root/Scripts/build-core.sh"
 verify_arm64_macho "$root/Backend/bin/k9k-core"
 
 built_app="$derived/Build/Products/Release/K9k.app"
@@ -90,6 +90,7 @@ ditto "$built_app" "$app"
 mkdir -p "$app/Contents/Resources"
 cp "$root/Backend/bin/k9k-core" "$app/Contents/Resources/k9k-core"
 chmod 755 "$app/Contents/Resources/k9k-core"
+cp "$root/LICENSE" "$root/NOTICE.md" "$root/THIRD_PARTY_NOTICES.md" "$root/APPLE_SAMPLE_LICENSE.txt" "$app/Contents/Resources/"
 
 verify_arm64_macho "$app/Contents/MacOS/K9k"
 verify_arm64_macho "$app/Contents/Resources/k9k-core"
@@ -97,10 +98,25 @@ verify_arm64_macho "$app/Contents/Resources/k9k-core"
 # Strip N_SO/N_OSO debug-map host paths from the staged Release binary while
 # keeping dSYMs untouched in DerivedData.
 strip -S "$app/Contents/MacOS/K9k"
-if strings - "$app/Contents/MacOS/K9k" | grep -Fq -- "$root"; then
-  echo "Host workspace path leaked into staged Release binary: $app/Contents/MacOS/K9k" >&2
-  exit 1
-fi
+for bin_check in "$app/Contents/MacOS/K9k" "$app/Contents/Resources/k9k-core"; do
+  if strings - "$bin_check" | grep -Fq -- "$root"; then
+    echo "Host workspace path leaked into staged Release binary: $bin_check" >&2
+    exit 1
+  fi
+  if strings - "$bin_check" | grep -Fq -- '/Users/'; then
+    echo "Host /Users/ path leaked into staged Release binary: $bin_check" >&2
+    exit 1
+  fi
+done
+
+expected_minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$app/Contents/Info.plist")
+for bin_check in "$app/Contents/MacOS/K9k" "$app/Contents/Resources/k9k-core"; do
+  actual_minos=$(otool -l "$bin_check" | awk '/cmd LC_BUILD_VERSION/{in_bv=1; next} in_bv && $1=="minos"{print $2; exit}')
+  if [ "$actual_minos" != "$expected_minos" ]; then
+    echo "LC_BUILD_VERSION minos mismatch for $bin_check: got '${actual_minos:-missing}', expected '$expected_minos'" >&2
+    exit 1
+  fi
+done
 
 # The helper must be in place and binaries stripped before sealing the bundle.
 # Sign with Developer ID and notarize when NOTARIZE=true; otherwise seal ad hoc.

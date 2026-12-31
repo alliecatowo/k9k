@@ -16,6 +16,11 @@ updates:
   directory: /Backend
   schedule:
     interval: weekly
+  # Keep k8s.io/* below 0.38.0 until helm.sh/helm/v3 implements DeleteWithResult (see PR #62).
+  ignore:
+  - dependency-name: "k8s.io/*"
+    versions:
+    - ">= 0.38.0"
   groups:
     minor-and-patch:
       update-types:

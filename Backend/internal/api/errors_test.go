@@ -441,3 +441,25 @@ func TestKubeErrorRedactsSecretsAndPathsInErrorAndWireOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyKubeErrorAvoidsBare401403AndEOFSubstrings(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		err          error
+		wantCategory string
+	}{
+		{"bare port 403", errors.New("connection aborted on port 403"), "kubernetes_error"},
+		{"bare word with eof substring", errors.New("typedef mismatch in geoframe"), "kubernetes_error"},
+		{"real unexpected EOF", errors.New("unexpected EOF"), "unreachable"},
+		{"http 401 phrase", errors.New("proxy returned HTTP 401"), "unauthorized"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			details := classifyKubeError(tc.err)
+			if details.Category != tc.wantCategory {
+				t.Fatalf("category = %q, want %q (err=%v)", details.Category, tc.wantCategory, tc.err)
+			}
+		})
+	}
+}

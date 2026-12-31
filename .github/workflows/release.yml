@@ -33,6 +33,7 @@ jobs:
   version:
     name: Resolve version
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
@@ -62,20 +63,89 @@ jobs:
 
   test:
     name: Go tests
+    needs: version
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
-      - working-directory: Backend
-        run: go test ./...
+      - name: Check formatting
+        run: Scripts/check-go-format.sh
+      - name: Test with race detector
+        working-directory: Backend
+        run: |
+          gopath=$(go env GOPATH)
+          gomodcache=$(go env GOMODCACHE)
+          gocache=$(go env GOCACHE)
+          iso=$(mktemp -d)
+          cleanup() {
+            chmod -R u+w "$iso" 2>/dev/null || true
+            rm -rf "$iso"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir -p "$iso/.config"
+          HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" \
+            GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" \
+            go test -p 2 -race ./...
+      - name: Vet
+        working-directory: Backend
+        run: go vet ./...
+      - name: Generate Go dependency SBOM
+        working-directory: Backend
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir -p ../dist
+          go list -m -json all | ruby -rjson -e '
+            stream = STDIN.read
+            items = []
+            depth = 0
+            start_idx = nil
+            in_str = false
+            escaped = false
+            stream.each_char.with_index do |ch, idx|
+              if in_str
+                if escaped
+                  escaped = false
+                elsif ch == "\\"
+                  escaped = true
+                elsif ch == "\""
+                  in_str = false
+                end
+                next
+              end
+              case ch
+              when "\""
+                in_str = true
+              when "{"
+                start_idx = idx if depth == 0
+                depth += 1
+              when "}"
+                depth -= 1
+                if depth == 0 && start_idx
+                  items << JSON.parse(stream[start_idx..idx])
+                  start_idx = nil
+                end
+              end
+            end
+            puts JSON.pretty_generate(items)
+          ' > "../dist/k9k-${VERSION}-go-sbom.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: go-sbom
+          path: dist/*-go-sbom.json
 
   server:
     name: k9k-core (${{ matrix.goos }}-${{ matrix.goarch }})
     needs: [version, test]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -85,8 +155,8 @@ jobs:
           - { goos: darwin, goarch: arm64 }
           - { goos: darwin, goarch: amd64 }
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
@@ -101,10 +171,10 @@ jobs:
           name="k9k-core-${VERSION}-${GOOS}-${GOARCH}"
           mkdir -p "../dist/${name}"
           go build -trimpath -ldflags "-s -w" -o "../dist/${name}/k9k-core" ./cmd/k9k-core
-          cp ../LICENSE "../dist/${name}/"
+          cp ../LICENSE ../NOTICE.md ../THIRD_PARTY_NOTICES.md "../dist/${name}/"
           tar -C ../dist -czf "../dist/${name}.tar.gz" "${name}"
           rm -rf "../dist/${name}"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: server-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*.tar.gz
@@ -127,8 +197,8 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: Backend/go.mod
           cache-dependency-path: Backend/go.sum
@@ -163,7 +233,13 @@ jobs:
           fi
           keychain="$RUNNER_TEMP/release.keychain-db"
           cert_file="$RUNNER_TEMP/cert.p12"
-          trap 'rm -f "$cert_file"' EXIT
+          cleanup() {
+            rm -f "$cert_file"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           password="$(uuidgen)"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
@@ -171,34 +247,64 @@ jobs:
           (umask 077 && printf '%s' "$DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_file")
           security import "$cert_file" -k "$keychain" -P "$DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain-db
+          # Preserve existing user keychains while placing the release keychain first.
+          existing_keychains=$(security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"[[:space:]]*$//')
+          set -- "$keychain"
+          if [ -n "$existing_keychains" ]; then
+            while IFS= read -r kc; do
+              if [ -n "$kc" ] && [ "$kc" != "$keychain" ]; then
+                set -- "$@" "$kc"
+              fi
+            done <<EOF
+          $existing_keychains
+          EOF
+          fi
+          security list-keychains -d user -s "$@"
+          security default-keychain -s "$keychain"
           rm -f "$cert_file"
           echo "NOTARIZE=true" >> "$GITHUB_ENV"
           echo "notarized=true" >> "$GITHUB_OUTPUT"
+      - name: Run core Swift regression suites
+        run: |
+          Scripts/test-benchmark-history.sh
+          Scripts/test-core-client-policy.sh
+          Scripts/test-namespace-favorites-menu.sh
+          Scripts/test-disposable-quit-cleanup.sh
+          Scripts/test-port-forward-retry.sh
+          Scripts/test-log-stream-reload.sh
+          Scripts/test-wave3-core.sh
+          Scripts/test-wave4-views.sh
+          Scripts/test-wave5-part1.sh
+          Scripts/test-wave5-part2.sh
+          Scripts/check-workspace-geometry.sh
+          Scripts/test-archive-app.sh
       - name: Build, bundle and zip
-        run: Scripts/package-release.sh "${{ needs.version.outputs.version }}" dist
-      - uses: actions/upload-artifact@v7
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: Scripts/package-release.sh "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-app
           path: dist/*.zip
 
   publish:
     name: GitHub Release
-    needs: [version, server, macos-app]
+    needs: [version, test, server, macos-app]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           merge-multiple: true
       - name: Checksums
         working-directory: artifacts
         run: |
-          sha256sum *.zip *.tar.gz > checksums.txt
+          sha256sum *.zip *.tar.gz *.json > checksums.txt
           cat checksums.txt
       - name: Create release
         env:
@@ -219,6 +325,7 @@ jobs:
           esac
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" artifacts/* --clobber
+            gh release edit "$tag" --notes "$notes" --prerelease="$is_prerelease"
           else
             # An existing tag already fixes the commit. Passing --target then gets
             # HTTP 403 if main's workflow files have changed since that commit.
@@ -232,11 +339,13 @@ jobs:
 
   update-homebrew:
     name: Update Homebrew cask
-    needs: [version, publish]
+    needs: [version, macos-app, publish]
+    if: ${{ !contains(needs.version.outputs.version, '-') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: macos-app
           path: artifacts
@@ -244,20 +353,60 @@ jobs:
         env:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           VERSION: ${{ needs.version.outputs.version }}
+          NOTARIZED: ${{ needs.macos-app.outputs.notarized }}
         run: |
           set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_DEPLOY_KEY:-}" ]; then
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY is empty or unset."
+            exit 1
+          fi
           sha="$(sha256sum "artifacts/K9k-${VERSION}-macos-arm64.zip" | cut -d' ' -f1)"
           install -d -m 700 ~/.ssh
           keyfile="$(mktemp)"
-          trap 'rm -f "$keyfile"' EXIT
+          cleanup() {
+            rm -f "$keyfile"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$keyfile"
           chmod 600 "$keyfile"
-          ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i $keyfile -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          # Pin GitHub's published ed25519 SSH host key instead of trusting ssh-keyscan.
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i \"$keyfile\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth 1 git@github.com:alliecatowo/homebrew-tap.git tap
           mkdir -p tap/Casks
+          if [ -f tap/Casks/k9k.rb ]; then
+            current_version=$(ruby -e '
+              text = File.read(ARGV[0])
+              puts Regexp.last_match(1) if text =~ /^\s*version\s+"([^"]+)"/
+            ' tap/Casks/k9k.rb)
+            if [ -n "$current_version" ]; then
+              ruby -e '
+                cur = Gem::Version.new(ARGV[0])
+                nxt = Gem::Version.new(ARGV[1])
+                if nxt < cur
+                  abort("Refusing Homebrew cask downgrade from #{cur} to #{nxt}")
+                end
+              ' "$current_version" "$VERSION"
+            fi
+          fi
           # Render from the template every run so the next release still has tokens to replace.
-          sed -e "s|@VERSION@|${VERSION}|" -e "s|@SHA256@|${sha}|" packaging/homebrew/k9k.rb.tmpl > tap/Casks/k9k.rb
+          # Strip unsigned caveats block when this build is notarized; otherwise remove marker comments.
+          if [ "${NOTARIZED:-false}" = "true" ]; then
+            sed -e '/^# @UNSIGNED_CAVEATS_START@$/,/^# @UNSIGNED_CAVEATS_END@$/d' \
+                -e "s|@VERSION@|${VERSION}|" \
+                -e "s|@SHA256@|${sha}|" \
+                packaging/homebrew/k9k.rb.tmpl > tap/Casks/k9k.rb
+          else
+            sed -e '/^# @UNSIGNED_CAVEATS_START@$/d' \
+                -e '/^# @UNSIGNED_CAVEATS_END@$/d' \
+                -e "s|@VERSION@|${VERSION}|" \
+                -e "s|@SHA256@|${sha}|" \
+                packaging/homebrew/k9k.rb.tmpl > tap/Casks/k9k.rb
+          fi
           cd tap
           if [ -z "$(git status --porcelain)" ]; then
             echo "Tap already up to date."

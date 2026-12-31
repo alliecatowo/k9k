@@ -523,7 +523,7 @@ struct MacOSUIHarnessTests {
         _ = await store.loadEvents(for: restrictedPod)
         await store.openLogs(for: restrictedPod, container: "web", previous: false, timestamps: true, follow: false)
 
-        for section in ResourceInspectorView.InspectorSection.allCases {
+        for section in InspectorSection.allCases {
             verifyOffscreenLayout(
                 ResourceInspectorView(
                     resource: restrictedPod,
@@ -628,7 +628,7 @@ struct MacOSUIHarnessTests {
               let deploysType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
             fatalError("expected pods and deployments")
         }
-        await store.selectResourceType(podsType)
+        store.selectResourceType(podsType)
         await store.loadResources()
         guard let adminPod = store.resources.first(where: { $0.name == "web-0" }) else {
             fatalError("expected admin pod web-0")
@@ -669,7 +669,7 @@ struct MacOSUIHarnessTests {
         store.searchText = ""
 
         // Deployment inspector with RolloutHistorySection + U1/U3 verification
-        await store.selectResourceType(deploysType)
+        store.selectResourceType(deploysType)
         await store.loadResources()
         precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in admin must enable Back")
         precondition(

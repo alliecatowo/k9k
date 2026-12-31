@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import SwiftUI
@@ -10,6 +11,7 @@ import UniformTypeIdentifiers
 struct PodFileTransferView: View {
     @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let resource: ResourceSummary
 
     @State private var controller = PodFileTransferController()
@@ -19,15 +21,23 @@ struct PodFileTransferView: View {
     @State private var localURL: URL?
     @State private var downloadDirectory: URL?
     @State private var importing = false
+    @State private var choosingDownloadDirectory = false
+    @State private var confirmUpload = false
     @State private var access: AccessReview?
 
+    private var liveResource: ResourceSummary {
+        store.resource(for: resource.id) ?? resource
+    }
+
     private var containers: [String] {
-        let spec = resource.raw?.objectValue?["spec"]?.objectValue
-        return (spec?["containers"]?.arrayValue ?? []).compactMap { $0.objectValue?["name"]?.stringValue }
+        let spec = liveResource.raw?.objectValue?["spec"]?.objectValue
+        let regular = (spec?["containers"]?.arrayValue ?? []).compactMap { $0.objectValue?["name"]?.stringValue }
+        let ephemeral = (spec?["ephemeralContainers"]?.arrayValue ?? []).compactMap { $0.objectValue?["name"]?.stringValue }
+        return regular + ephemeral
     }
 
     private var targetSummary: String {
-        "\(resource.namespace ?? "default") / \(resource.name)"
+        "\(liveResource.namespace ?? "default") / \(liveResource.name)"
     }
 
     var body: some View {
@@ -36,13 +46,17 @@ struct PodFileTransferView: View {
                 Image(systemName: "arrow.left.arrow.right.circle.fill")
                     .font(.title2)
                     .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Pod File Transfer").font(.headline)
                     Text("\(targetSummary) · direct tar stream over Kubernetes exec")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
                 Spacer()
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(controller.isWorking)
             }
             .padding()
             Divider()
@@ -54,6 +68,7 @@ struct PodFileTransferView: View {
                         Picker("Container", selection: $selectedContainer) {
                             ForEach(containers, id: \.self) { Text($0).tag($0) }
                         }
+                        .disabled(controller.isWorking)
                     } else {
                         LabeledContent("Container", value: containers.first ?? "Kubernetes default")
                     }
@@ -63,21 +78,21 @@ struct PodFileTransferView: View {
                     LabeledContent("Local item") {
                         HStack {
                             Text(localURL?.lastPathComponent ?? "No file or folder selected")
-                                .lineLimit(1).foregroundStyle(localURL == nil ? .secondary : .primary)
+                                .lineLimit(1)
+                                .foregroundStyle(localURL == nil ? ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast) : .primary)
                             Spacer()
-                            Button("Choose…") { importing = true }.disabled(controller.isWorking)
+                            Button("Choose…") { importing = true }
+                                .disabled(controller.isWorking)
                         }
                     }
                     TextField("Existing remote directory", text: $remoteUploadDirectory)
                         .textFieldStyle(.roundedBorder)
                         .disabled(controller.isWorking)
-                    Text("K9k creates a regular-file/directory tar archive locally and extracts it only into this existing absolute directory. Symlinks, special files, traversal paths, and archives over 1 GiB are refused.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Upload") {
-                        guard let localURL else { return }
-                        Task { await upload(localURL) }
-                    }
-                    .disabled(controller.isWorking || localURL == nil || !canTransfer)
+                    Text("K9k creates a regular-file/directory tar archive locally (mode 0755 for directories, 0644 for files) and extracts it only into this existing absolute directory. Symlinks, special files, traversal paths, and archives over 1 GiB are refused.")
+                        .font(.caption)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                    Button("Upload…") { confirmUpload = true }
+                        .disabled(controller.isWorking || localURL == nil || !canTransfer)
                 }
 
                 Section("Download from Pod") {
@@ -86,14 +101,17 @@ struct PodFileTransferView: View {
                         .disabled(controller.isWorking)
                     LabeledContent("Local folder") {
                         HStack {
-                            Text(downloadDirectory?.path ?? "No destination selected")
-                                .lineLimit(1).foregroundStyle(downloadDirectory == nil ? .secondary : .primary)
+                            Text(downloadDirectory.map { SensitiveMetadataRedactor.redactPath($0.path) } ?? "No destination selected")
+                                .lineLimit(1)
+                                .foregroundStyle(downloadDirectory == nil ? ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast) : .primary)
                             Spacer()
-                            Button("Choose…") { chooseDownloadDirectory() }.disabled(controller.isWorking)
+                            Button("Choose…") { choosingDownloadDirectory = true }
+                                .disabled(controller.isWorking)
                         }
                     }
-                    Text("K9k verifies every returned tar header before extraction and writes only regular files/directories below the folder you chose. Existing destination names are never overwritten.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("K9k verifies every returned tar header before extraction and writes only regular files/directories below the folder you chose. Existing names and symlinks are never overwritten.")
+                        .font(.caption)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                     Button("Download") {
                         guard let downloadDirectory else { return }
                         Task { await download(to: downloadDirectory) }
@@ -106,8 +124,11 @@ struct PodFileTransferView: View {
                         Label("Read-only mode blocks Pod file transfer.", systemImage: "lock.fill")
                             .foregroundStyle(.orange)
                     } else if let access {
-                        Label(access.allowed ? "pods/exec authorized" : (access.reason ?? "pods/exec was not authorized"), systemImage: access.allowed ? "checkmark.shield.fill" : "xmark.shield.fill")
-                            .foregroundStyle(access.allowed ? .green : .red)
+                        Label(
+                            access.allowed ? "pods/exec authorized" : SensitiveMetadataRedactor.redactText(access.reason ?? "pods/exec was not authorized"),
+                            systemImage: access.allowed ? "checkmark.shield.fill" : "xmark.shield.fill"
+                        )
+                        .foregroundStyle(access.allowed ? .green : .red)
                     } else {
                         ProgressView("Checking pods/exec permission…")
                     }
@@ -121,8 +142,9 @@ struct PodFileTransferView: View {
                     if controller.isWorking { ProgressView().controlSize(.small) }
                     Text(controller.errorMessage ?? controller.message ?? "Ready")
                         .font(.caption)
-                        .foregroundStyle(controller.errorMessage == nil ? Color.secondary : Color.red)
-                        .lineLimit(2)
+                        .foregroundStyle(controller.errorMessage == nil ? ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast) : Color.red)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
                     Spacer()
                     if controller.isWorking {
                         Button("Cancel", role: .destructive) { Task { await controller.cancel() } }
@@ -132,36 +154,88 @@ struct PodFileTransferView: View {
             }
         }
         .frame(minWidth: 620, minHeight: 620)
+        .interactiveDismissDisabled(controller.isWorking)
         .onAppear {
             if selectedContainer.isEmpty { selectedContainer = containers.first ?? "" }
         }
-        .task { access = await store.podExecAccess(for: resource) }
+        .onChange(of: containers) { _, updated in
+            if selectedContainer.isEmpty { selectedContainer = updated.first ?? "" }
+        }
+        .task { access = await store.podExecAccess(for: liveResource) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls): localURL = urls.first
-            case .failure(let error): controller.errorMessage = error.localizedDescription
+            case .failure(let error): controller.errorMessage = SensitiveMetadataRedactor.redactText(error.localizedDescription)
             }
         }
-        .onDisappear { Task { await controller.cancel() } }
+        .fileImporter(isPresented: $choosingDownloadDirectory, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls): downloadDirectory = urls.first
+            case .failure(let error): controller.errorMessage = SensitiveMetadataRedactor.redactText(error.localizedDescription)
+            }
+        }
+        .confirmationDialog("Upload to Pod?", isPresented: $confirmUpload, titleVisibility: .visible) {
+            Button("Upload \(localURL?.lastPathComponent ?? "Item")", role: .destructive) {
+                guard let localURL else { return }
+                Task { await upload(localURL) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("K9k will extract “\(localURL?.lastPathComponent ?? "selected item")” into “\(remoteUploadDirectory)” inside \(targetSummary). Matching files inside the container will be overwritten.")
+        }
+        .onDisappear { Task { await controller.shutdown() } }
     }
 
     private var canTransfer: Bool { !store.isReadOnly && access?.allowed == true }
 
     private func upload(_ url: URL) async {
-        await controller.upload(localURL: url, to: remoteUploadDirectory, resource: resource, container: selectedContainer)
+        await controller.upload(localURL: url, to: remoteUploadDirectory, resource: liveResource, container: selectedContainer)
     }
 
     private func download(to directory: URL) async {
-        await controller.download(remotePath: remoteDownloadPath, into: directory, resource: resource, container: selectedContainer)
+        await controller.download(remotePath: remoteDownloadPath, into: directory, resource: liveResource, container: selectedContainer)
+    }
+}
+
+/// Serializes downloaded tar chunk writes off the main actor.
+private actor DownloadArchiveWriter {
+    private let handle: FileHandle
+    private let limit: UInt64
+    private var bytesWritten: UInt64 = 0
+    private var failure: Error?
+
+    init(url: URL, limit: UInt64) throws {
+        self.limit = limit
+        handle = try FileHandle(forWritingTo: url)
     }
 
-    private func chooseDownloadDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Choose Destination"
-        if panel.runModal() == .OK { downloadDirectory = panel.url }
+    func append(_ data: Data) throws {
+        if let failure { throw failure }
+        bytesWritten += UInt64(data.count)
+        guard bytesWritten <= limit else {
+            let error = PodTransferError("The remote archive exceeds K9k’s 1 GiB transfer limit.")
+            failure = error
+            throw error
+        }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+
+    func finish() throws {
+        if let failure {
+            try? handle.close()
+            throw failure
+        }
+        try handle.synchronize()
+        try handle.close()
+    }
+
+    func closeSilently() {
+        try? handle.close()
     }
 }
 
@@ -169,7 +243,7 @@ struct PodFileTransferView: View {
 @Observable
 final class PodFileTransferController {
     private static let chunkSize = 48 * 1024
-    private static let maxArchiveBytes: UInt64 = 1 << 30
+    private static let maxArchiveBytes: UInt64 = FeatureLimits.maxPodTransferBytes
 
     var isWorking = false
     var message: String?
@@ -177,9 +251,9 @@ final class PodFileTransferController {
 
     private let client = CoreClient()
     private var streamID: String?
-    private var downloadHandle: FileHandle?
-    private var downloadURL: URL?
-    private var bytesReceived: UInt64 = 0
+    private var downloadWriter: DownloadArchiveWriter?
+    private var pendingWriteTasks: [Task<Void, Never>] = []
+    private var stderrBuffer = Data()
     private var closeResult: Result<Void, Error>?
     private var closeContinuation: CheckedContinuation<Void, Error>?
 
@@ -190,16 +264,27 @@ final class PodFileTransferController {
     func upload(localURL: URL, to remoteDirectory: String, resource: ResourceSummary, container: String) async {
         await run("Uploading \(localURL.lastPathComponent)…") {
             let destination = try PodTransferPath.directory(remoteDirectory)
-            let archive = try TarArchive.create(from: localURL, maximumBytes: Self.maxArchiveBytes)
+            let maxBytes = FeatureLimits.maxPodTransferBytes
+            let archive = try await Task.detached(priority: .userInitiated) {
+                try TarArchive.create(from: localURL, maximumBytes: maxBytes)
+            }.value
             defer { try? FileManager.default.removeItem(at: archive) }
             try await open(resource: resource, container: container, command: ["tar", "-x", "-f", "-", "-C", destination], stdin: true)
-            let input = try FileHandle(forReadingFrom: archive)
-            defer { try? input.close() }
-            while let bytes = try input.read(upToCount: Self.chunkSize), !bytes.isEmpty {
+            let stream = try activeStreamID()
+            let reader = try await Task.detached(priority: .userInitiated) {
+                try FileHandle(forReadingFrom: archive)
+            }.value
+            defer { try? reader.close() }
+            let chunkSize = Self.chunkSize
+            while true {
                 try Task.checkCancellation()
-                try await sendStdin(bytes)
+                let chunk: Data? = try await Task.detached(priority: .userInitiated) {
+                    try reader.read(upToCount: chunkSize)
+                }.value
+                guard let bytes = chunk, !bytes.isEmpty else { break }
+                try await sendStdin(bytes, streamID: stream)
             }
-            _ = try await client.request("exec.stdin.close", parameters: .object(["streamID": .string(try activeStreamID())]))
+            _ = try await client.request("exec.stdin.close", parameters: .object(["streamID": .string(stream)]))
             try await waitForClose()
             message = "Uploaded \(localURL.lastPathComponent) to \(destination)."
         }
@@ -208,14 +293,15 @@ final class PodFileTransferController {
     /// The helper queues a bounded number of stdin chunks and answers
     /// `input_backpressure` when the pod is not draining fast enough. That is a
     /// signal to slow down, not a failure, so wait and resend the same chunk.
-    private func sendStdin(_ bytes: Data) async throws {
+    private func sendStdin(_ bytes: Data, streamID: String) async throws {
         let encoded = bytes.base64EncodedString()
         var delayMilliseconds: UInt64 = 20
         let deadline = ContinuousClock.now + .seconds(120)
         while true {
             do {
                 _ = try await client.request("exec.stdin", parameters: .object([
-                    "streamID": .string(try activeStreamID()), "dataBase64": .string(encoded)
+                    "streamID": .string(streamID),
+                    "dataBase64": .string(encoded),
                 ]))
                 return
             } catch let error as CoreError where error.code == "input_backpressure" {
@@ -232,31 +318,61 @@ final class PodFileTransferController {
     func download(remotePath: String, into localDirectory: URL, resource: ResourceSummary, container: String) async {
         await run("Downloading…") {
             let source = try PodTransferPath.item(remotePath)
+            let scoped = localDirectory.startAccessingSecurityScopedResource()
+            defer { if scoped { localDirectory.stopAccessingSecurityScopedResource() } }
             guard FileManager.default.fileExists(atPath: localDirectory.path) else {
                 throw PodTransferError("The selected local destination no longer exists.")
             }
             let archive = FileManager.default.temporaryDirectory.appendingPathComponent("k9k-download-\(UUID().uuidString).tar")
-            FileManager.default.createFile(atPath: archive.path, contents: nil)
-            let output = try FileHandle(forWritingTo: archive)
-            downloadHandle = output
-            downloadURL = archive
-            bytesReceived = 0
+            guard FileManager.default.createFile(
+                atPath: archive.path,
+                contents: nil,
+                attributes: [.posixPermissions: NSNumber(value: 0o600)]
+            ) else {
+                throw PodTransferError("K9k could not create a secure temporary download archive.")
+            }
+            let writer = try DownloadArchiveWriter(url: archive, limit: Self.maxArchiveBytes)
+            downloadWriter = writer
+            pendingWriteTasks = []
             defer {
-                try? output.close()
-                downloadHandle = nil
-                downloadURL = nil
+                downloadWriter = nil
+                pendingWriteTasks.removeAll()
                 try? FileManager.default.removeItem(at: archive)
             }
-            try await open(resource: resource, container: container, command: ["tar", "-c", "-f", "-", "-C", source.parent, source.leaf], stdin: false)
-            try await waitForClose()
-            try TarArchive.extract(archive, into: localDirectory, expectedTopLevel: source.leaf, maximumBytes: Self.maxArchiveBytes)
-            message = "Downloaded \(source.leaf) into \(localDirectory.path)."
+            do {
+                try await open(
+                    resource: resource,
+                    container: container,
+                    command: ["tar", "-c", "-f", "-", "-C", source.parent, "--", source.leaf],
+                    stdin: false
+                )
+                try await waitForClose()
+                for task in pendingWriteTasks { await task.value }
+                try await writer.finish()
+            } catch {
+                for task in pendingWriteTasks { await task.value }
+                await writer.closeSilently()
+                throw error
+            }
+            let maxBytes = FeatureLimits.maxPodTransferBytes
+            try await Task.detached(priority: .userInitiated) {
+                try TarArchive.extract(archive, into: localDirectory, expectedTopLevel: source.leaf, maximumBytes: maxBytes)
+            }.value
+            message = "Downloaded \(source.leaf) into \(SensitiveMetadataRedactor.redactPath(localDirectory.path))."
         }
     }
 
     func cancel() async {
-        guard let streamID else { return }
-        await client.cancel(streamID: streamID)
+        let active = streamID
+        finish(.failure(CancellationError()))
+        if let active {
+            await client.cancel(streamID: active)
+        }
+    }
+
+    func shutdown() async {
+        await cancel()
+        client.stop()
     }
 
     private func run(_ startingMessage: String, operation: () async throws -> Void) async {
@@ -264,11 +380,13 @@ final class PodFileTransferController {
         isWorking = true
         message = startingMessage
         errorMessage = nil
+        stderrBuffer = Data()
         defer {
             isWorking = false
             streamID = nil
             closeResult = nil
             closeContinuation = nil
+            stderrBuffer = Data()
         }
         do {
             try await operation()
@@ -277,18 +395,25 @@ final class PodFileTransferController {
             message = "Transfer cancelled."
         } catch {
             await cancel()
-            errorMessage = error.localizedDescription
+            errorMessage = SensitiveMetadataRedactor.redactText(error.localizedDescription)
         }
     }
 
     private func open(resource: ResourceSummary, container: String, command: [String], stdin: Bool) async throws {
-        guard resource.kind == "Pod", let namespace = resource.namespace else { throw PodTransferError("A namespaced Pod is required.") }
+        guard resource.kind == "Pod", let namespace = resource.namespace else {
+            throw PodTransferError("A namespaced Pod is required.")
+        }
         let id = UUID().uuidString
         streamID = id
         closeResult = nil
+        stderrBuffer = Data()
         var parameters: [String: JSONValue] = [
-            "streamID": .string(id), "namespace": .string(namespace), "pod": .string(resource.name),
-            "command": .array(command.map(JSONValue.string)), "tty": .bool(false), "stdin": .bool(stdin)
+            "streamID": .string(id),
+            "namespace": .string(namespace),
+            "pod": .string(resource.name),
+            "command": .array(command.map(JSONValue.string)),
+            "tty": .bool(false),
+            "stdin": .bool(stdin),
         ]
         if !container.isEmpty { parameters["container"] = .string(container) }
         _ = try await client.request("exec.open", parameters: .object(parameters))
@@ -301,7 +426,19 @@ final class PodFileTransferController {
 
     private func waitForClose() async throws {
         if let closeResult { return try closeResult.get() }
-        try await withCheckedThrowingContinuation { continuation in closeContinuation = continuation }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let closeResult {
+                    continuation.resume(with: closeResult)
+                } else {
+                    closeContinuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                await self?.cancel()
+            }
+        }
     }
 
     private func receive(_ event: CoreEnvelope) {
@@ -309,23 +446,47 @@ final class PodFileTransferController {
         switch event.type {
         case "exec.stdout":
             guard let encoded = event.result?.objectValue?["dataBase64"]?.stringValue,
-                  let bytes = Data(base64Encoded: encoded), let output = downloadHandle else { return }
-            bytesReceived += UInt64(bytes.count)
-            if bytesReceived > Self.maxArchiveBytes {
-                finish(.failure(PodTransferError("The remote archive exceeds K9k’s 1 GiB transfer limit.")))
-                Task { await cancel() }
-                return
+                  let bytes = Data(base64Encoded: encoded),
+                  let writer = downloadWriter else { return }
+            let previous = pendingWriteTasks.last
+            let task = Task { [weak self] in
+                await previous?.value
+                do {
+                    try await writer.append(bytes)
+                } catch {
+                    await MainActor.run {
+                        self?.finish(.failure(error))
+                    }
+                    await self?.cancel()
+                }
             }
-            do { try output.write(contentsOf: bytes) }
-            catch { finish(.failure(error)) }
+            pendingWriteTasks.append(task)
+        case "exec.stderr":
+            guard let encoded = event.result?.objectValue?["dataBase64"]?.stringValue,
+                  let bytes = Data(base64Encoded: encoded) else { return }
+            let remaining = FeatureLimits.maxPodTransferStderrBytes - stderrBuffer.count
+            if remaining > 0 {
+                stderrBuffer.append(bytes.prefix(remaining))
+            }
         case "exec.error":
             let remoteMessage = event.result?.objectValue?["message"]?.stringValue ?? "The remote tar command failed."
-            finish(.failure(PodTransferError(remoteMessage)))
+            finish(.failure(PodTransferError(formattedError(remoteMessage))))
         case "exec.closed":
             let reason = event.result?.objectValue?["reason"]?.stringValue ?? "error"
-            finish(reason == "completed" ? .success(()) : .failure(PodTransferError("Transfer ended: \(reason).")))
-        default: break
+            if reason == "completed" {
+                finish(.success(()))
+            } else {
+                finish(.failure(PodTransferError(formattedError("Transfer ended: \(reason)."))))
+            }
+        default:
+            break
         }
+    }
+
+    private func formattedError(_ base: String) -> String {
+        let stderr = String(decoding: stderrBuffer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stderr.isEmpty else { return base }
+        return "\(base)\n\(SensitiveMetadataRedactor.redactText(stderr))"
     }
 
     private func finish(_ result: Result<Void, Error>) {
@@ -341,19 +502,18 @@ final class PodFileTransferController {
     }
 }
 
-private struct PodTransferError: LocalizedError {
+struct PodTransferError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
 }
 
-private struct PodTransferPath {
+struct PodTransferPath: Sendable {
     let parent: String
     let leaf: String
 
     static func directory(_ input: String) throws -> String {
-        let path = try normalizedAbsolutePath(input)
-        return path
+        try normalizedAbsolutePath(input)
     }
 
     static func item(_ input: String) throws -> PodTransferPath {
@@ -370,9 +530,15 @@ private struct PodTransferPath {
         guard path.utf8.count <= 4096, path.hasPrefix("/"), !path.contains("\0") else {
             throw PodTransferError("Use an absolute remote path shorter than 4097 bytes.")
         }
+        guard !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw PodTransferError("Remote paths may not contain control characters.")
+        }
         let components = path.split(separator: "/", omittingEmptySubsequences: true)
         guard !components.contains(where: { $0 == "." || $0 == ".." }) else {
             throw PodTransferError("Remote paths may not contain . or .. components.")
+        }
+        guard !components.contains(where: { $0.hasPrefix("-") }) else {
+            throw PodTransferError("Remote path components may not start with '-'.")
         }
         return "/" + components.joined(separator: "/")
     }
@@ -382,28 +548,33 @@ private struct PodTransferPath {
 /// archive format is intentional: accepting symlinks, devices, hard links, or
 /// PAX path rewrites would make extraction safety dependent on an untrusted
 /// container. This keeps both sides deterministic and traversal-safe.
-private enum TarArchive {
+enum TarArchive {
     private static let blockSize = 512
 
-    static func create(from root: URL, maximumBytes: UInt64) throws -> URL {
+    nonisolated static func create(from root: URL, maximumBytes: UInt64) throws -> URL {
         let access = root.startAccessingSecurityScopedResource()
         defer { if access { root.stopAccessingSecurityScopedResource() } }
         let name = root.lastPathComponent
         try validateArchivePath(name)
         let archive = FileManager.default.temporaryDirectory.appendingPathComponent("k9k-upload-\(UUID().uuidString).tar")
-        FileManager.default.createFile(atPath: archive.path, contents: nil)
+        guard FileManager.default.createFile(
+            atPath: archive.path,
+            contents: nil,
+            attributes: [.posixPermissions: NSNumber(value: 0o600)]
+        ) else {
+            throw PodTransferError("K9k could not create a secure temporary upload archive.")
+        }
         do {
             let output = try FileHandle(forWritingTo: archive)
             defer { try? output.close() }
             var written: UInt64 = 0
             try append(root, archivePath: name, output: output, written: &written, maximumBytes: maximumBytes)
             try output.write(contentsOf: Data(repeating: 0, count: blockSize * 2))
-            // The payload budget above intentionally counts regular-file
-            // bytes while building. Account for headers and padding as well
-            // before exposing the archive to the exec stream.
             try output.synchronize()
             let archiveBytes = UInt64((try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.uint64Value ?? 0)
-            guard archiveBytes <= maximumBytes else { throw PodTransferError("Local archive exceeds K9k’s 1 GiB transfer limit.") }
+            guard archiveBytes <= maximumBytes else {
+                throw PodTransferError("Local archive exceeds K9k’s 1 GiB transfer limit.")
+            }
             return archive
         } catch {
             try? FileManager.default.removeItem(at: archive)
@@ -411,11 +582,14 @@ private enum TarArchive {
         }
     }
 
-    static func extract(_ archive: URL, into destination: URL, expectedTopLevel: String, maximumBytes: UInt64) throws {
+    nonisolated static func extract(_ archive: URL, into destination: URL, expectedTopLevel: String, maximumBytes: UInt64) throws {
         try validateArchivePath(expectedTopLevel)
         let input = try FileHandle(forReadingFrom: archive)
         defer { try? input.close() }
         let fm = FileManager.default
+        let canonicalDestination = destination.resolvingSymlinksInPath().standardizedFileURL
+        let destPath = canonicalDestination.path
+        let base = destPath == "/" ? "/" : destPath + "/"
         var total: UInt64 = 0
         var count = 0
         var created = Set<String>()
@@ -424,32 +598,60 @@ private enum TarArchive {
             while let header = try readExactly(input, count: blockSize) {
                 if header.allSatisfy({ $0 == 0 }) { break }
                 let entry = try parseHeader(header)
-                let parts = entry.path.split(separator: "/").map(String.init)
-                guard parts.first == expectedTopLevel else { throw PodTransferError("Remote archive contains an unexpected top-level path.") }
-                try validateArchivePath(entry.path)
+                let cleanedPath: String
+                if entry.path == "." || entry.path == "./" {
+                    try skip(input, count: entry.size)
+                    let padding = (UInt64(blockSize) - entry.size % UInt64(blockSize)) % UInt64(blockSize)
+                    try skip(input, count: padding)
+                    continue
+                } else if entry.path.hasPrefix("./") {
+                    cleanedPath = String(entry.path.dropFirst(2))
+                } else {
+                    cleanedPath = entry.path
+                }
+                let parts = cleanedPath.split(separator: "/").map(String.init)
+                guard parts.first == expectedTopLevel else {
+                    throw PodTransferError("Remote archive contains an unexpected top-level path.")
+                }
+                try validateArchivePath(cleanedPath)
                 count += 1
-                guard count <= 10_000 else { throw PodTransferError("Remote archive contains too many entries.") }
+                guard count <= 10_000 else {
+                    throw PodTransferError("Remote archive contains too many entries.")
+                }
                 total += entry.size
-                guard total <= maximumBytes else { throw PodTransferError("The remote archive exceeds K9k’s 1 GiB transfer limit.") }
+                guard total <= maximumBytes else {
+                    throw PodTransferError("The remote archive exceeds K9k’s 1 GiB transfer limit.")
+                }
 
-                let target = destination.appendingPathComponent(entry.path)
+                let target = canonicalDestination.appendingPathComponent(cleanedPath)
                 let targetPath = target.standardizedFileURL.path
-                let base = destination.standardizedFileURL.path + "/"
-                guard targetPath.hasPrefix(base) else { throw PodTransferError("Archive path escapes the selected destination.") }
+                guard targetPath.hasPrefix(base) else {
+                    throw PodTransferError("Archive path escapes the selected destination.")
+                }
                 switch entry.kind {
                 case .directory:
-                    if fm.fileExists(atPath: target.path), !created.contains(target.path) { throw PodTransferError("Download would overwrite \(entry.path).") }
+                    if pathExistsIncludingSymlink(target.path), !created.contains(target.path) {
+                        throw PodTransferError("Download would overwrite \(cleanedPath).")
+                    }
                     try fm.createDirectory(at: target, withIntermediateDirectories: true)
                     created.insert(target.path)
                     if parts.count == 1 { createdRoot = true }
                     try skip(input, count: entry.size)
                 case .file:
                     let parent = target.deletingLastPathComponent()
-                    if !fm.fileExists(atPath: parent.path) { try fm.createDirectory(at: parent, withIntermediateDirectories: true) }
-                    if fm.fileExists(atPath: target.path) { throw PodTransferError("Download would overwrite \(entry.path).") }
-                    guard fm.createFile(atPath: target.path, contents: nil), let output = try? FileHandle(forWritingTo: target) else {
-                        throw PodTransferError("K9k could not create \(entry.path).")
+                    if !pathExistsIncludingSymlink(parent.path) {
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    } else if isSymbolicLink(parent.path) {
+                        throw PodTransferError("Refusing to extract through symlink parent for \(cleanedPath).")
                     }
+                    if pathExistsIncludingSymlink(target.path) {
+                        throw PodTransferError("Download would overwrite \(cleanedPath).")
+                    }
+                    let fd = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+                    guard fd >= 0 else {
+                        throw PodTransferError("K9k could not safely create \(cleanedPath).")
+                    }
+                    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                     defer { try? output.close() }
                     try copy(input, to: output, count: entry.size)
                     created.insert(target.path)
@@ -458,16 +660,33 @@ private enum TarArchive {
                 let padding = (UInt64(blockSize) - entry.size % UInt64(blockSize)) % UInt64(blockSize)
                 try skip(input, count: padding)
             }
-            guard createdRoot else { throw PodTransferError("Remote tar output did not contain the requested path.") }
+            guard createdRoot else {
+                throw PodTransferError("Remote tar output did not contain the requested path.")
+            }
         } catch {
-            if createdRoot { try? fm.removeItem(at: destination.appendingPathComponent(expectedTopLevel)) }
+            if createdRoot {
+                try? fm.removeItem(at: canonicalDestination.appendingPathComponent(expectedTopLevel))
+            }
             throw error
         }
     }
 
-    private static func append(_ url: URL, archivePath: String, output: FileHandle, written: inout UInt64, maximumBytes: UInt64) throws {
+    private nonisolated static func pathExistsIncludingSymlink(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    private nonisolated static func isSymbolicLink(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private nonisolated static func append(_ url: URL, archivePath: String, output: FileHandle, written: inout UInt64, maximumBytes: UInt64) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-        guard values.isSymbolicLink != true else { throw PodTransferError("Local symlinks are not supported for safe Pod transfer: \(url.lastPathComponent)") }
+        guard values.isSymbolicLink != true else {
+            throw PodTransferError("Local symlinks are not supported for safe Pod transfer: \(url.lastPathComponent)")
+        }
         if values.isDirectory == true {
             try writeHeader(path: archivePath + "/", size: 0, directory: true, modified: values.contentModificationDate, to: output)
             for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -476,11 +695,15 @@ private enum TarArchive {
         } else if values.isRegularFile == true {
             let size = UInt64(values.fileSize ?? 0)
             written += size
-            guard written <= maximumBytes else { throw PodTransferError("Local selection exceeds K9k’s 1 GiB transfer limit.") }
+            guard written <= maximumBytes else {
+                throw PodTransferError("Local selection exceeds K9k’s 1 GiB transfer limit.")
+            }
             try writeHeader(path: archivePath, size: size, directory: false, modified: values.contentModificationDate, to: output)
             let input = try FileHandle(forReadingFrom: url)
             defer { try? input.close() }
-            while let data = try input.read(upToCount: 64 * 1024), !data.isEmpty { try output.write(contentsOf: data) }
+            while let data = try input.read(upToCount: 64 * 1024), !data.isEmpty {
+                try output.write(contentsOf: data)
+            }
             let padding = (UInt64(blockSize) - size % UInt64(blockSize)) % UInt64(blockSize)
             if padding > 0 { try output.write(contentsOf: Data(repeating: 0, count: Int(padding))) }
         } else {
@@ -488,15 +711,16 @@ private enum TarArchive {
         }
     }
 
-    private static func writeHeader(path: String, size: UInt64, directory: Bool, modified: Date?, to output: FileHandle) throws {
+    private nonisolated static func writeHeader(path: String, size: UInt64, directory: Bool, modified: Date?, to output: FileHandle) throws {
         var header = Data(repeating: 0, count: blockSize)
         let (name, prefix) = try splitPath(path)
         put(name, in: &header, offset: 0, length: 100)
-        putOctal(0o644, in: &header, offset: 100, length: 8)
+        putOctal(directory ? 0o755 : 0o644, in: &header, offset: 100, length: 8)
         putOctal(0, in: &header, offset: 108, length: 8)
         putOctal(0, in: &header, offset: 116, length: 8)
         putOctal(size, in: &header, offset: 124, length: 12)
-        putOctal(UInt64((modified ?? Date()).timeIntervalSince1970), in: &header, offset: 136, length: 12)
+        let mtime = max(0, (modified ?? Date()).timeIntervalSince1970)
+        putOctal(UInt64(mtime.isFinite ? mtime : 0), in: &header, offset: 136, length: 12)
         for index in 148..<156 { header[index] = 0x20 }
         header[156] = directory ? 53 : 48
         put("ustar", in: &header, offset: 257, length: 6)
@@ -507,7 +731,7 @@ private enum TarArchive {
         try output.write(contentsOf: header)
     }
 
-    private static func parseHeader(_ header: Data) throws -> (path: String, size: UInt64, kind: EntryKind) {
+    private nonisolated static func parseHeader(_ header: Data) throws -> (path: String, size: UInt64, kind: EntryKind) {
         let storedChecksum = try parseOctal(header, offset: 148, length: 8)
         var checksummed = header
         for index in 148..<156 { checksummed[index] = 0x20 }
@@ -520,13 +744,17 @@ private enum TarArchive {
         guard !path.isEmpty else { throw PodTransferError("Remote archive contains an unnamed entry.") }
         let type = header[156]
         let kind: EntryKind
-        switch type { case 0, 48: kind = .file; case 53: kind = .directory; default: throw PodTransferError("Remote archive contains an unsupported link or special file.") }
+        switch type {
+        case 0, 48: kind = .file
+        case 53: kind = .directory
+        default: throw PodTransferError("Remote archive contains an unsupported link or special file.")
+        }
         return (path, try parseOctal(header, offset: 124, length: 12), kind)
     }
 
     private enum EntryKind { case file, directory }
 
-    private static func splitPath(_ path: String) throws -> (String, String) {
+    private nonisolated static func splitPath(_ path: String) throws -> (String, String) {
         let bytes = Array(path.utf8)
         if bytes.count <= 100 { return (path, "") }
         let components = path.split(separator: "/")
@@ -538,58 +766,70 @@ private enum TarArchive {
         throw PodTransferError("A selected filename is too long for the safe tar format.")
     }
 
-    private static func validateArchivePath(_ path: String) throws {
-        guard !path.hasPrefix("/"), !path.contains("\0"), path.utf8.count <= 255 else { throw PodTransferError("Archive path is invalid.") }
+    private nonisolated static func validateArchivePath(_ path: String) throws {
+        guard !path.hasPrefix("/"), !path.contains("\0"), path.utf8.count <= 255 else {
+            throw PodTransferError("Archive path is invalid.")
+        }
         let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard !parts.isEmpty, !parts.contains(where: { $0 == "." || $0 == ".." }) else { throw PodTransferError("Archive path contains traversal.") }
+        guard !parts.isEmpty, !parts.contains(where: { $0 == "." || $0 == ".." }) else {
+            throw PodTransferError("Archive path contains traversal.")
+        }
     }
 
-    private static func put(_ value: String, in data: inout Data, offset: Int, length: Int) {
+    private nonisolated static func put(_ value: String, in data: inout Data, offset: Int, length: Int) {
         for (index, byte) in value.utf8.prefix(length).enumerated() { data[offset + index] = byte }
     }
 
-    private static func putOctal(_ value: UInt64, in data: inout Data, offset: Int, length: Int) {
+    private nonisolated static func putOctal(_ value: UInt64, in data: inout Data, offset: Int, length: Int) {
         let text = String(value, radix: 8)
         let padded = String(repeating: "0", count: max(0, length - 1 - text.count)) + text
         put(padded + "\0", in: &data, offset: offset, length: length)
     }
 
-    private static func readString(_ data: Data, offset: Int, length: Int) -> String {
+    private nonisolated static func readString(_ data: Data, offset: Int, length: Int) -> String {
         let bytes = data[offset..<(offset + length)].prefix { $0 != 0 }
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func parseOctal(_ data: Data, offset: Int, length: Int) throws -> UInt64 {
+    private nonisolated static func parseOctal(_ data: Data, offset: Int, length: Int) throws -> UInt64 {
         let text = String(decoding: data[offset..<(offset + length)].prefix { $0 != 0 && $0 != 32 }, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-        guard let value = UInt64(text.isEmpty ? "0" : text, radix: 8) else { throw PodTransferError("Remote archive has an invalid size.") }
+        guard let value = UInt64(text.isEmpty ? "0" : text, radix: 8) else {
+            throw PodTransferError("Remote archive has an invalid size.")
+        }
         return value
     }
 
-    private static func readExactly(_ handle: FileHandle, count: Int) throws -> Data? {
+    private nonisolated static func readExactly(_ handle: FileHandle, count: Int) throws -> Data? {
         guard let first = try handle.read(upToCount: count), !first.isEmpty else { return nil }
         var data = first
         while data.count < count {
-            guard let next = try handle.read(upToCount: count - data.count), !next.isEmpty else { throw PodTransferError("Remote archive ended unexpectedly.") }
+            guard let next = try handle.read(upToCount: count - data.count), !next.isEmpty else {
+                throw PodTransferError("Remote archive ended unexpectedly.")
+            }
             data.append(next)
         }
         return data
     }
 
-    private static func copy(_ input: FileHandle, to output: FileHandle, count: UInt64) throws {
+    private nonisolated static func copy(_ input: FileHandle, to output: FileHandle, count: UInt64) throws {
         var remaining = count
         while remaining > 0 {
             let length = Int(min(remaining, 64 * 1024))
-            guard let data = try input.read(upToCount: length), !data.isEmpty else { throw PodTransferError("Remote archive ended unexpectedly.") }
+            guard let data = try input.read(upToCount: length), !data.isEmpty else {
+                throw PodTransferError("Remote archive ended unexpectedly.")
+            }
             try output.write(contentsOf: data)
             remaining -= UInt64(data.count)
         }
     }
 
-    private static func skip(_ input: FileHandle, count: UInt64) throws {
+    private nonisolated static func skip(_ input: FileHandle, count: UInt64) throws {
         var remaining = count
         while remaining > 0 {
             let length = Int(min(remaining, 64 * 1024))
-            guard let data = try input.read(upToCount: length), !data.isEmpty else { throw PodTransferError("Remote archive ended unexpectedly.") }
+            guard let data = try input.read(upToCount: length), !data.isEmpty else {
+                throw PodTransferError("Remote archive ended unexpectedly.")
+            }
             remaining -= UInt64(data.count)
         }
     }

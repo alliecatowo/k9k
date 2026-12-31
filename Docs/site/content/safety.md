@@ -17,8 +17,10 @@ K9k is designed so destructive changes, credentials, and preview isolation are e
 <div class="callout warn" role="note" aria-label="Signing and Preview Status">
 <p class="callout-title"><span class="badge warn">Ad-Hoc Local Preview</span> Locally ad-hoc signed only &mdash; not Developer ID signed or notarized</p>
 <p>Preview and release builds of <code>K9k.app</code> are currently <strong>locally ad-hoc signed only</strong> (<code>Signature=adhoc</code> via <code>codesign --sign -</code>, <code>TeamIdentifier=not set</code>), verified with <code>codesign --verify --deep --strict</code>. They are <strong>not</strong> Developer ID signed and <strong>not</strong> notarized until Apple distribution secrets described in <code>Scripts/notarize.sh</code> are configured.</p>
-<p>Neither GitHub Releases nor the <code>alliecatowo/tap/k9k</code> Homebrew cask clears macOS quarantine. Never bypass macOS Gatekeeper or quarantine protections. Build, locally ad-hoc sign, and verify K9k from source on your own Mac following <a href="../getting-started/">Getting started</a>.</p>
+<p>Neither GitHub Releases nor the <code>alliecatowo/tap/k9k</code> Homebrew cask clears macOS quarantine. Never bypass macOS Gatekeeper or quarantine protections.</p>
 </div>
+
+Build, locally ad-hoc sign, and verify K9k from source on your own Mac following [Getting started](@/getting-started.md), or review the full release pipeline in [Signing & notarization](@/signing.md).
 
 ## Disposable-only isolation (`--disposable-only` / `K9K_DISPOSABLE_ONLY=1`)
 
@@ -38,12 +40,12 @@ Both the Swift app (`AppRuntimeConfiguration`, `CoreClient`) and the bundled `k9
 
 Read-only Mode (`--read-only` or `⌥⌘L` / **Cluster → Read-only Mode**) is tracked as an app-wide policy generation in `CoreClient` and replayed via `policy.readOnly` to every primary, secondary, or relaunched `k9k-core` process before its next ordinary request.
 
-- **Blocked before Kubernetes is contacted**: kubeconfig and K9s config writes (`context.update`, `context.rename`, `context.copy`, `context.delete`, `config.write`), all Kubernetes mutations (`resource.patch`, `resource.delete`, `resource.scale`, `manifest.apply*`, `manifest.deleteBatch`, `node.drain`, `pod.debug`, `cronjob.trigger`, `deployment.rollback`, `helm.rollback`, `helm.uninstall`, `helm.upgrade`), and interactive/tunnel transports (`exec.open`, `attach.open`, `portforward.open`) are rejected with `code: "read_only"`.
+- **Blocked before Kubernetes is contacted**: enabling Read-only Mode executes synchronously in `k9k-core` and cancels active `exec`/`attach`/`portforward` sessions. Kubeconfig and K9s config writes (`context.update`, `context.rename`, `context.copy`, `context.delete`, `config.write`), all Kubernetes mutations (`resource.patch`, `resource.delete`, `resource.scale`, `manifest.apply*`, `manifest.deleteBatch`, `node.drain`, `pod.debug`, `cronjob.trigger`, `deployment.rollback`, `helm.rollback`, `helm.uninstall`, `helm.upgrade`, `helm.upgrade.plan`), and interactive/tunnel operations (`exec.open`, `exec.stdin`, `exec.stdin.close`, `exec.resize`, `attach.open`, `portforward.open`) are rejected with `code: "read_only"`.
 - **Intentionally kept available**: read-only inspection, listing, watching, logs, rollout history, `kubeconfig.status`, `kubeconfig.reload`, `context.inspect`, and **in-memory `context.select`** stay enabled so operators can safely inspect clusters, reload kubeconfigs, and recover from broken contexts without disabling Read-only Mode.
 
 ## Parity status
 
-K9k is actively developed and deliberately candid about parity. It covers many high-value K9s workflows today, but it is not yet complete K9s parity. Notable remaining areas include remote/OCI Helm sources and non-Secret storage, Kustomize rendering, truly progressive browsing of very large resource sets, modern live Event streams, and the remainder of K9s's specialised renderers.
+K9k is actively developed and deliberately candid about parity. It covers many high-value K9s workflows today, but it is not yet complete K9s parity. Notable remaining areas include remote/OCI Helm sources and non-Secret storage, Kustomize rendering, multi-container merged Pod logs, the remainder of K9s's specialised renderers, independent per-window `ClusterStore` state, and Developer ID notarization.
 
 - **Host SSH** is an explicit `/usr/bin/ssh -tt` handoff to macOS OpenSSH using a supplied host/alias and existing SSH configuration/agent — K9k stores no credentials and never prompts for a password.
 - **Image scanning** is available only through an explicitly configured local scanner — K9k never downloads, guesses, or auto-runs one.

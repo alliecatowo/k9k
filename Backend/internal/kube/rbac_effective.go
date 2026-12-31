@@ -53,15 +53,15 @@ func (c *Cluster) EffectiveRBAC(ctx context.Context, request api.EffectiveRBACRe
 	}
 	analysis.Truncated = roleBindingTruncated || clusterRoleBindingTruncated
 	if analysis.Truncated {
-		analysis.Warnings = append(analysis.Warnings, fmt.Sprintf("Binding inspection reached the %d-object limit; matching grants beyond that boundary are not shown.", effectiveRBACBindingLimit))
+		analysis.Warnings = append(analysis.Warnings, fmt.Sprintf("Binding inspection reached the %d-object scan limit; matching grants beyond that boundary are not shown.", effectiveRBACBindingLimit))
 	}
 
 	bindings := make([]rbacBindingReference, 0, len(roleBindings)+len(clusterRoleBindings))
 	for _, binding := range roleBindings {
-		bindings = append(bindings, rbacBindingReference{kind: "RoleBinding", namespace: binding.Namespace, name: binding.Name, roleKind: binding.RoleRef.Kind, roleName: binding.RoleRef.Name})
+		bindings = append(bindings, rbacBindingReference{kind: "RoleBinding", namespace: binding.Namespace, name: binding.Name, roleKind: binding.RoleRef.Kind, roleName: binding.RoleRef.Name, roleAPIGroup: binding.RoleRef.APIGroup})
 	}
 	for _, binding := range clusterRoleBindings {
-		bindings = append(bindings, rbacBindingReference{kind: "ClusterRoleBinding", name: binding.Name, roleKind: binding.RoleRef.Kind, roleName: binding.RoleRef.Name})
+		bindings = append(bindings, rbacBindingReference{kind: "ClusterRoleBinding", name: binding.Name, roleKind: binding.RoleRef.Kind, roleName: binding.RoleRef.Name, roleAPIGroup: binding.RoleRef.APIGroup})
 	}
 	sort.Slice(bindings, func(i, j int) bool {
 		return strings.Join([]string{bindings[i].kind, bindings[i].namespace, bindings[i].name}, "\x00") < strings.Join([]string{bindings[j].kind, bindings[j].namespace, bindings[j].name}, "\x00")
@@ -103,7 +103,7 @@ func (c *Cluster) EffectiveRBAC(ctx context.Context, request api.EffectiveRBACRe
 }
 
 type rbacBindingReference struct {
-	kind, namespace, name, roleKind, roleName string
+	kind, namespace, name, roleKind, roleName, roleAPIGroup string
 }
 
 type roleResolution struct {
@@ -113,10 +113,15 @@ type roleResolution struct {
 
 func listMatchingRoleBindings(ctx context.Context, typed kubernetes.Interface, request api.EffectiveRBACRequest) ([]rbacv1.RoleBinding, bool, string) {
 	namespace := request.BindingNamespace
-	if request.SubjectKind == "ServiceAccount" {
-		namespace = request.SubjectNamespace
-	}
 	items, truncated, err := listRoleBindingsBounded(ctx, typed, namespace)
+	fallbackWarning := ""
+	if err != nil && apierrors.IsForbidden(err) && namespace == "" && request.SubjectKind == "ServiceAccount" && request.SubjectNamespace != "" {
+		// Least-privilege users may not list RoleBindings cluster-wide; fall
+		// back cleanly to the ServiceAccount's own namespace with an explicit warning.
+		fallbackWarning = fmt.Sprintf("Permission denied listing RoleBindings across namespaces; showing only RoleBindings in namespace %q (cross-namespace RoleBinding grants are not shown).", request.SubjectNamespace)
+		namespace = request.SubjectNamespace
+		items, truncated, err = listRoleBindingsBounded(ctx, typed, namespace)
+	}
 	if err != nil {
 		detail := redactSensitiveDiagnosticText(err.Error())
 		if apierrors.IsForbidden(err) {
@@ -133,7 +138,7 @@ func listMatchingRoleBindings(ctx context.Context, typed kubernetes.Interface, r
 			result = append(result, item)
 		}
 	}
-	return result, truncated, ""
+	return result, truncated, fallbackWarning
 }
 
 func listMatchingClusterRoleBindings(ctx context.Context, typed kubernetes.Interface, request api.EffectiveRBACRequest) ([]rbacv1.ClusterRoleBinding, bool, string) {
@@ -201,18 +206,33 @@ func listClusterRoleBindingsBounded(ctx context.Context, typed kubernetes.Interf
 }
 
 func bindingMentionsSubject(subjects []rbacv1.Subject, request api.EffectiveRBACRequest, defaultNamespace string) bool {
+	saUserName := ""
+	if request.SubjectKind == "ServiceAccount" && request.SubjectNamespace != "" && request.SubjectName != "" {
+		saUserName = "system:serviceaccount:" + request.SubjectNamespace + ":" + request.SubjectName
+	}
 	for _, subject := range subjects {
+		// Kubernetes also matches ServiceAccounts bound via User: system:serviceaccount:<ns>:<name>.
+		if saUserName != "" && subject.Kind == "User" && subject.Name == saUserName &&
+			(subject.APIGroup == "" || subject.APIGroup == rbacv1.GroupName) {
+			return true
+		}
 		if subject.Kind != request.SubjectKind || subject.Name != request.SubjectName {
 			continue
 		}
-		if request.SubjectKind != "ServiceAccount" {
-			return true
+		if request.SubjectKind == "ServiceAccount" {
+			if subject.APIGroup != "" {
+				continue
+			}
+			namespace := subject.Namespace
+			if namespace == "" {
+				namespace = defaultNamespace
+			}
+			if namespace == request.SubjectNamespace {
+				return true
+			}
+			continue
 		}
-		namespace := subject.Namespace
-		if namespace == "" {
-			namespace = defaultNamespace
-		}
-		if namespace == request.SubjectNamespace {
+		if subject.APIGroup == "" || subject.APIGroup == rbacv1.GroupName {
 			return true
 		}
 	}
@@ -220,6 +240,9 @@ func bindingMentionsSubject(subjects []rbacv1.Subject, request api.EffectiveRBAC
 }
 
 func resolveRBACRole(ctx context.Context, typed kubernetes.Interface, binding rbacBindingReference) roleResolution {
+	if binding.roleAPIGroup != "" && binding.roleAPIGroup != rbacv1.GroupName {
+		return roleResolution{warning: fmt.Sprintf("Unsupported roleRef apiGroup %q; expected %q.", binding.roleAPIGroup, rbacv1.GroupName)}
+	}
 	switch binding.roleKind {
 	case "Role":
 		if binding.namespace == "" {
@@ -263,8 +286,10 @@ func effectiveRBACRules(rules []rbacv1.PolicyRule) []api.EffectiveRBACRule {
 			ResourceNames: cloneSortedStrings(rule.ResourceNames), NonResourceURLs: cloneSortedStrings(rule.NonResourceURLs),
 		})
 	}
-	sort.Slice(result, func(i, j int) bool {
-		return strings.Join(result[i].Verbs, ",")+"\x00"+strings.Join(result[i].APIGroups, ",")+"\x00"+strings.Join(result[i].Resources, ",") < strings.Join(result[j].Verbs, ",")+"\x00"+strings.Join(result[j].APIGroups, ",")+"\x00"+strings.Join(result[j].Resources, ",")
+	sort.SliceStable(result, func(i, j int) bool {
+		leftKey := strings.Join(result[i].Verbs, ",") + "\x00" + strings.Join(result[i].APIGroups, ",") + "\x00" + strings.Join(result[i].Resources, ",") + "\x00" + strings.Join(result[i].ResourceNames, ",") + "\x00" + strings.Join(result[i].NonResourceURLs, ",")
+		rightKey := strings.Join(result[j].Verbs, ",") + "\x00" + strings.Join(result[j].APIGroups, ",") + "\x00" + strings.Join(result[j].Resources, ",") + "\x00" + strings.Join(result[j].ResourceNames, ",") + "\x00" + strings.Join(result[j].NonResourceURLs, ",")
+		return leftKey < rightKey
 	})
 	return result
 }

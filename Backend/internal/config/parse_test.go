@@ -170,4 +170,78 @@ func TestParseJumps(t *testing.T) {
 	if _, err := ParseJumps([]byte("jumps:\n  v1/pods: {}\n")); err == nil {
 		t.Fatal("expected missing target error")
 	}
+	if _, err := ParseJumps([]byte("jumps:\n  \"\":\n    targetGVR: v1/pods\n")); err == nil || !strings.Contains(err.Error(), "source GVR is required") {
+		t.Fatalf("expected source GVR error, got %v", err)
+	}
+}
+
+func TestConfigParsersWave1Regressions(t *testing.T) {
+	// Strict View.Sort() validation
+	for _, spec := range []string{"NAME:sideways", ":asc", "NAME:asc:extra"} {
+		v := View{SortColumn: spec}
+		var sortErr *SortColumnError
+		if _, _, err := v.Sort(); !errors.As(err, &sortErr) {
+			t.Errorf("View.Sort(%q) err = %v, want SortColumnError", spec, err)
+		}
+	}
+	if col, asc, err := (View{SortColumn: " NAME : ASC "}).Sort(); err != nil || col != "NAME" || !asc {
+		t.Errorf("View.Sort(NAME : ASC) = (%q, %v, %v)", col, asc, err)
+	}
+	if _, err := ParseViews([]byte("views:\n  v1/pods:\n    columns: [NAME]\n    sortColumn: NAME:sideways\n")); err == nil {
+		t.Error("expected ParseViews to reject invalid sortColumn")
+	}
+
+	// Duplicate trimmed keys rejected deterministically
+	if _, err := ParseAliases([]byte("aliases:\n  po: v1/pods\n  \" po \": v1/services\n")); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Errorf("expected duplicate alias key error, got %v", err)
+	}
+
+	// Empty hotkey fields rejected
+	if _, err := ParseHotkeys([]byte("hotKeys:\n  bad:\n    shortcut: shift-0\n    command: pods\n")); err == nil {
+		t.Error("expected missing shortCut error for lowercase shortcut key")
+	}
+
+	// Multi-plugin file with plugin named "pipes" must not be treated as single-plugin
+	plugins, err := ParsePlugins([]byte(`pipes:
+  shortCut: p
+  description: Pipes plugin
+  scopes: [po]
+  command: kubectl
+  args: [--dry-run, true]
+  inputs:
+    - name: msg
+`), "multi.yaml")
+	if err != nil {
+		t.Fatalf("multi-plugin named pipes failed: %v", err)
+	}
+	p, ok := plugins["pipes"]
+	if !ok || !p.HasInputs || !p.ShouldConfirm() || strings.Join(p.Args, ",") != "--dry-run,true" {
+		t.Fatalf("unexpected pipes plugin: %#v", plugins)
+	}
+
+	// Empty scopes rejected
+	if _, err := ParsePlugins([]byte(`plugins:
+  bad:
+    shortCut: b
+    description: Bad
+    scopes: []
+    command: echo
+`), "plugins.yaml"); err == nil {
+		t.Error("expected empty scopes error")
+	}
+
+	// YAML alias and merge key support
+	merged, err := ParsePlugins([]byte(`plugins:
+  base: &base
+    shortCut: b
+    description: Base
+    scopes: [po]
+    command: echo
+  derived:
+    <<: *base
+    shortCut: d
+`), "plugins.yaml")
+	if err != nil || merged["derived"].Command != "echo" || merged["derived"].Shortcut != "d" {
+		t.Fatalf("YAML merge failed: %#v, err=%v", merged, err)
+	}
 }

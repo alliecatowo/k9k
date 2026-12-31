@@ -24,24 +24,28 @@ type Hotkey struct {
 // remains a pointer because K9s distinguishes an omitted confirm value from
 // an explicit false value.
 type Plugin struct {
-	Name        string   `json:"name"`
-	Scopes      []string `json:"scopes"`
-	Shortcut    string   `json:"shortcut"`
-	Override    bool     `json:"override"`
-	Description string   `json:"description"`
-	Command     string   `json:"command"`
-	Args        []string `json:"args"`
-	Background  bool     `json:"background"`
-	Confirm     *bool    `json:"confirm,omitempty"`
-	Dangerous   bool     `json:"dangerous"`
+	Name            string   `json:"name"`
+	Scopes          []string `json:"scopes"`
+	Shortcut        string   `json:"shortcut"`
+	Override        bool     `json:"override"`
+	Description     string   `json:"description"`
+	Command         string   `json:"command"`
+	Args            []string `json:"args"`
+	Background      bool     `json:"background"`
+	OverwriteOutput bool     `json:"overwriteOutput,omitempty"`
+	Confirm         *bool    `json:"confirm,omitempty"`
+	Dangerous       bool     `json:"dangerous"`
+	HasInputs       bool     `json:"hasInputs,omitempty"`
+	HasPipes        bool     `json:"hasPipes,omitempty"`
 }
 
-// ShouldConfirm mirrors K9s' behaviour for the supported plugin subset. K9s
-// only defaults confirmation to true when input controls are configured;
-// K9k's focused parser does not expose those controls, so an omitted value is
-// false.
+// ShouldConfirm mirrors K9s' behaviour: explicit confirm values win; when
+// omitted, confirmation defaults to true if input controls are configured.
 func (p Plugin) ShouldConfirm() bool {
-	return p.Confirm != nil && *p.Confirm
+	if p.Confirm != nil {
+		return *p.Confirm
+	}
+	return p.HasInputs
 }
 
 // AppliesTo reports K9s scope eligibility. A scope of "all" applies to every
@@ -79,19 +83,28 @@ type Jump struct {
 	TargetNamespace string `json:"targetNamespace"`
 }
 
-// HasColumns reports whether the view overrides visible columns.
-func (v View) HasColumns() bool { return len(v.Columns) != 0 }
-
 // Sort parses K9s' sortColumn syntax: column-name:asc or column-name:desc.
-// It intentionally reports an error only when a caller asks to use a malformed
-// sort spec, matching K9s' lazy validation.
+// Whitespace around the separator is trimmed and direction matching is
+// case-insensitive.
 func (v View) Sort() (column string, ascending bool, err error) {
-	if v.SortColumn == "" {
+	if strings.TrimSpace(v.SortColumn) == "" {
 		return "", false, ErrNoSortColumn
 	}
-	parts := strings.Split(v.SortColumn, ":")
-	if len(parts) < 2 {
+	col, dir, found := strings.Cut(v.SortColumn, ":")
+	if !found || strings.Contains(dir, ":") {
 		return "", false, &SortColumnError{Value: v.SortColumn}
 	}
-	return parts[0], parts[1] == "asc", nil
+	col = strings.TrimSpace(col)
+	dir = strings.ToLower(strings.TrimSpace(dir))
+	if col == "" {
+		return "", false, &SortColumnError{Value: v.SortColumn}
+	}
+	switch dir {
+	case "asc":
+		return col, true, nil
+	case "desc":
+		return col, false, nil
+	default:
+		return "", false, &SortColumnError{Value: v.SortColumn}
+	}
 }

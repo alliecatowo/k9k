@@ -39,7 +39,7 @@ func TestHelmHistoryFiltersSortsAndBoundsStorageMetadata(t *testing.T) {
 	}
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	if len(client.lists) != 1 || client.lists[0].namespace != "demo" || client.lists[0].selector != "owner=helm" {
+	if len(client.lists) != 1 || client.lists[0].namespace != "demo" || client.lists[0].selector != "owner=helm,name=web" {
 		t.Fatalf("history list call = %#v", client.lists)
 	}
 }
@@ -370,8 +370,58 @@ func helmStorageSecret(t *testing.T, namespace, release string, revision int, pa
 	helmEnvelope := base64.StdEncoding.EncodeToString(compressed.Bytes())
 	secretData := base64.StdEncoding.EncodeToString([]byte(helmEnvelope))
 	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1", "kind": "Secret",
+		"apiVersion": "v1", "kind": "Secret", "type": "helm.sh/release.v1",
 		"metadata": map[string]any{"name": "sh.helm.release.v1." + release + ".v" + strconv.Itoa(revision), "namespace": namespace, "labels": map[string]any{"owner": "helm", "name": release, "version": strconv.Itoa(revision), "status": "deployed"}},
 		"data":     map[string]any{"release": secretData},
 	}}
+}
+
+func TestHelmInspectRejectsWrongSecretTypeAndPayloadVersionMismatch(t *testing.T) {
+	wrongType := helmStorageSecret(t, "demo", "web", 1, map[string]any{
+		"name": "web", "namespace": "demo", "version": 1,
+		"chart": map[string]any{"metadata": map[string]any{"name": "web-chart", "version": "1.0.0"}},
+	})
+	wrongType.Object["type"] = "Opaque"
+	if _, err := NewServer(&fakeCluster{object: wrongType}, nil, nil).helmInspect(context.Background(), HelmReleaseInspectionRequest{Namespace: "demo", Release: "web", StorageName: wrongType.GetName(), Revision: 1}); err == nil || !strings.Contains(err.Error(), "helm.sh/release.v1") {
+		t.Fatalf("expected wrong secret type rejection, got %v", err)
+	}
+
+	mismatch := helmStorageSecret(t, "demo", "web", 2, map[string]any{
+		"name": "web", "namespace": "demo", "version": 99,
+		"chart": map[string]any{"metadata": map[string]any{"name": "web-chart", "version": "1.0.0"}},
+	})
+	if _, err := NewServer(&fakeCluster{object: mismatch}, nil, nil).helmInspect(context.Background(), HelmReleaseInspectionRequest{Namespace: "demo", Release: "web", StorageName: mismatch.GetName(), Revision: 2}); err == nil || !strings.Contains(err.Error(), "payload identity") {
+		t.Fatalf("expected payload version mismatch rejection, got %v", err)
+	}
+}
+
+func TestHelmRepositoryInspectionRejectsQueryAndFragment(t *testing.T) {
+	inspection, err := inspectHelmRepositoryConfig(`repositories:
+  - name: query
+    url: https://charts.example.invalid/stable?token=secret
+  - name: frag
+    url: https://charts.example.invalid/stable#section
+  - name: ok
+    url: https://charts.example.invalid/stable
+`)
+	if err != nil {
+		t.Fatalf("inspectHelmRepositoryConfig() error = %v", err)
+	}
+	if len(inspection.Repositories) != 1 || inspection.Repositories[0].Name != "ok" {
+		t.Fatalf("repositories = %#v, want only ok", inspection.Repositories)
+	}
+	if len(inspection.Warnings) != 2 {
+		t.Fatalf("warnings = %#v, want 2", inspection.Warnings)
+	}
+}
+
+func TestHelmUpgradeDigestBindsContextAndLengthPrefixes(t *testing.T) {
+	req1 := HelmUpgradeRequest{Namespace: "demo", Release: "web", ExpectedStorageName: "s1", ExpectedRevision: 1, ValuesMode: "reset", ValuesYAML: "a: 1"}
+	req2 := HelmUpgradeRequest{Namespace: "de", Release: "moweb", ExpectedStorageName: "s1", ExpectedRevision: 1, ValuesMode: "reset", ValuesYAML: "a: 1"}
+	if helmUpgradeDigest("ctx-a", req1, []byte("arch")) == helmUpgradeDigest("ctx-b", req1, []byte("arch")) {
+		t.Fatal("helmUpgradeDigest must differ across contexts")
+	}
+	if helmUpgradeDigest("ctx-a", req1, []byte("arch")) == helmUpgradeDigest("ctx-a", req2, []byte("arch")) {
+		t.Fatal("helmUpgradeDigest must be length-prefixed against boundary shifts")
+	}
 }

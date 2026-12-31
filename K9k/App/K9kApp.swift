@@ -1,31 +1,30 @@
-import SwiftUI
 import AppKit
+import Darwin
+import SwiftUI
 
 @main
 struct K9kApp: App {
-    // The browser, operational sidebar, and inspector all carry information
-    // that should stay readable at once. The AppKit configurator treats this
-    // as a preferred minimum when the current display can accommodate it and
-    // yields to the visible frame on compact or newly attached displays.
     private static let preferredWorkspaceSize = NSSize(
         width: WorkspaceGeometry.minimumWindowSize.width,
         height: WorkspaceGeometry.minimumWindowSize.height
     )
 
     @State private var store = ClusterStore()
-    @State private var commandRouter = WorkspaceCommandRouter()
+
+    init() {
+        signal(SIGPIPE, SIG_IGN)
+    }
 
     var body: some Scene {
         WindowGroup("K9k", id: "workspace") {
-            K9kRootView()
-                .environment(store)
-                .environment(commandRouter)
-                .defaultAppStorage(store.preferencesStore)
-                .background(WindowSizeConfigurator(preferredMinimumSize: Self.preferredWorkspaceSize))
+            WorkspaceWindowRoot(
+                store: store,
+                preferredMinimumSize: Self.preferredWorkspaceSize
+            )
         }
-        .defaultSize(width: WorkspaceGeometry.defaultWindowWidth, height: 800)
+        .defaultSize(width: WorkspaceGeometry.defaultWindowWidth, height: WorkspaceGeometry.defaultWindowHeight)
         .commands {
-            K9kWorkspaceCommands(store: store, commandRouter: commandRouter)
+            K9kWorkspaceCommands(store: store)
         }
 
         Settings {
@@ -36,11 +35,33 @@ struct K9kApp: App {
     }
 }
 
+/// Gives each window its own `WorkspaceCommandRouter` registered via
+/// `focusedSceneValue` so menu shortcuts always target the focused key window.
+private struct WorkspaceWindowRoot: View {
+    let store: ClusterStore
+    let preferredMinimumSize: NSSize
+    @State private var commandRouter = WorkspaceCommandRouter()
+
+    var body: some View {
+        K9kRootView()
+            .environment(store)
+            .environment(commandRouter)
+            .focusedSceneValue(\.workspaceCommandRouter, commandRouter)
+            .defaultAppStorage(store.preferencesStore)
+            .background(
+                WindowSizeConfigurator(
+                    preferredMinimumSize: preferredMinimumSize,
+                    isDisposableOnly: store.runtimeConfiguration.isDisposableOnly
+                )
+            )
+    }
+}
+
 @MainActor
 private struct K9kWorkspaceCommands: Commands {
     @Environment(\.openWindow) private var openWindow
+    @FocusedValue(\.workspaceCommandRouter) private var focusedRouter
     let store: ClusterStore
-    let commandRouter: WorkspaceCommandRouter
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -73,18 +94,18 @@ private struct K9kWorkspaceCommands: Commands {
             .disabled(store.contexts.isEmpty || store.isSelectingContext)
 
             Button("Manage Contexts…") {
-                commandRouter.send(.openContextManager)
+                focusedRouter?.send(.openContextManager)
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .disabled(store.contexts.isEmpty)
+            .disabled(focusedRouter == nil || store.contexts.isEmpty)
 
             Divider()
 
             Button("Choose Kubeconfig…") {
-                commandRouter.send(.chooseKubeconfig)
+                focusedRouter?.send(.chooseKubeconfig)
             }
             .keyboardShortcut("o", modifiers: [.command, .shift])
-            .disabled(store.isLoading || store.isSelectingContext)
+            .disabled(focusedRouter == nil || store.isLoading || store.isSelectingContext)
 
             Button("Reload Kubeconfig") {
                 Task { await store.reloadKubeconfig() }
@@ -95,10 +116,10 @@ private struct K9kWorkspaceCommands: Commands {
             Divider()
 
             Button("Enter Namespace…") {
-                commandRouter.send(.openCustomNamespace)
+                focusedRouter?.send(.openCustomNamespace)
             }
             .keyboardShortcut("n", modifiers: [.command, .option])
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Button("Reload Namespaces") {
                 Task { await store.loadNamespaces() }
@@ -114,74 +135,79 @@ private struct K9kWorkspaceCommands: Commands {
             .keyboardShortcut("l", modifiers: [.command, .option])
 
             Button("Check Access…") {
-                commandRouter.send(.openAccessCheck)
+                focusedRouter?.send(.openAccessCheck)
             }
             .keyboardShortcut("a", modifiers: [.command, .shift])
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
         }
 
         CommandMenu("Navigate") {
             Button("Open Command Palette…") {
-                commandRouter.send(.openCommandPalette)
+                focusedRouter?.send(.openCommandPalette)
             }
             .keyboardShortcut("k", modifiers: .command)
+            .disabled(focusedRouter == nil)
 
             Button("Refresh") {
-                commandRouter.send(.refresh)
+                focusedRouter?.requestRefresh()
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(store.isLoading || store.isSelectingContext)
+            .disabled(focusedRouter == nil || store.isLoading || store.isSelectingContext)
 
-            Button(commandRouter.filterMenuTitle) {
-                commandRouter.requestFilterFocus()
+            Button(focusedRouter?.filterMenuTitle ?? "Filter Resources") {
+                focusedRouter?.requestFilterFocus()
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(!store.connectionState.isConnected)
+            .accessibilityLabel(focusedRouter?.filterAccessibilityLabel ?? "Filter resources")
+            .accessibilityHint(focusedRouter?.filterAccessibilityHint ?? "Focuses the resource table filter field")
+            .accessibilityIdentifier(focusedRouter?.filterAccessibilityIdentifier ?? "command.filterResources")
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Button("Kubernetes Selectors…") {
-                commandRouter.send(.openSelectors)
+                focusedRouter?.send(.openSelectors)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Divider()
 
             Button("Toggle Inspector") {
-                commandRouter.send(.toggleInspector)
+                focusedRouter?.send(.toggleInspector)
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(focusedRouter == nil)
 
             Button("Inspector: Overview") {
-                commandRouter.send(.selectInspectorSection(.overview))
+                focusedRouter?.send(.selectInspectorSection(.overview))
             }
             .keyboardShortcut("1", modifiers: .command)
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Button("Inspector: Events") {
-                commandRouter.send(.selectInspectorSection(.events))
+                focusedRouter?.send(.selectInspectorSection(.events))
             }
             .keyboardShortcut("2", modifiers: .command)
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Button("Inspector: Raw JSON") {
-                commandRouter.send(.selectInspectorSection(.raw))
+                focusedRouter?.send(.selectInspectorSection(.raw))
             }
             .keyboardShortcut("3", modifiers: .command)
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Button("Inspector: Metadata") {
-                commandRouter.send(.selectInspectorSection(.metadata))
+                focusedRouter?.send(.selectInspectorSection(.metadata))
             }
             .keyboardShortcut("4", modifiers: .command)
-            .disabled(!store.connectionState.isConnected)
+            .disabled(focusedRouter == nil || !store.connectionState.isConnected)
 
             Divider()
 
             Button("View Pod Logs") {
-                commandRouter.send(.openLogs)
+                focusedRouter?.send(.openLogs)
             }
             .keyboardShortcut("l", modifiers: .command)
-            .disabled(!store.isSelectedResourcePod)
+            .disabled(focusedRouter == nil || !store.isSelectedResourcePod)
 
             Divider()
 
@@ -200,9 +226,10 @@ private struct K9kWorkspaceCommands: Commands {
 
         CommandGroup(replacing: .help) {
             Button("K9k Keyboard & Navigation Help") {
-                commandRouter.send(.openNavigationHelp)
+                focusedRouter?.send(.openNavigationHelp)
             }
             .keyboardShortcut("?", modifiers: .command)
+            .disabled(focusedRouter == nil)
         }
     }
 }

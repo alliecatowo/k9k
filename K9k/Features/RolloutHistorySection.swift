@@ -4,14 +4,29 @@ import SwiftUI
 /// context-synchronized helper. It is intentionally metadata-only: the helper
 /// never transfers historical PodTemplates, and the only mutation path reuses
 /// the existing UID-checked inactive ReplicaSet rollback operation.
+private struct RolloutRevisionInspectionTarget: Identifiable {
+    let history: RolloutHistory
+    let revision: RolloutRevision
+    let changeCause: String?
+    let restartedAt: String?
+    var id: String { "\(history.workloadKind)|\(history.namespace)|\(history.workloadName)|\(revision.id)" }
+}
+
 struct RolloutHistorySection: View {
     @Environment(ClusterStore.self) private var store
     @Environment(WorkspaceCommandRouter.self) private var commandRouter: WorkspaceCommandRouter?
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     let resource: ResourceSummary
     let type: ResourceType
 
-    @State private var selectedRevision: RolloutRevision?
+    @State private var inspectionTarget: RolloutRevisionInspectionTarget?
     @State private var contextManagerPresented = false
+
+    private var secondaryTextColor: Color {
+        ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
+    }
 
     private var liveResource: ResourceSummary {
         store.resource(for: resource.id) ?? resource
@@ -30,7 +45,10 @@ struct RolloutHistorySection: View {
     }
 
     private var workloadMetadata: RolloutWorkloadMetadata {
-        RolloutWorkloadMetadata.extract(from: liveResource)
+        if let history, liveResource.kind != history.workloadKind {
+            return RolloutWorkloadMetadata(changeCause: nil, restartedAt: nil, strategySummary: nil)
+        }
+        return RolloutWorkloadMetadata.extract(from: liveResource)
     }
 
     var body: some View {
@@ -67,6 +85,7 @@ struct RolloutHistorySection: View {
                         Task { await store.loadRolloutHistory(for: liveResource, type: type) }
                     }
                     .disabled(isLoading)
+                    .accessibilityIdentifier("rolloutHistory.refreshButton")
                     if isLoading {
                         ProgressView().controlSize(.small)
                     }
@@ -76,30 +95,28 @@ struct RolloutHistorySection: View {
             } else {
                 Text("Inspect bounded revision metadata for \(liveResource.name) without transferring historical Pod templates.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Load Revision History") {
                     Task { await store.loadRolloutHistory(for: liveResource, type: type) }
                 }
                 .accessibilityHint("Loads bounded Kubernetes revision metadata for the active context")
+                .accessibilityIdentifier("rolloutHistory.loadButton")
             }
         }
-        .sheet(item: $selectedRevision) { revision in
-            if let history {
-                let isCurrent = isCurrentRevision(revision, in: history)
-                RolloutRevisionInspectionView(
-                    history: history,
-                    revision: revision,
-                    changeCause: isCurrent ? workloadMetadata.changeCause : nil,
-                    restartedAt: isCurrent ? workloadMetadata.restartedAt : nil
-                )
-            }
+        .sheet(item: $inspectionTarget) { target in
+            RolloutRevisionInspectionView(
+                history: target.history,
+                revision: target.revision,
+                changeCause: target.changeCause,
+                restartedAt: target.restartedAt
+            )
         }
         .sheet(isPresented: $contextManagerPresented) {
             KubeconfigContextManagerView(isPresented: $contextManagerPresented)
         }
-        .onChange(of: resource.id) { _, _ in selectedRevision = nil }
-        .onChange(of: store.selectedContext?.id) { _, _ in selectedRevision = nil }
+        .onChange(of: resource.id) { _, _ in inspectionTarget = nil }
+        .onChange(of: store.contextSessionGeneration) { _, _ in inspectionTarget = nil }
     }
 
     @ViewBuilder
@@ -116,7 +133,7 @@ struct RolloutHistorySection: View {
             if let summary = workloadMetadata.strategySummary {
                 Text(summary)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -183,7 +200,7 @@ struct RolloutHistorySection: View {
             if let strategySummary = workloadMetadata.strategySummary {
                 Text(strategySummary)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(secondaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -207,20 +224,20 @@ struct RolloutHistorySection: View {
                     revision,
                     in: history,
                     isFirst: index == 0,
-                    isLast: false
+                    isLast: index == activeEntries.count - 1
                 )
             }
 
             Text("Previous Revisions")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryTextColor)
                 .textCase(.uppercase)
                 .padding(.top, 4)
             ForEach(Array(previousEntries.enumerated()), id: \.element.id) { index, revision in
                 revisionTimelineRow(
                     revision,
                     in: history,
-                    isFirst: false,
+                    isFirst: index == 0,
                     isLast: index == previousEntries.count - 1
                 )
             }
@@ -248,7 +265,22 @@ struct RolloutHistorySection: View {
         let revisionTitle = revision.revision?.isEmpty == false ? "Revision \(revision.revision!)" : revision.name
         let metadataLine = revisionMetadataSummary(revision, in: history)
 
-        return Button { selectedRevision = revision } label: {
+        return Button {
+            let isCurrent = isCurrentRevision(revision, in: history)
+            let meta = liveResource.kind == history.workloadKind ? workloadMetadata : RolloutWorkloadMetadata(changeCause: nil, restartedAt: nil, strategySummary: nil)
+            let target = RolloutRevisionInspectionTarget(
+                history: history,
+                revision: revision,
+                changeCause: isCurrent ? meta.changeCause : nil,
+                restartedAt: isCurrent ? meta.restartedAt : nil
+            )
+            if accessibilityReduceMotion {
+                var tx = Transaction(); tx.disablesAnimations = true
+                withTransaction(tx) { inspectionTarget = target }
+            } else {
+                inspectionTarget = target
+            }
+        } label: {
             HStack(alignment: .top, spacing: 10) {
                 timelineRail(isActive: isActive, isUpdating: isUpdating, isFirst: isFirst, isLast: isLast)
                     .padding(.top, 3)
@@ -269,7 +301,7 @@ struct RolloutHistorySection: View {
                             .fixedSize()
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(secondaryTextColor)
                     }
 
                     Text(revision.name)
@@ -299,15 +331,20 @@ struct RolloutHistorySection: View {
     private func timelineRail(isActive: Bool, isUpdating: Bool, isFirst: Bool, isLast: Bool) -> some View {
         VStack(spacing: 0) {
             Rectangle()
-                .fill(isFirst ? Color.clear : Color.secondary.opacity(0.28))
+                .fill(isFirst ? Color.clear : secondaryTextColor.opacity(0.32))
                 .frame(width: 1.5, height: 4)
             Image(systemName: isUpdating ? "arrow.triangle.2.circlepath.circle.fill" : (isActive ? "circle.fill" : "circle"))
                 .font(.system(size: isUpdating ? 11 : 8, weight: .semibold))
-                .foregroundStyle(isUpdating ? Color.orange : (isActive ? Color.green : Color.secondary))
+                .foregroundStyle(isUpdating
+                    ? ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme)
+                    : (isActive
+                        ? ResourceStatusStyle.statusColor(for: "active", contrast: colorSchemeContrast, colorScheme: colorScheme)
+                        : secondaryTextColor))
                 .frame(width: 12, height: 12)
             Rectangle()
-                .fill(isLast ? Color.clear : Color.secondary.opacity(0.28))
-                .frame(width: 1.5, height: 22)
+                .fill(isLast ? Color.clear : secondaryTextColor.opacity(0.32))
+                .frame(width: 1.5)
+                .frame(minHeight: 16, maxHeight: .infinity)
         }
         .frame(width: 12)
         .accessibilityHidden(true)
@@ -490,7 +527,7 @@ struct RolloutRevisionInspectionView: View {
     @State private var contextManagerPresented = false
 
     private var canRollback: Bool {
-        !store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && revision.rollbackEligible
+        !store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && !revision.active && revision.rollbackEligible
     }
 
     private var timelineRelationSummary: String {
@@ -582,7 +619,7 @@ struct RolloutRevisionInspectionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && revision.rollbackEligible {
+                    } else if store.isReadOnly && history.workloadKind == "Deployment" && revision.kind == "ReplicaSet" && !revision.active && revision.rollbackEligible {
                         Label("Read-only Mode is enabled.", systemImage: "lock.fill")
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("rolloutRevision.readOnlyNotice")

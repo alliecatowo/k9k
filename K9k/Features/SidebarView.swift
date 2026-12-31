@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var selectedResourceType: ResourceType?
     let browseResources: () -> Void
 
@@ -60,12 +62,13 @@ struct SidebarView: View {
                         Image(systemName: isForbidden ? "hand.raised.fill" : "exclamationmark.triangle.fill")
                     }
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme))
                     .selectionDisabled(true)
                     .help(isForbidden
                         ? "Cluster-wide namespace listing is restricted; using scoped namespace access."
                         : "Namespace list could not be loaded; using fallback or custom namespace scope.")
                     .accessibilityLabel(isForbidden ? "Scoped Namespace Access" : "Namespace List Limited")
+                    .accessibilityIdentifier("sidebar.namespaceDiagnosticBadge")
                 }
 
                 if store.connectionState != .ready && store.connectionState != .connecting {
@@ -130,29 +133,30 @@ struct SidebarView: View {
             get: { selectedResourceType },
             set: { newValue in
                 guard let newValue else {
-                    selectedResourceType = nil
+                    store.clearSelectedResourceType()
                     return
                 }
-                Task { await store.selectResourceType(newValue) }
+                store.selectResourceType(newValue)
             }
         )
     }
 
     @ViewBuilder
     private func resourceSection(_ title: String, names: [String]) -> some View {
-        let types = names.compactMap { preferredResource(named: $0) }
+        let types = names.compactMap { store.preferredResource(named: $0) }
         if !types.isEmpty {
             Section(title) {
                 ForEach(types) { type in
+                    let label = Self.sidebarTitle(for: type)
                     Label {
-                        Text(Self.sidebarTitle(for: type))
+                        Text(label)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     } icon: {
                         Image(systemName: Self.symbolName(for: type))
                     }
                     .help(type.kind)
-                    .accessibilityLabel(type.kind)
+                    .accessibilityLabel(label)
                     .tag(type)
                 }
             }
@@ -191,11 +195,6 @@ struct SidebarView: View {
         case "clusterrolebindings": "Cluster Bindings"
         default: type.kind
         }
-    }
-
-    private func preferredResource(named name: String) -> ResourceType? {
-        let candidates = store.discoveredResources.filter { $0.resource == name }
-        return candidates.first(where: { $0.group.isEmpty }) ?? candidates.first
     }
 
     private var clusterHeadline: String {
@@ -245,31 +244,18 @@ struct SidebarView: View {
 
     private var statusColor: Color {
         switch store.connectionState {
-        case .ready, .connecting: .secondary
+        case .ready, .connecting: ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         case .needsKubeconfig, .needsContextSelection: .accentColor
-        case .invalidKubeconfig, .invalidContext, .authenticationFailed, .accessDenied: .orange
-        case .unreachable: .red
+        case .invalidKubeconfig, .invalidContext, .authenticationFailed, .accessDenied: ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme)
+        case .unreachable:
+            colorSchemeContrast == .increased
+                ? (colorScheme == .dark ? Color(red: 1.0, green: 0.48, blue: 0.46) : Color(red: 0.72, green: 0.10, blue: 0.10))
+                : .red
         }
     }
 
     static func symbolName(for type: ResourceType) -> String {
-        switch type.resource {
-        case "pods": "shippingbox"
-        case "nodes": "server.rack"
-        case "namespaces": "square.stack.3d.up"
-        case "events": "bell"
-        case "deployments", "daemonsets", "statefulsets", "replicasets": "cube.box"
-        case "jobs": "play.rectangle"
-        case "cronjobs": "clock"
-        case "services", "ingresses", "endpoints", "endpointslices": "point.3.connected.trianglepath.dotted"
-        case "networkpolicies": "shield.lefthalf.filled"
-        case "configmaps": "doc.text"
-        case "secrets": "key"
-        case "serviceaccounts": "person.badge.key"
-        case "persistentvolumeclaims", "persistentvolumes", "storageclasses": "externaldrive"
-        case "roles", "rolebindings", "clusterroles", "clusterrolebindings": "lock.shield"
-        default: "cube"
-        }
+        ResourceStatusStyle.symbolName(forResource: type.resource)
     }
 
 }

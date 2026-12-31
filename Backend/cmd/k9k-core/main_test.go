@@ -314,9 +314,15 @@ func TestDisposableHelperRefusesInheritedPersonalXDGConfigHome(t *testing.T) {
 		t.Fatalf("error = %#v, want config_error", reply["error"])
 	}
 
-	resolvedTemp, _ := filepath.EvalSymlinks(isolatedHome)
-	resolvedAccount, _ := filepath.EvalSymlinks(account.HomeDir)
-	if strings.HasPrefix(resolvedTemp+"/", resolvedAccount+"/") {
+	resolvedTemp, err := filepath.EvalSymlinks(isolatedHome)
+	if err != nil {
+		t.Fatalf("resolve isolatedHome %q: %v", isolatedHome, err)
+	}
+	resolvedAccount, err := filepath.EvalSymlinks(account.HomeDir)
+	if err != nil {
+		t.Fatalf("resolve account home %q: %v", account.HomeDir, err)
+	}
+	if strings.HasPrefix(strings.ToLower(resolvedTemp)+"/", strings.ToLower(resolvedAccount)+"/") {
 		t.Skip("temporary directory is inside the account home; isolated-fixture check not meaningful here")
 	}
 	reply = runCoreDisposableConfigSummary(t, isolatedHome, filepath.Join(isolatedHome, ".config"))
@@ -348,9 +354,12 @@ func TestHealthPingWithoutUsableKubeconfig(t *testing.T) {
 }
 
 func TestStdoutCarriesOnlyProtocolFrames(t *testing.T) {
-	stdout, _, err := runCore(t, `{"version":1,"id":"a","operation":"health.ping"}`+"\n"+`{"version":1,"id":"b","operation":"health.ping"}`+"\n")
+	stdout, stderr, err := runCore(t, `{"version":1,"id":"a","operation":"health.ping"}`+"\n"+`{"version":1,"id":"b","operation":"health.ping"}`+"\n")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if stderr != "" {
+		t.Fatalf("unexpected stderr: %q", stderr)
 	}
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if len(lines) != 2 {

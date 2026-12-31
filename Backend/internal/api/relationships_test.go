@@ -199,3 +199,68 @@ func TestRelationshipsWarningsAreRedacted(t *testing.T) {
 		t.Errorf("warning leaked credential or home path: %q", joined)
 	}
 }
+
+func TestSelectorsMatchExpressionsAndRejectEmptyLabels(t *testing.T) {
+	selector := map[string]any{
+		"spec": map[string]any{
+			"selector": map[string]any{
+				"matchExpressions": []any{
+					map[string]any{"key": "env", "operator": "In", "values": []any{"prod", "stage"}},
+				},
+			},
+		},
+	}
+	if !selectorsMatch(selector, map[string]string{"env": "prod"}) {
+		t.Fatal("expected matchExpressions In to match env=prod")
+	}
+	if selectorsMatch(selector, map[string]string{"env": "dev"}) {
+		t.Fatal("expected matchExpressions In to reject env=dev")
+	}
+	if selectorsMatch(selector, map[string]string{}) {
+		t.Fatal("expected empty labels not to match")
+	}
+}
+
+func TestRelationshipGraphReconcilesRefAndUIDNodes(t *testing.T) {
+	var graph RelationshipGraph
+	refNode := RelationshipNode{ID: "ref:v1:ConfigMap:demo:settings", APIVersion: "v1", Kind: "ConfigMap", Namespace: "demo", Name: "settings"}
+	uidNode := RelationshipNode{ID: "uid:cm-123", APIVersion: "v1", Kind: "ConfigMap", Namespace: "demo", Name: "settings", UID: "cm-123", Resolved: true}
+	graph.addBoundedNode(refNode)
+	graph.addBoundedEdge("uid:pod-1", refNode.ID, "uses")
+	graph.addBoundedNode(uidNode)
+	if len(graph.Nodes) != 1 || graph.Nodes[0].ID != "uid:cm-123" {
+		t.Fatalf("expected ref: node to reconcile into uid: node, got %#v", graph.Nodes)
+	}
+	if graph.Edges[0].To != "uid:cm-123" {
+		t.Fatalf("expected edge target rewritten to uid:cm-123, got %#v", graph.Edges)
+	}
+}
+
+func TestRelationshipEdgesExcludeServiceSelectsDuplicateAndPVC(t *testing.T) {
+	svc := newRelationshipObject(RelationshipNode{ID: "uid:svc", Kind: "Service", Namespace: "demo"}, map[string]any{
+		"spec": map[string]any{"selector": map[string]any{"app": "web"}},
+	})
+	pvc := newRelationshipObject(RelationshipNode{ID: "uid:pvc", Kind: "PersistentVolumeClaim", Namespace: "demo"}, map[string]any{
+		"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "web"}}},
+	})
+	pod := newRelationshipObject(RelationshipNode{ID: "uid:pod", Kind: "Pod", Namespace: "demo"}, map[string]any{
+		"metadata": map[string]any{"labels": map[string]any{"app": "web"}},
+	})
+	if edges := relationshipEdgesBetween(svc, pod); len(edges) != 0 {
+		t.Fatalf("Service must not emit duplicate selects edge to Pod: %#v", edges)
+	}
+	if edges := relationshipEdgesBetween(pvc, pod); len(edges) != 0 {
+		t.Fatalf("PVC must not emit selects edge to Pod: %#v", edges)
+	}
+}
+
+func TestObjectReferencesIncludesPodNodeNameAndIngressTLS(t *testing.T) {
+	podRefs := objectReferences(map[string]any{"spec": map[string]any{"nodeName": "worker-1"}}, "demo")
+	if len(podRefs) != 1 || podRefs[0].Kind != "Node" || podRefs[0].Namespace != "" || podRefs[0].Name != "worker-1" {
+		t.Fatalf("podRefs = %#v", podRefs)
+	}
+	ingressRefs := objectReferences(map[string]any{"spec": map[string]any{"tls": []any{map[string]any{"secretName": "site-tls"}}}}, "demo")
+	if len(ingressRefs) != 1 || ingressRefs[0].Kind != "Secret" || ingressRefs[0].Namespace != "demo" || ingressRefs[0].Name != "site-tls" {
+		t.Fatalf("ingressRefs = %#v", ingressRefs)
+	}
+}

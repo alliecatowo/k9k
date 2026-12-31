@@ -4,19 +4,26 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/k9k-app/k9k/backend/internal/api"
+	"github.com/k9k-app/k9k/backend/internal/protocol"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+const maxDisposableSymlinkHops = 40
 
 // isDisposableOnlyMode returns true when the helper is launched under K9k's
 // explicit disposable-only safety boundary. In this mode K9k never falls back
@@ -26,38 +33,121 @@ func isDisposableOnlyMode() bool {
 	return value == "1" || value == "true" || value == "yes"
 }
 
-func resolveCanonicalPath(raw string) string {
-	cleaned := filepath.Clean(raw)
-	if abs, err := filepath.Abs(cleaned); err == nil {
+func resolveCanonicalPath(raw string) (string, error) {
+	cleaned := raw
+	if !filepath.IsAbs(cleaned) {
+		abs, err := filepath.Abs(cleaned)
+		if err != nil {
+			return "", err
+		}
 		cleaned = abs
 	}
-	var tail []string
-	cursor := cleaned
-	for {
-		if resolved, err := filepath.EvalSymlinks(cursor); err == nil {
-			if len(tail) == 0 {
-				return filepath.Clean(resolved)
+	parts := splitKubePathComponents(cleaned)
+	var resolved []string
+	queue := parts
+	hops := 0
+
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
 			}
-			parts := append([]string{resolved}, tail...)
-			return filepath.Clean(filepath.Join(parts...))
+			continue
 		}
-		parent := filepath.Dir(cursor)
-		if parent == cursor {
-			return cleaned
+		candidate := "/" + filepath.Join(append(append([]string{}, resolved...), comp)...)
+		info, err := os.Lstat(candidate)
+		if errors.Is(err, os.ErrNotExist) {
+			resolved = append(resolved, comp)
+			continue
 		}
-		tail = append([]string{filepath.Base(cursor)}, tail...)
-		cursor = parent
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxDisposableSymlinkHops {
+				return "", fmt.Errorf("too many symbolic links resolving %q", raw)
+			}
+			target, err := os.Readlink(candidate)
+			if err != nil {
+				return "", err
+			}
+			if filepath.IsAbs(target) {
+				resolved = nil
+			}
+			targetParts := splitKubePathComponents(target)
+			nextQueue := make([]string, 0, len(targetParts)+len(queue))
+			nextQueue = append(nextQueue, targetParts...)
+			nextQueue = append(nextQueue, queue...)
+			queue = nextQueue
+			continue
+		}
+		resolved = append(resolved, comp)
 	}
+	if len(resolved) == 0 {
+		return "/", nil
+	}
+	return "/" + filepath.Join(resolved...), nil
+}
+
+func splitKubePathComponents(path string) []string {
+	parts := strings.Split(path, string(filepath.Separator))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func normalizeKubePathForCompare(p string) string {
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "darwin" {
+		clean = strings.TrimPrefix(clean, "/System/Volumes/Data")
+		if clean == "" {
+			clean = "/"
+		}
+		clean = strings.ToLower(norm.NFD.String(clean))
+	}
+	return clean
 }
 
 func isPathWithinDir(candidate, dir string) bool {
 	if candidate == "" || dir == "" {
 		return false
 	}
-	if candidate == dir {
+	c := normalizeKubePathForCompare(candidate)
+	d := normalizeKubePathForCompare(dir)
+	if c == d {
 		return true
 	}
-	return strings.HasPrefix(candidate, dir+string(filepath.Separator))
+	return strings.HasPrefix(c, strings.TrimSuffix(d, string(filepath.Separator))+string(filepath.Separator))
+}
+
+func hasSameFileKubeAncestor(candidate, protectedDir string) bool {
+	protectedInfo, err := os.Stat(protectedDir)
+	if err != nil {
+		return false
+	}
+	cursor := filepath.Clean(candidate)
+	for {
+		if info, err := os.Stat(cursor); err == nil {
+			if os.SameFile(info, protectedInfo) {
+				return true
+			}
+		}
+		parent := filepath.Dir(cursor)
+		if parent == cursor {
+			return false
+		}
+		cursor = parent
+	}
 }
 
 func expandLeadingTilde(raw, home string) string {
@@ -88,11 +178,15 @@ func isPathWithinUserKubeDir(candidate string) bool {
 	}
 
 	// Unconditionally reject tilde-relative paths targeting ~/.kube (including
-	// lexical traversals such as ~/.config/../.kube/config) without touching
-	// any directory on disk.
+	// lexical traversals and case variants such as ~/.KUBE/config or
+	// ~/.config/../.kube/config) without touching any directory on disk.
 	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~"+string(filepath.Separator)) {
 		relClean := filepath.Clean(trimmed[2:])
-		if relClean == ".kube" || strings.HasPrefix(relClean, ".kube"+string(filepath.Separator)) {
+		relCheck := relClean
+		if runtime.GOOS == "darwin" {
+			relCheck = strings.ToLower(norm.NFD.String(relClean))
+		}
+		if relCheck == ".kube" || strings.HasPrefix(relCheck, ".kube"+string(filepath.Separator)) {
 			return true
 		}
 	}
@@ -139,22 +233,26 @@ func isPathWithinUserKubeDir(candidate string) bool {
 	}
 
 	// Resolve symlinks only for paths that did not lexically target ~/.kube
-	// (for example /tmp/alias.yaml -> $HOME/.kube/config). Never call
-	// EvalSymlinks on realHome itself.
+	// (for example /tmp/alias.yaml -> $HOME/.kube/config). Fail closed if
+	// symlink resolution loops or encounters an unexpected error.
 	resolveInput := trimmed
 	if envHome != "" && (trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~"+string(filepath.Separator))) {
 		resolveInput = expandLeadingTilde(trimmed, envHome)
 	}
-	canonicalCandidate := resolveCanonicalPath(resolveInput)
+	canonicalCandidate, resolveErr := resolveCanonicalPath(resolveInput)
+	if resolveErr != nil {
+		return true
+	}
 	for _, kubeDir := range lexicalKubeDirs {
-		if isPathWithinDir(canonicalCandidate, kubeDir) {
+		if isPathWithinDir(canonicalCandidate, kubeDir) || hasSameFileKubeAncestor(canonicalCandidate, kubeDir) {
 			return true
 		}
 	}
-	if envHome != "" && (realHome == "" || filepath.Clean(envHome) != filepath.Clean(realHome)) {
-		canonicalEnvKube := resolveCanonicalPath(lexicalEnvKube)
-		if isPathWithinDir(canonicalCandidate, canonicalEnvKube) {
-			return true
+	if envHome != "" && (realHome == "" || normalizeKubePathForCompare(envHome) != normalizeKubePathForCompare(realHome)) {
+		if canonicalEnvKube, err := resolveCanonicalPath(lexicalEnvKube); err == nil {
+			if isPathWithinDir(canonicalCandidate, canonicalEnvKube) {
+				return true
+			}
 		}
 	}
 	return false
@@ -219,11 +317,7 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 		if strings.TrimSpace(clusterEntry.CertificateAuthority) != "" {
 			return fmt.Errorf("%w: disposable-only mode prohibits external certificate-authority file paths", api.ErrContextInvalid)
 		}
-		if ctxEntry.AuthInfo != "" {
-			authInfo, hasAuth := raw.AuthInfos[ctxEntry.AuthInfo]
-			if !hasAuth || authInfo == nil {
-				return fmt.Errorf("%w: disposable-only context %q references missing user %q", api.ErrContextInvalid, effectiveContext, ctxEntry.AuthInfo)
-			}
+		if authInfo, hasAuth := raw.AuthInfos[ctxEntry.AuthInfo]; hasAuth && authInfo != nil {
 			if authInfo.Exec != nil {
 				return fmt.Errorf("%w: disposable-only mode prohibits exec authentication plugins", api.ErrContextInvalid)
 			}
@@ -236,12 +330,32 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 			if strings.TrimSpace(authInfo.TokenFile) != "" || strings.TrimSpace(authInfo.ClientCertificate) != "" || strings.TrimSpace(authInfo.ClientKey) != "" {
 				return fmt.Errorf("%w: disposable-only mode prohibits external credential file paths", api.ErrContextInvalid)
 			}
+		} else if ctxEntry.AuthInfo != "" {
+			return fmt.Errorf("%w: disposable-only context %q references missing user %q", api.ErrContextInvalid, effectiveContext, ctxEntry.AuthInfo)
 		}
 	}
 
 	serverEndpoint := rawServer
 	if restConfig != nil {
 		serverEndpoint = strings.TrimSpace(restConfig.Host)
+		if restConfig.ExecProvider != nil {
+			return fmt.Errorf("%w: disposable-only mode prohibits exec authentication plugins", api.ErrContextInvalid)
+		}
+		if restConfig.AuthProvider != nil {
+			return fmt.Errorf("%w: disposable-only mode prohibits auth-provider plugins", api.ErrContextInvalid)
+		}
+		if strings.TrimSpace(restConfig.BearerTokenFile) != "" ||
+			strings.TrimSpace(restConfig.TLSClientConfig.CAFile) != "" ||
+			strings.TrimSpace(restConfig.TLSClientConfig.CertFile) != "" ||
+			strings.TrimSpace(restConfig.TLSClientConfig.KeyFile) != "" {
+			return fmt.Errorf("%w: disposable-only mode prohibits external credential or CA file paths", api.ErrContextInvalid)
+		}
+		if strings.TrimSpace(restConfig.Impersonate.UserName) != "" ||
+			strings.TrimSpace(restConfig.Impersonate.UID) != "" ||
+			len(restConfig.Impersonate.Groups) > 0 ||
+			len(restConfig.Impersonate.Extra) > 0 {
+			return fmt.Errorf("%w: disposable-only mode prohibits user impersonation", api.ErrContextInvalid)
+		}
 	}
 	if serverEndpoint == "" {
 		return fmt.Errorf("%w: disposable-only mode requires a valid loopback cluster endpoint", api.ErrContextInvalid)
@@ -260,7 +374,8 @@ func validateDisposableClientConfig(raw *clientcmdapi.Config, contextName string
 	}
 	if restConfig != nil {
 		// Never route disposable loopback requests through environment proxies.
-		restConfig.Proxy = nil
+		// Setting Proxy to nil causes client-go to default to http.ProxyFromEnvironment.
+		restConfig.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
 	return nil
 }
@@ -370,7 +485,7 @@ func inspectKubeconfigPaths(rules *clientcmd.ClientConfigLoadingRules) []api.Kub
 				statuses = append(statuses, status)
 				continue
 			}
-			status.Error = err.Error()
+			status.Error = protocol.SanitizeErrorMessage(err.Error())
 			statuses = append(statuses, status)
 			continue
 		}
@@ -382,7 +497,7 @@ func inspectKubeconfigPaths(rules *clientcmd.ClientConfigLoadingRules) []api.Kub
 		}
 		file, openErr := os.Open(path)
 		if openErr != nil {
-			status.Error = openErr.Error()
+			status.Error = protocol.SanitizeErrorMessage(openErr.Error())
 			statuses = append(statuses, status)
 			continue
 		}
@@ -548,13 +663,15 @@ func (c *Cluster) KubeconfigStatus() (api.KubeconfigStatus, error) {
 	status.Error = fmt.Sprintf("Current context %q could not be loaded.", raw.CurrentContext)
 	status.Diagnostics = append(status.Diagnostics, contextStructuralDiagnostics(&raw, raw.CurrentContext)...)
 	if isDisposableOnlyMode() && !hasErrorDiagnostic(status.Diagnostics) {
-		var restConfig *rest.Config
-		if config != nil {
+		// Validate the raw kubeconfig against disposable policy BEFORE calling
+		// ClientConfig(), so external credential/CA files are never touched.
+		dispErr := validateDisposableClientConfig(&raw, raw.CurrentContext, nil)
+		if dispErr == nil && config != nil {
 			if rc, rcErr := config.ClientConfig(); rcErr == nil {
-				restConfig = rc
+				dispErr = validateDisposableClientConfig(&raw, raw.CurrentContext, rc)
 			}
 		}
-		if dispErr := validateDisposableClientConfig(&raw, raw.CurrentContext, restConfig); dispErr != nil {
+		if dispErr != nil {
 			status.Error = fmt.Sprintf("Current context %q is blocked by disposable-only policy.", raw.CurrentContext)
 			status.Diagnostics = append(status.Diagnostics, kubeconfigDiagnostic(
 				"disposable_policy_blocked", "error",
@@ -695,9 +812,12 @@ var (
 	sensitiveFieldPattern      = regexp.MustCompile(`(?i)\b(token|password|client-key-data|client-certificate-data|certificate-authority-data|client-key|client-certificate|certificate-authority|tokenFile|id-token|refresh-token|access-token|client-secret)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;\]]+)`)
 )
 
-// redactSensitiveDiagnosticText scrubs endpoints, auth headers, JWTs, PEM
-// fragments, and credential-bearing kubeconfig field values before any error
-// string crosses IPC into native diagnostic surfaces.
+func kubeconfigDiagnosticMessage(message string) string {
+	return protocol.SanitizeErrorMessage(message)
+}
+
+// redactSensitiveDiagnosticText scrubs credentials, home paths, endpoints, and
+// auth fragments before any error string crosses IPC into native diagnostic surfaces.
 func redactSensitiveDiagnosticText(raw string) string {
 	message := strings.TrimSpace(raw)
 	if message == "" {
@@ -706,6 +826,7 @@ func redactSensitiveDiagnosticText(raw string) string {
 	if newline := strings.IndexByte(message, '\n'); newline >= 0 {
 		message = strings.TrimSpace(message[:newline])
 	}
+	message = protocol.SanitizeErrorMessage(message)
 	message = sensitivePEMPattern.ReplaceAllString(message, "[REDACTED]")
 	message = sensitiveAuthHeaderPattern.ReplaceAllString(message, "$1 [REDACTED]")
 	message = sensitiveJWTPattern.ReplaceAllString(message, "[REDACTED]")

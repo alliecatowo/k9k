@@ -7,9 +7,15 @@ struct LogStreamView: View {
     let resource: ResourceSummary
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var filterScopeID = UUID()
     @State private var isFollowing = true
     @State private var selectedContainerID = ""
+    @State private var loadedContainerID: String?
+    @State private var openedLogGeneration: Int?
+    @State private var reloadScheduler = LogStreamReloadScheduler()
     @State private var previous = false
     @State private var timestamps = true
     @State private var tailLines = 500
@@ -25,6 +31,12 @@ struct LogStreamView: View {
     @State private var scrollToMatchNonce = 0
     @State private var accessCheckPrefill: AccessCheckPrefill?
     @State private var contextManagerPresented = false
+    @State private var inlineError: String?
+
+    @State private var cachedEntries: [LogLineEntry] = []
+    @State private var lastProcessedTotalCount = 0
+    @State private var lastProcessedFilter = ""
+
     @FocusState private var filterFieldFocused: Bool
 
     private var liveResource: ResourceSummary {
@@ -48,19 +60,14 @@ struct LogStreamView: View {
         store.logLines.count + store.droppedLogLineCount
     }
 
-    private var visibleEntries: [LogLineEntry] {
-        let baseOffset = store.droppedLogLineCount
-        let query = trimmedFilter
-        if query.isEmpty {
-            return store.logLines.enumerated().map { offset, line in
-                LogLineEntry(lineNumber: baseOffset + offset + 1, text: line)
-            }
-        }
-        var matches: [LogLineEntry] = []
-        for (offset, line) in store.logLines.enumerated() where line.localizedCaseInsensitiveContains(query) {
-            matches.append(LogLineEntry(lineNumber: baseOffset + offset + 1, text: line))
-        }
-        return matches
+    private var currentOptions: LogStreamOptions {
+        LogStreamOptions(
+            containerID: selectedContainerID,
+            previous: previous,
+            timestamps: timestamps,
+            tailLines: tailLines,
+            sinceSeconds: sinceSeconds
+        )
     }
 
     private var lifecycleState: LogStreamLifecycleState {
@@ -85,8 +92,12 @@ struct LogStreamView: View {
         return .streamEnded
     }
 
+    private var secondaryTextColor: Color {
+        ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
+    }
+
     var body: some View {
-        let entries = visibleEntries
+        let entries = cachedEntries
         let matchIndex = activeMatchIndex(in: entries)
         let activeLineNumber = matchIndex.map { entries[$0].lineNumber }
 
@@ -97,10 +108,28 @@ struct LogStreamView: View {
             Divider()
             filterBar(entries: entries, activeMatchIndex: matchIndex)
 
+            if let inlineError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme))
+                        .accessibilityHidden(true)
+                    Text(SensitiveMetadataRedactor.redactDiagnosticText(inlineError))
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { self.inlineError = nil }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+                .accessibilityIdentifier("logs.inlineError")
+            }
+
             if store.droppedLogLineCount > 0 {
                 Text("K9k kept the newest 10,000 streamed lines; \(store.droppedLogLineCount) earlier line\(store.droppedLogLineCount == 1 ? "" : "s") were discarded from this view.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal)
                     .padding(.bottom, 6)
@@ -122,9 +151,30 @@ struct LogStreamView: View {
         }
         .frame(minWidth: 760, minHeight: 440)
         .task {
-            selectedContainerID = containers.first?.id ?? ""
+            let initialContainerID = containers.first?.id ?? ""
+            selectedContainerID = initialContainerID
+            loadedContainerID = initialContainerID
             hasStarted = true
+            reloadScheduler.markOpened(currentOptions)
+            syncEntries(forceRebuild: true)
             await openSelectedLogs()
+        }
+        .onChange(of: totalReceivedLineCount, initial: true) { _, _ in
+            syncEntries(forceRebuild: false)
+        }
+        .onChange(of: trimmedFilter) { oldValue, newValue in
+            syncEntries(forceRebuild: true)
+            if newValue.isEmpty {
+                activeMatchLineNumber = nil
+                if !oldValue.isEmpty && isFollowing {
+                    scrollToLatestNonce &+= 1
+                }
+            } else {
+                activeMatchLineNumber = cachedEntries.first?.lineNumber
+                if !cachedEntries.isEmpty {
+                    scrollToMatchNonce &+= 1
+                }
+            }
         }
         .onChange(of: store.isLoadingLogs) { _, loading in
             if !loading {
@@ -133,18 +183,20 @@ struct LogStreamView: View {
         }
         .onChange(of: containers.map(\.id)) { _, ids in
             if selectedContainerID.isEmpty, let first = ids.first {
+                // Sync picker after hydration without reopening the active default stream.
+                loadedContainerID = first
                 selectedContainerID = first
+                reloadScheduler.markOpened(currentOptions)
             }
         }
-        .onChange(of: selectedContainerID) { previousID, newID in
-            if selectedContainer?.supportsPrevious == false { previous = false }
-            // The initial selection is established by the task above; do not
-            // immediately cancel and reopen that first stream unless it failed
-            // or finished (for example when container metadata hydrated late).
-            guard hasStarted, !newID.isEmpty else { return }
-            if !previousID.isEmpty || store.logDiagnostic != nil || store.activeLogStreamID == nil {
-                reload(reconnecting: true)
+        .onChange(of: selectedContainerID) { _, newID in
+            if selectedContainer?.supportsPrevious == false && previous {
+                previous = false
             }
+            guard hasStarted, let loadedContainerID, newID != loadedContainerID else { return }
+            self.loadedContainerID = newID
+            reloadScheduler.markOpened(currentOptions)
+            reload(reconnecting: true)
         }
         .onChange(of: isFollowing) { _, following in
             guard following else { return }
@@ -159,25 +211,18 @@ struct LogStreamView: View {
                 scrollToLatestNonce &+= 1
             }
         }
-        .onChange(of: previous) { _, _ in guard hasStarted else { return }; reload(reconnecting: true) }
-        .onChange(of: timestamps) { _, _ in guard hasStarted else { return }; reload(reconnecting: true) }
-        .onChange(of: tailLines) { _, _ in guard hasStarted else { return }; reload(reconnecting: true) }
-        .onChange(of: sinceSeconds) { _, _ in guard hasStarted else { return }; reload(reconnecting: true) }
-        .onChange(of: filter) { _, _ in
-            let currentEntries = visibleEntries
-            if trimmedFilter.isEmpty {
-                activeMatchLineNumber = nil
-            } else {
-                activeMatchLineNumber = currentEntries.first?.lineNumber
-                if !currentEntries.isEmpty {
-                    scrollToMatchNonce &+= 1
-                }
-            }
-        }
+        .onChange(of: previous) { _, _ in scheduleOptionReload() }
+        .onChange(of: timestamps) { _, _ in scheduleOptionReload() }
+        .onChange(of: tailLines) { _, _ in scheduleOptionReload() }
+        .onChange(of: sinceSeconds) { _, _ in scheduleOptionReload() }
         .onAppear { commandRouter?.registerLogFilterScope(filterScopeID) }
         .onChange(of: commandRouter?.logFilterFocusCount ?? 0) { oldValue, newValue in
             guard newValue != oldValue else { return }
             filterFieldFocused = true
+        }
+        .onChange(of: commandRouter?.logRefreshCount ?? 0) { oldValue, newValue in
+            guard newValue != oldValue else { return }
+            reload(reconnecting: true)
         }
         .sheet(item: $accessCheckPrefill) { prefill in
             AccessCheckView(initialType: store.selectedResourceType, initialResource: liveResource, prefill: prefill)
@@ -186,8 +231,78 @@ struct LogStreamView: View {
             KubeconfigContextManagerView(isPresented: $contextManagerPresented)
         }
         .onDisappear {
+            reloadScheduler.cancel()
             commandRouter?.unregisterLogFilterScope(filterScopeID)
-            Task { await store.closeLogs() }
+            if let generation = openedLogGeneration {
+                Task { await store.closeLogs(ifMatching: generation) }
+            }
+        }
+    }
+
+    private func scheduleOptionReload() {
+        guard hasStarted else { return }
+        let options = currentOptions
+        reloadScheduler.schedule(options) { [weak store] _ in
+            guard store != nil else { return }
+            pendingLineCount = 0
+            isReconnecting = true
+            await openSelectedLogs()
+        }
+    }
+
+    private func syncEntries(forceRebuild: Bool) {
+        let total = totalReceivedLineCount
+        let query = trimmedFilter
+        let baseOffset = store.droppedLogLineCount
+
+        if forceRebuild || query != lastProcessedFilter || total < lastProcessedTotalCount {
+            if query.isEmpty {
+                cachedEntries = store.logLines.enumerated().map { offset, line in
+                    LogLineEntry(lineNumber: baseOffset + offset + 1, text: line)
+                }
+            } else {
+                var matches: [LogLineEntry] = []
+                for (offset, line) in store.logLines.enumerated() where line.localizedCaseInsensitiveContains(query) {
+                    matches.append(LogLineEntry(lineNumber: baseOffset + offset + 1, text: line))
+                }
+                cachedEntries = matches
+            }
+            lastProcessedTotalCount = total
+            lastProcessedFilter = query
+            if store.logLines.isEmpty {
+                pendingLineCount = 0
+            }
+            return
+        }
+
+        let delta = total - lastProcessedTotalCount
+        guard delta > 0 else { return }
+        let availableCount = min(delta, store.logLines.count)
+        let startOffset = store.logLines.count - availableCount
+        var addedMatches = 0
+        for offset in startOffset..<store.logLines.count {
+            let line = store.logLines[offset]
+            if query.isEmpty || line.localizedCaseInsensitiveContains(query) {
+                cachedEntries.append(LogLineEntry(lineNumber: baseOffset + offset + 1, text: line))
+                addedMatches += 1
+            }
+        }
+        if baseOffset > 0, let firstKeptIndex = cachedEntries.firstIndex(where: { $0.lineNumber > baseOffset }) {
+            if firstKeptIndex > 0 {
+                cachedEntries.removeFirst(firstKeptIndex)
+            }
+        } else if baseOffset > 0 && cachedEntries.last.map({ $0.lineNumber <= baseOffset }) == true {
+            cachedEntries.removeAll(keepingCapacity: true)
+        }
+        lastProcessedTotalCount = total
+
+        if isFollowing {
+            pendingLineCount = 0
+            if addedMatches > 0 {
+                scrollToLatestNonce &+= 1
+            }
+        } else {
+            pendingLineCount += addedMatches
         }
     }
 
@@ -204,7 +319,7 @@ struct LogStreamView: View {
                 }
                 Text(headerSubtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -257,9 +372,9 @@ struct LogStreamView: View {
                 }
 
                 Button("Reload") { reload(reconnecting: true) }
-                    .keyboardShortcut("r", modifiers: .command)
                     .controlSize(.small)
                     .disabled(store.isLoadingLogs)
+                    .help("Reload logs (⌘R)")
                 Button("Copy") { copyVisibleLines(entries) }
                     .controlSize(.small)
                     .disabled(entries.isEmpty)
@@ -277,24 +392,25 @@ struct LogStreamView: View {
     }
 
     private var lifecycleStatusBadge: some View {
-        HStack(spacing: 5) {
+        let tint = lifecycleState.tintColor(contrast: colorSchemeContrast, colorScheme: colorScheme)
+        return HStack(spacing: 5) {
             if lifecycleState.showsProgress {
                 ProgressView()
                     .controlSize(.mini)
             } else {
                 Image(systemName: lifecycleState.symbolName)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(lifecycleState.tintColor)
+                    .foregroundStyle(tint)
                     .accessibilityHidden(true)
             }
             Text(lifecycleState.title)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(lifecycleState.tintColor)
+                .foregroundStyle(tint)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(lifecycleState.tintColor.opacity(0.12), in: Capsule())
+        .background(tint.opacity(colorSchemeContrast == .increased ? 0.20 : 0.12), in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Log stream status: \(lifecycleState.title)")
@@ -336,6 +452,8 @@ struct LogStreamView: View {
             } label: {
                 Label("\(tailLines) lines", systemImage: "text.line.first.and.arrowtriangle.forward")
             }
+            .accessibilityLabel("Tail lines")
+            .accessibilityValue("\(tailLines) lines")
             Menu {
                 Picker("Start time", selection: $sinceSeconds) {
                     Text("Any available time").tag(Optional<Int>.none)
@@ -348,6 +466,8 @@ struct LogStreamView: View {
             } label: {
                 Label(sinceLabel, systemImage: "clock.arrow.circlepath")
             }
+            .accessibilityLabel("Log start time")
+            .accessibilityValue(sinceLabel)
             Toggle("Previous", isOn: $previous)
                 .toggleStyle(.switch)
                 .disabled(selectedContainer?.supportsPrevious == false)
@@ -365,7 +485,7 @@ struct LogStreamView: View {
     private func filterBar(entries: [LogLineEntry], activeMatchIndex: Int?) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(secondaryTextColor)
                 .accessibilityHidden(true)
             TextField("Filter log lines", text: $filter)
                 .textFieldStyle(.roundedBorder)
@@ -418,7 +538,7 @@ struct LogStreamView: View {
             } else {
                 Text("\(store.logLines.count) line\(store.logLines.count == 1 ? "" : "s")")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .fixedSize()
                     .accessibilityIdentifier("logs.lineCount")
             }
@@ -439,7 +559,9 @@ struct LogStreamView: View {
         }
         return Text(label)
             .font(.caption.monospacedDigit())
-            .foregroundStyle(entries.isEmpty && total > 0 ? .orange : .secondary)
+            .foregroundStyle(entries.isEmpty && total > 0
+                ? ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme)
+                : secondaryTextColor)
             .fixedSize()
             .accessibilityIdentifier("logs.matchCount")
     }
@@ -449,11 +571,11 @@ struct LogStreamView: View {
         if lifecycleState == .streamEnded {
             HStack(spacing: 10) {
                 Image(systemName: "stop.circle")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .accessibilityHidden(true)
                 Text("Stream ended — showing \(store.logLines.count) line\(store.logLines.count == 1 ? "" : "s"). Reattach to follow new output.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 6) {
@@ -480,13 +602,13 @@ struct LogStreamView: View {
         } else if lifecycleState == .paused {
             HStack(spacing: 10) {
                 Image(systemName: "pause.circle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme))
                     .accessibilityHidden(true)
                 Text(pendingLineCount > 0
-                    ? "Following paused — \(pendingLineCount) new line\(pendingLineCount == 1 ? "" : "s") arrived while paused."
+                    ? "Following paused — \(pendingLineCount) new matching line\(pendingLineCount == 1 ? "" : "s") arrived while paused."
                     : "Following paused — live log output continues buffering while you inspect earlier lines.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(pendingLineCount > 0 ? "Jump to Latest (\(pendingLineCount))" : "Jump to Latest") {
@@ -508,7 +630,7 @@ struct LogStreamView: View {
                     .controlSize(.small)
                 Text("Reconnecting pod log stream…")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 16)
@@ -527,7 +649,7 @@ struct LogStreamView: View {
                     .controlSize(.small)
                 Text(headerSubtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let diagnostic = store.logDiagnostic, store.logLines.isEmpty {
@@ -580,45 +702,21 @@ struct LogStreamView: View {
                     .controlSize(.small)
                 Text("Connected to \(liveResource.name); new log lines will appear here as the container writes them.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryTextColor)
                     .multilineTextAlignment(.center)
             }
             .padding()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView([.vertical, .horizontal]) {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(entries) { entry in
-                                logLineRow(entry, isActiveMatch: entry.lineNumber == activeLineNumber)
-                                    .id(entry.id)
-                            }
+                ScrollView(wrapsLines ? .vertical : [.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(entries) { entry in
+                            logLineRow(entry, isActiveMatch: entry.lineNumber == activeLineNumber)
+                                .id(entry.id)
                         }
-                        .padding()
                     }
-                    if pendingLineCount > 0 {
-                        Button {
-                            resumeFollow()
-                            scrollToLatest(entries: entries, with: proxy)
-                        } label: {
-                            Label("Jump to latest (\(pendingLineCount))", systemImage: "arrow.down.to.line.compact")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .padding(16)
-                        .accessibilityLabel("Jump to latest log output")
-                        .accessibilityHint("Resumes following \(pendingLineCount) new log line\(pendingLineCount == 1 ? "" : "s")")
-                    }
-                }
-                .onChange(of: totalReceivedLineCount) { previousCount, count in
-                    guard count > previousCount else { return }
-                    if isFollowing {
-                        pendingLineCount = 0
-                        scrollToLatest(entries: entries, with: proxy)
-                    } else {
-                        pendingLineCount += count - previousCount
-                    }
+                    .padding()
                 }
                 .onChange(of: scrollToLatestNonce) { _, _ in
                     scrollToLatest(entries: entries, with: proxy)
@@ -634,7 +732,7 @@ struct LogStreamView: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text("\(entry.lineNumber)")
                 .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(isActiveMatch ? Color.accentColor : .secondary)
+                .foregroundStyle(isActiveMatch ? Color.accentColor : secondaryTextColor)
                 .monospacedDigit()
                 .frame(minWidth: 36, alignment: .trailing)
                 .accessibilityHidden(true)
@@ -706,13 +804,23 @@ struct LogStreamView: View {
     }
 
     private func stepMatch(by delta: Int) {
-        let entries = visibleEntries
+        let entries = cachedEntries
         guard !trimmedFilter.isEmpty, !entries.isEmpty else { return }
         let current = activeMatchIndex(in: entries) ?? 0
         let next = (current + delta + entries.count) % entries.count
         activeMatchLineNumber = entries[next].lineNumber
         isFollowing = false
         scrollToMatchNonce &+= 1
+        if let app = NSApp {
+            NSAccessibility.post(
+                element: app,
+                notification: .announcementRequested,
+                userInfo: [
+                    .announcement: "Match \(next + 1) of \(entries.count)",
+                    .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+                ]
+            )
+        }
     }
 
     private var switchContextAction: (() -> Void)? {
@@ -773,6 +881,7 @@ struct LogStreamView: View {
     }
 
     private func reload(reconnecting: Bool = false) {
+        reloadScheduler.cancel()
         pendingLineCount = 0
         isReconnecting = reconnecting
         Task {
@@ -782,13 +891,7 @@ struct LogStreamView: View {
 
     private func scrollToLatest(entries: [LogLineEntry], with proxy: ScrollViewProxy) {
         guard let last = entries.last else { return }
-        if accessibilityReduceMotion {
-            proxy.scrollTo(last.id, anchor: .bottom)
-        } else {
-            withAnimation(.linear(duration: 0.1)) {
-                proxy.scrollTo(last.id, anchor: .bottom)
-            }
-        }
+        proxy.scrollTo(last.id, anchor: .bottom)
     }
 
     private func scrollToActiveMatch(entries: [LogLineEntry], with proxy: ScrollViewProxy) {
@@ -803,15 +906,19 @@ struct LogStreamView: View {
     }
 
     private func openSelectedLogs() async {
-        await store.openLogs(
+        reloadScheduler.markOpened(currentOptions)
+        let generation = await store.openLogs(
             for: liveResource,
             container: selectedContainer?.name ?? "",
             previous: previous,
             timestamps: timestamps,
-            follow: isFollowing,
+            follow: !previous,
             tailLines: tailLines,
             sinceSeconds: sinceSeconds
         )
+        if let generation {
+            openedLogGeneration = generation
+        }
     }
 
     private func copyVisibleLines(_ entries: [LogLineEntry]) {
@@ -820,19 +927,23 @@ struct LogStreamView: View {
     }
 
     private func saveVisibleLines(_ entries: [LogLineEntry]) {
+        inlineError = nil
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(liveResource.name)-logs.txt"
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
+        if store.isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             guard let data = entries.map(\.text).joined(separator: "\n").data(using: .utf8) else {
-                store.errorMessage = "K9k could not encode the visible log lines."
+                inlineError = "K9k could not encode the visible log lines."
                 return
             }
             try data.write(to: url, options: .atomic)
         } catch {
-            store.errorMessage = "K9k could not save logs: \(error.localizedDescription)"
+            inlineError = "K9k could not save logs: \(error.localizedDescription)"
         }
     }
 }
@@ -875,12 +986,15 @@ private enum LogStreamLifecycleState: Equatable {
         }
     }
 
-    var tintColor: Color {
+    func tintColor(contrast: ColorSchemeContrast, colorScheme: ColorScheme) -> Color {
         switch self {
         case .connecting: .accentColor
-        case .reconnecting, .paused, .permissionDenied, .previousContainerUnavailable, .error: .orange
-        case .streaming: .green
-        case .streamEnded, .emptyLogs: .secondary
+        case .reconnecting, .paused, .permissionDenied, .previousContainerUnavailable, .error:
+            ResourceStatusStyle.warningColor(contrast: contrast, colorScheme: colorScheme)
+        case .streaming:
+            ResourceStatusStyle.statusColor(for: "running", contrast: contrast, colorScheme: colorScheme)
+        case .streamEnded, .emptyLogs:
+            ResourceStatusStyle.secondaryTextColor(contrast: contrast)
         }
     }
 

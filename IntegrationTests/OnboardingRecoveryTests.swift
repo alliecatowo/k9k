@@ -917,7 +917,7 @@ struct OnboardingRecoveryTests {
         guard let deploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
             fatalError("expected apps/v1/deployments in discovery")
         }
-        await store.selectResourceType(deploymentsType)
+        store.selectResourceType(deploymentsType)
         await store.loadResources()
         precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in restricted must enable Back only")
         precondition(
@@ -965,7 +965,7 @@ struct OnboardingRecoveryTests {
         guard let rolloutDeploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
             fatalError("expected apps/v1/deployments in rollout-get-denied discovery")
         }
-        await store.selectResourceType(rolloutDeploymentsType)
+        store.selectResourceType(rolloutDeploymentsType)
         await store.loadResources()
         guard let rolloutDep = store.resources.first(where: { $0.name == "web" }) else {
             fatalError("expected deployment web in team-a for rollout-get-denied")
@@ -1056,7 +1056,7 @@ struct OnboardingRecoveryTests {
         guard let flakyDeploymentsType = store.discoveredResources.first(where: { $0.gvr == "apps/v1/deployments" }) else {
             fatalError("expected apps/v1/deployments on flaky persona")
         }
-        await store.selectResourceType(flakyDeploymentsType)
+        store.selectResourceType(flakyDeploymentsType)
         await store.loadResources()
         guard let flakyDep = store.resources.first(where: { $0.name == "web" }) else {
             fatalError("expected deployment web on flaky persona")
@@ -1110,7 +1110,7 @@ struct OnboardingRecoveryTests {
         guard let podsType = store.discoveredResources.first(where: { $0.gvr == "v1/pods" }) else {
             fatalError("expected v1/pods")
         }
-        await store.selectResourceType(podsType)
+        store.selectResourceType(podsType)
         await store.loadResources()
         guard let adminPod = store.resources.first(where: { $0.name == "web-0" }) else {
             fatalError("expected admin pod web-0")
@@ -1147,7 +1147,7 @@ struct OnboardingRecoveryTests {
         precondition(store.activeLogStreamID == nil && !store.isLoadingLogs && store.logDiagnostic == nil, "closeLogs must cleanly reset log state")
 
         // Rollout history succeeds on admin and rollback checks read-only + `update` verb!
-        await store.selectResourceType(deploymentsType)
+        store.selectResourceType(deploymentsType)
         await store.loadResources()
         guard let adminDep = store.resources.first(where: { $0.name == "web" }) else {
             fatalError("expected admin deployment web")
@@ -1274,7 +1274,7 @@ struct OnboardingRecoveryTests {
             "fresh ctx-b must seed entry 0 even when switching Pod -> Pod, got \(store.recentResourceNavigation)"
         )
 
-        await store.selectResourceType(navDeploymentsType)
+        store.selectResourceType(navDeploymentsType)
         await store.loadResources()
         precondition(store.canNavigateBack && !store.canNavigateForward, "Pod -> Deployment in ctx-b must enable Back")
         await store.navigateBack()
@@ -1290,9 +1290,9 @@ struct OnboardingRecoveryTests {
         precondition(store.selectedResourceType?.gvr == "v1/pods", "revisiting ctx-a must restore its last cursor (v1/pods)")
         precondition(!store.canNavigateBack && !store.canNavigateForward, "ctx-a must still have only entry 0")
 
-        await store.selectResourceType(navDeploymentsType)
+        store.selectResourceType(navDeploymentsType)
         await store.loadResources()
-        await store.selectResourceType(navReplicaSetsType)
+        store.selectResourceType(navReplicaSetsType)
         await store.loadResources()
         await store.navigateBack()
         precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "ctx-a Back from ReplicaSet must land on Deployment")
@@ -1303,7 +1303,7 @@ struct OnboardingRecoveryTests {
         precondition(store.selectedResourceType?.gvr == "apps/v1/deployments", "revisiting ctx-b must restore Deployment")
         precondition(store.canNavigateBack && !store.canNavigateForward, "revisiting ctx-b must preserve Back=true, Forward=false")
 
-        await store.selectResourceType(navEventsType)
+        store.selectResourceType(navEventsType)
         await store.loadResources()
         precondition(store.selectedResourceType?.gvr == "v1/events" && store.canNavigateBack && !store.canNavigateForward, "ctx-b Deployment -> Event must append to ctx-b only")
 
@@ -1333,7 +1333,7 @@ struct OnboardingRecoveryTests {
         // Re-visiting Pod at the head of the stack keeps the linear Back stack intact while deduplicating recent rows.
         await store.navigateForward()
         await store.navigateForward()
-        await store.selectResourceType(navPodsType)
+        store.selectResourceType(navPodsType)
         await store.loadResources()
         let dedupedKeys = store.recentResourceNavigation.map { "\($0.resourceTypeID)\u{0}\($0.namespace)\u{0}\($0.labelSelector)\u{0}\($0.fieldSelector)" }
         precondition(store.recentResourceNavigation.count == 3 && Set(dedupedKeys).count == dedupedKeys.count, "recentResourceNavigation must deduplicate repeated visits while preserving Back stack")
@@ -1638,7 +1638,7 @@ struct OnboardingRecoveryTests {
         func startPendingFollowOpen() async throws -> (task: Task<Void, Never>, streamID: String) {
             let earlierStreamID = store.activeLogStreamID
             let task = Task { @MainActor in
-                await store.openLogs(for: logFollowPod, container: "web", follow: true)
+                _ = await store.openLogs(for: logFollowPod, container: "web", follow: true)
             }
             for _ in 0..<200 where store.activeLogStreamID == nil || store.activeLogStreamID == earlierStreamID {
                 try await Task.sleep(for: .milliseconds(5))

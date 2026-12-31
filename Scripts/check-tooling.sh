@@ -3,9 +3,15 @@
 # disposable Kind fixture tooling. Safe to run in CI and isolated worktrees.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-tooling-audit.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+cleanup() {
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$scratch/home/.kube" "$scratch/home/.config"
 export HOME="$scratch/home"
@@ -42,16 +48,18 @@ if [ "${1:-}" = "--docs-only" ]; then
   exit 0
 fi
 
-# 1. POSIX shell and Ruby syntax checks for scripts in Scripts/.
+# 1. POSIX shell, ShellCheck, and Ruby syntax checks for scripts in Scripts/.
 for script in "$root"/Scripts/*.sh; do
   sh -n "$script"
 done
-sh -n "$root/Scripts/qualify-preview-archive.sh"
-for rb_script in "$root"/Scripts/kind-*.rb; do
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -s sh "$root"/Scripts/*.sh
+fi
+for rb_script in "$root"/Scripts/kind-*.rb "$root"/Scripts/lib/*.rb; do
   ruby -c "$rb_script" >/dev/null
 done
 
-# 2. Validate Homebrew cask template tokens, bundle identifier, Ruby syntax, and absence of quarantine bypasses.
+# 2. Validate Homebrew cask template tokens, bundle identifier, Ruby syntax (unsigned & notarized), and absence of quarantine bypasses.
 cask="$root/packaging/homebrew/k9k.rb.tmpl"
 grep -q 'version "@VERSION@"' "$cask"
 grep -q 'sha256 "@SHA256@"' "$cask"
@@ -64,20 +72,28 @@ if grep -q 'postflight_steps' "$cask"; then
   exit 1
 fi
 rendered_cask="$scratch/k9k.rb"
-sed -e 's|@VERSION@|0.1.0|g' \
+sed -e '/^# @UNSIGNED_CAVEATS_START@$/d' \
+    -e '/^# @UNSIGNED_CAVEATS_END@$/d' \
+    -e 's|@VERSION@|0.1.0|g' \
     -e 's|@SHA256@|0000000000000000000000000000000000000000000000000000000000000000|g' \
     "$cask" > "$rendered_cask"
 ruby -c "$rendered_cask" >/dev/null
+rendered_cask_notarized="$scratch/k9k-notarized.rb"
+sed -e '/^# @UNSIGNED_CAVEATS_START@$/,/^# @UNSIGNED_CAVEATS_END@$/d' \
+    -e 's|@VERSION@|0.1.0|g' \
+    -e 's|@SHA256@|0000000000000000000000000000000000000000000000000000000000000000|g' \
+    "$cask" > "$rendered_cask_notarized"
+ruby -c "$rendered_cask_notarized" >/dev/null
 
 audit_hygiene
 
-# 3. Validate all YAML fixture and workflow files parse cleanly.
+# 3. Validate all YAML fixture, workflow, Dependabot, and issue template files parse cleanly.
 ruby -ryaml -e '
   ARGV.each do |path|
     docs = YAML.load_stream(File.read(path))
     raise "#{path}: expected at least one YAML document" if docs.compact.empty?
   end
-' "$root"/TestCluster/*.yaml "$root"/.github/workflows/*.yml
+' "$root"/TestCluster/*.yaml "$root"/.github/workflows/*.yml "$root/.github/dependabot.yml" "$root"/.github/ISSUE_TEMPLATE/*.yml
 
 # 4. Ensure TestCluster/fixtures.yaml does not mix CustomResourceDefinition with
 #    an instance of that CRD (which races on first apply).

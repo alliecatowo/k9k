@@ -50,7 +50,10 @@ cleanup() {
     rm -rf "$scratch"
   fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -162,90 +165,30 @@ if ! command -v ruby >/dev/null 2>&1; then
   exit 1
 fi
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
 # Validate input archive path strictly before any work (including --dry-run):
 # rejects symlinks on the zip, its parent components, or its .sha256 sidecar,
 # and refuses any path inside $HOME/.kube or the real account ~/.kube without
 # ever stat'ing the real account's ~/.kube directory.
 validate_archive_path() {
-  ruby -e '
+  ruby -I"$root/Scripts/lib" -rpath-guard -e '
     raw_zip, mode = ARGV
     def fail_path(msg)
       warn "qualify-preview-archive: #{msg}"
       exit 1
     end
 
-    fail_path("Archive path must not be empty.") if raw_zip.nil? || raw_zip.strip.empty?
-    fail_path("Archive path must not contain colon-delimited entries.") if raw_zip.include?(":")
-    fail_path("Archive path contains invalid characters.") if raw_zip.match?(/[\0\r\n]/)
-
-    def strip_os_root_symlink(path)
-      [%w[/tmp private/tmp /private/tmp], %w[/var private/var /private/var]].each do |link, target, repl|
-        next unless File.symlink?(link) && File.readlink(link) == target
-        return repl if path == link
-        return "#{repl}#{path[link.length..]}" if path.start_with?("#{link}/")
-      end
-      path
-    end
-
-    def canonical_without_touching_missing(path)
-      expanded = File.expand_path(path)
-      tail = []
-      cursor = expanded
-      until File.exist?(cursor) || File.symlink?(cursor)
-        parent = File.dirname(cursor)
-        break if parent == cursor
-        tail.unshift(File.basename(cursor))
-        cursor = parent
-      end
-      base = File.exist?(cursor) ? File.realpath(cursor) : strip_os_root_symlink(cursor)
-      tail.empty? ? base : File.join(base, *tail)
-    end
-
-    def within?(cand, dir)
-      cand == dir || cand.start_with?("#{dir}/")
-    end
-
     # Reject lexical ~/.kube paths immediately (never stat/realpath on ~/.kube).
-    lexical_zip = strip_os_root_symlink(File.expand_path(raw_zip))
-    homes = [ENV["HOME"], Dir.home].compact.reject(&:empty?).uniq
-    homes.each do |h|
-      lexical_kube = File.join(strip_os_root_symlink(File.expand_path(h)), ".kube")
-      if within?(lexical_zip, lexical_kube)
-        fail_path("Refusing archive path inside ~/.kube: #{raw_zip}")
-      end
-    end
-
-    uncollapsed = raw_zip.start_with?("/") ? strip_os_root_symlink(raw_zip) : File.join(strip_os_root_symlink(Dir.pwd), raw_zip)
-    stack = []
-    uncollapsed.split("/").each do |seg|
-      next if seg.empty? || seg == "."
-      if seg == ".."
-        stack.pop
-        next
-      end
-      stack << seg
-      cur = "/#{stack.join("/")}"
-      begin
-        stat = File.lstat(cur)
-        fail_path("Refusing symlink path component in archive path: #{cur}") if stat.symlink?
-      rescue Errno::ENOENT
-        next
-      end
-    end
+    K9kPathGuard.reject_symlinks_in_path!(raw_zip, "Archive path") { |msg| fail_path(msg) }
+    K9kPathGuard.reject_if_in_kube!(raw_zip, "archive path") { |msg| fail_path(msg) }
 
     fail_path("Refusing symlinked archive file: #{raw_zip}") if File.symlink?(raw_zip)
     sha_candidate = "#{raw_zip}.sha256"
     fail_path("Refusing symlinked checksum file: #{sha_candidate}") if File.symlink?(sha_candidate)
 
-    canonical_zip = canonical_without_touching_missing(raw_zip)
-    homes.each do |h|
-      lexical_kube = File.join(strip_os_root_symlink(File.expand_path(h)), ".kube")
-      if within?(canonical_zip, lexical_kube)
-        fail_path("Refusing archive path resolving inside ~/.kube: #{raw_zip}")
-      end
-    end
+    canonical_zip = K9kPathGuard.canonical_real_path(raw_zip)
+    K9kPathGuard.reject_if_in_kube!(raw_zip, "archive path", canonical_path: canonical_zip) { |msg| fail_path(msg) }
 
     if mode == "run"
       fail_path("Archive file not found: #{raw_zip}") unless File.exist?(raw_zip)
@@ -254,7 +197,7 @@ validate_archive_path() {
       fail_path("Archive path is not a regular file: #{raw_zip}") unless stat.file?
       puts File.realpath(raw_zip)
     else
-      puts lexical_zip
+      puts K9kPathGuard.strip_os_root_symlink(File.expand_path(raw_zip))
     end
   ' "$zip_input" "$1"
 }
