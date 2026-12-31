@@ -1,5 +1,10 @@
 import Foundation
 import Observation
+import SwiftUI
+
+extension FocusedValues {
+    @Entry var workspaceCommandRouter: WorkspaceCommandRouter? = nil
+}
 
 /// Lightweight command bus bridging native macOS Menu Bar `.commands`, the
 /// Command Palette, and the active `K9kRootView` workspace without coupling
@@ -15,7 +20,7 @@ final class WorkspaceCommandRouter {
         case openCommandPalette
         case openSelectors
         case toggleInspector
-        case selectInspectorSection(ResourceInspectorView.InspectorSection)
+        case selectInspectorSection(InspectorSection)
         case openLogs
         case openCustomNamespace
         case openContextManager
@@ -23,131 +28,6 @@ final class WorkspaceCommandRouter {
         case openNavigationHelp
         case chooseKubeconfig
         case refresh
-
-        var metadata: CommandMetadata {
-            switch self {
-            case .openCommandPalette:
-                CommandMetadata(
-                    title: "Open Command Palette",
-                    menuPath: "Navigate → Open Command Palette…",
-                    shortcut: "⌘K",
-                    spokenShortcut: "Command K",
-                    accessibilityIdentifier: "command.openCommandPalette"
-                )
-            case .openSelectors:
-                CommandMetadata(
-                    title: "Kubernetes Selectors",
-                    menuPath: "Navigate → Kubernetes Selectors…",
-                    shortcut: "⇧⌘F",
-                    spokenShortcut: "Shift Command F",
-                    accessibilityIdentifier: "command.openSelectors"
-                )
-            case .toggleInspector:
-                CommandMetadata(
-                    title: "Toggle Inspector",
-                    menuPath: "Navigate → Toggle Inspector",
-                    shortcut: "⌥⌘I",
-                    spokenShortcut: "Option Command I",
-                    accessibilityIdentifier: "command.toggleInspector"
-                )
-            case .selectInspectorSection(.overview):
-                CommandMetadata(
-                    title: "Inspector: Overview",
-                    menuPath: "Navigate → Inspector: Overview",
-                    shortcut: "⌘1",
-                    spokenShortcut: "Command 1",
-                    accessibilityIdentifier: "command.inspectorOverview"
-                )
-            case .selectInspectorSection(.events):
-                CommandMetadata(
-                    title: "Inspector: Events",
-                    menuPath: "Navigate → Inspector: Events",
-                    shortcut: "⌘2",
-                    spokenShortcut: "Command 2",
-                    accessibilityIdentifier: "command.inspectorEvents"
-                )
-            case .selectInspectorSection(.raw):
-                CommandMetadata(
-                    title: "Inspector: Raw JSON",
-                    menuPath: "Navigate → Inspector: Raw JSON",
-                    shortcut: "⌘3",
-                    spokenShortcut: "Command 3",
-                    accessibilityIdentifier: "command.inspectorRawJSON"
-                )
-            case .selectInspectorSection(.metadata):
-                CommandMetadata(
-                    title: "Inspector: Metadata",
-                    menuPath: "Navigate → Inspector: Metadata",
-                    shortcut: "⌘4",
-                    spokenShortcut: "Command 4",
-                    accessibilityIdentifier: "command.inspectorMetadata"
-                )
-            case .openLogs:
-                CommandMetadata(
-                    title: "View Pod Logs",
-                    menuPath: "Navigate → View Pod Logs",
-                    shortcut: "⌘L",
-                    spokenShortcut: "Command L",
-                    accessibilityIdentifier: "command.openLogs"
-                )
-            case .openCustomNamespace:
-                CommandMetadata(
-                    title: "Enter Namespace",
-                    menuPath: "Cluster → Enter Namespace…",
-                    shortcut: "⌥⌘N",
-                    spokenShortcut: "Option Command N",
-                    accessibilityIdentifier: "command.openCustomNamespace"
-                )
-            case .openContextManager:
-                CommandMetadata(
-                    title: "Manage Contexts",
-                    menuPath: "Cluster → Manage Contexts…",
-                    shortcut: "⇧⌘C",
-                    spokenShortcut: "Shift Command C",
-                    accessibilityIdentifier: "command.openContextManager"
-                )
-            case .openAccessCheck:
-                CommandMetadata(
-                    title: "Check Access",
-                    menuPath: "Cluster → Check Access…",
-                    shortcut: "⇧⌘A",
-                    spokenShortcut: "Shift Command A",
-                    accessibilityIdentifier: "command.openAccessCheck"
-                )
-            case .openNavigationHelp:
-                CommandMetadata(
-                    title: "Keyboard & Navigation Help",
-                    menuPath: "Help → K9k Keyboard & Navigation Help",
-                    shortcut: "⌘?",
-                    spokenShortcut: "Command Question Mark",
-                    accessibilityIdentifier: "command.openNavigationHelp"
-                )
-            case .chooseKubeconfig:
-                CommandMetadata(
-                    title: "Choose Kubeconfig",
-                    menuPath: "Cluster → Choose Kubeconfig…",
-                    shortcut: "⇧⌘O",
-                    spokenShortcut: "Shift Command O",
-                    accessibilityIdentifier: "command.chooseKubeconfig"
-                )
-            case .refresh:
-                CommandMetadata(
-                    title: "Refresh",
-                    menuPath: "Navigate → Refresh",
-                    shortcut: "⌘R",
-                    spokenShortcut: "Command R",
-                    accessibilityIdentifier: "command.refresh"
-                )
-            }
-        }
-    }
-
-    struct CommandMetadata: Equatable, Hashable, Sendable {
-        let title: String
-        let menuPath: String
-        let shortcut: String
-        let spokenShortcut: String
-        let accessibilityIdentifier: String
     }
 
     struct ShortcutReference: Identifiable, Equatable, Hashable, Sendable {
@@ -269,6 +149,15 @@ final class WorkspaceCommandRouter {
                     detail: "Open live container logs for the selected Pod (use ⌘F to filter, ⌘R to reload, Esc to close).",
                     accessibilityIdentifier: "navigationHelp.shortcut.podLogs"
                 ),
+                ShortcutReference(
+                    id: "log-next-match",
+                    title: "Next / Previous Log Match",
+                    menuPath: "Pod Logs → Filter",
+                    shortcut: "⌘G / ⇧⌘G",
+                    spokenShortcut: "Command G or Shift Command G",
+                    detail: "Jump to the next or previous matching line while filtering Pod logs.",
+                    accessibilityIdentifier: "navigationHelp.shortcut.logMatchNavigation"
+                ),
             ]
         ),
         ShortcutSection(
@@ -375,13 +264,10 @@ final class WorkspaceCommandRouter {
     private(set) var dispatchCount = 0
     private(set) var resourceFilterFocusCount = 0
     private(set) var logFilterFocusCount = 0
+    private(set) var logRefreshCount = 0
 
     var pendingCommand: Command? {
         commandQueue.first
-    }
-
-    var pendingCommandCount: Int {
-        commandQueue.count
     }
 
     var activeFilterTarget: FilterTarget {
@@ -390,10 +276,6 @@ final class WorkspaceCommandRouter {
 
     var isLogFilterActive: Bool {
         activeFilterTarget == .logs
-    }
-
-    var activeLogFilterScopeCount: Int {
-        activeLogFilterScopeIDs.count
     }
 
     var filterMenuTitle: String {
@@ -428,6 +310,14 @@ final class WorkspaceCommandRouter {
             resourceFilterFocusCount &+= 1
         case .logs:
             logFilterFocusCount &+= 1
+        }
+    }
+
+    func requestRefresh() {
+        if isLogFilterActive {
+            logRefreshCount &+= 1
+        } else {
+            send(.refresh)
         }
     }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -65,7 +66,7 @@ func classifyKubeError(err error, meta ...errorContext) *ErrorDetails {
 	if err == nil {
 		return nil
 	}
-	details := &ErrorDetails{Category: "kubernetes_error"}
+	details := &ErrorDetails{Category: protocol.ErrCategoryKubernetesError}
 	if len(meta) > 0 {
 		m := meta[0]
 		details.Verb = m.Verb
@@ -80,20 +81,20 @@ func classifyKubeError(err error, meta ...errorContext) *ErrorDetails {
 
 	switch {
 	case errors.Is(err, ErrKubeconfigMissing):
-		details.Category = "kubeconfig_missing"
+		details.Category = protocol.ErrCategoryKubeconfigMissing
 		return sanitizeErrorDetails(details)
 	case errors.Is(err, ErrKubeconfigInvalid):
-		details.Category = "kubeconfig_invalid"
+		details.Category = protocol.ErrCategoryKubeconfigInvalid
 		return sanitizeErrorDetails(details)
 	case errors.Is(err, ErrContextInvalid):
-		details.Category = "context_invalid"
+		details.Category = protocol.ErrCategoryContextInvalid
 		return sanitizeErrorDetails(details)
 	case errors.Is(err, ErrNoActiveContext):
-		details.Category = "context_not_selected"
+		details.Category = protocol.ErrCategoryContextNotSelected
 		return sanitizeErrorDetails(details)
 	case errors.Is(err, context.Canceled):
-		// Protocol v1 has no cancellation category; stay "unknown" rather than
-		// reporting the cluster as unreachable.
+		// Protocol v1 has no cancellation category; stay "kubernetes_error"
+		// rather than reporting the cluster as unreachable.
 		details.Reason = "Canceled"
 		details.Retryable = false
 		return sanitizeErrorDetails(details)
@@ -118,25 +119,25 @@ func classifyKubeError(err error, meta ...errorContext) *ErrorDetails {
 		}
 		switch {
 		case apierrors.IsForbidden(err) || status.Code == 403 || status.Reason == metav1.StatusReasonForbidden:
-			details.Category = "forbidden"
+			details.Category = protocol.ErrCategoryForbidden
 		case apierrors.IsUnauthorized(err) || status.Code == 401 || status.Reason == metav1.StatusReasonUnauthorized:
-			details.Category = "unauthorized"
+			details.Category = protocol.ErrCategoryUnauthorized
 		case apierrors.IsNotFound(err) || status.Code == 404 || status.Reason == metav1.StatusReasonNotFound:
-			details.Category = "not_found"
+			details.Category = protocol.ErrCategoryNotFound
 		case apierrors.IsResourceExpired(err) || apierrors.IsGone(err) || status.Code == 410 || status.Reason == metav1.StatusReasonExpired || status.Reason == metav1.StatusReasonGone:
-			details.Category = "conflict"
+			details.Category = protocol.ErrCategoryConflict
 			details.Retryable = true
 			details.Reason = string(metav1.StatusReasonExpired)
 		case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) || status.Code == 409 || status.Reason == metav1.StatusReasonConflict || status.Reason == metav1.StatusReasonAlreadyExists:
-			details.Category = "conflict"
+			details.Category = protocol.ErrCategoryConflict
 		case apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) || apierrors.IsMethodNotSupported(err) || apierrors.IsUnsupportedMediaType(err) ||
 			status.Code == 400 || status.Code == 405 || status.Code == 415 || status.Code == 422 ||
 			status.Reason == metav1.StatusReasonBadRequest || status.Reason == metav1.StatusReasonInvalid ||
 			status.Reason == metav1.StatusReasonMethodNotAllowed || status.Reason == metav1.StatusReasonUnsupportedMediaType:
-			details.Category = "bad_request"
+			details.Category = protocol.ErrCategoryBadRequest
 		case apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) || apierrors.IsInternalError(err) ||
 			status.Code == 408 || status.Code == 429 || status.Code == 500 || status.Code == 502 || status.Code == 503 || status.Code == 504:
-			details.Category = "unavailable"
+			details.Category = protocol.ErrCategoryUnavailable
 			details.Retryable = true
 		}
 		return sanitizeErrorDetails(details)
@@ -145,7 +146,7 @@ func classifyKubeError(err error, meta ...errorContext) *ErrorDetails {
 	if isTLSError(err) {
 		// The server could not be verified. The category stays within the
 		// protocol v1 set the app understands; retrying cannot help.
-		details.Category = "unreachable"
+		details.Category = protocol.ErrCategoryUnreachable
 		details.Reason = "TLSError"
 		details.Retryable = false
 		return sanitizeErrorDetails(details)
@@ -160,7 +161,7 @@ func classifyKubeError(err error, meta ...errorContext) *ErrorDetails {
 	}
 
 	if isTransportReachabilityError(err) {
-		details.Category = "unreachable"
+		details.Category = protocol.ErrCategoryUnreachable
 		details.Retryable = true
 		return sanitizeErrorDetails(details)
 	}
@@ -218,10 +219,10 @@ func classifyTransportAuthError(err error) (category string, statusCode int, rea
 	}
 	message := strings.ToLower(err.Error())
 	switch {
-	case containsHTTPStatusCode(message, "403"):
-		return "forbidden", 403, string(metav1.StatusReasonForbidden), true
-	case containsHTTPStatusCode(message, "401"):
-		return "unauthorized", 401, string(metav1.StatusReasonUnauthorized), true
+	case containsHTTPStatusPhrase(message, "403", "forbidden"):
+		return protocol.ErrCategoryForbidden, 403, string(metav1.StatusReasonForbidden), true
+	case containsHTTPStatusPhrase(message, "401", "unauthorized"):
+		return protocol.ErrCategoryUnauthorized, 401, string(metav1.StatusReasonUnauthorized), true
 	case strings.Contains(message, "unauthorized"),
 		strings.Contains(message, "provide credentials"),
 		strings.Contains(message, "authentication required"),
@@ -229,31 +230,62 @@ func classifyTransportAuthError(err error) (category string, statusCode int, rea
 		strings.Contains(message, "token has expired"),
 		strings.Contains(message, "invalid_token"),
 		strings.Contains(message, "invalid_grant"):
-		return "unauthorized", 401, string(metav1.StatusReasonUnauthorized), true
+		return protocol.ErrCategoryUnauthorized, 401, string(metav1.StatusReasonUnauthorized), true
 	case strings.Contains(message, "forbidden"):
-		return "forbidden", 403, string(metav1.StatusReasonForbidden), true
+		return protocol.ErrCategoryForbidden, 403, string(metav1.StatusReasonForbidden), true
 	default:
 		return "", 0, "", false
 	}
 }
 
-func containsHTTPStatusCode(message, code string) bool {
-	idx := 0
-	for idx < len(message) {
-		rel := strings.Index(message[idx:], code)
-		if rel < 0 {
-			return false
+func containsHTTPStatusPhrase(message, code, label string) bool {
+	prefixes := []string{
+		"status " + code,
+		"status: " + code,
+		"status=" + code,
+		"http " + code,
+		"http/1.0 " + code,
+		"http/1.1 " + code,
+		"http/2 " + code,
+		"code " + code,
+		"code: " + code,
+		"code=" + code,
+		"returned " + code,
+		"response " + code,
+		"token: " + code,
+	}
+	for _, prefix := range prefixes {
+		idx := strings.Index(message, prefix)
+		for idx >= 0 {
+			end := idx + len(prefix)
+			if end == len(message) || !isASCIIDigit(message[end]) {
+				return true
+			}
+			next := strings.Index(message[end:], prefix)
+			if next < 0 {
+				break
+			}
+			idx = end + next
 		}
-		start := idx + rel
-		end := start + len(code)
-		beforeOK := start == 0 || message[start-1] == ' ' || message[start-1] == '(' || message[start-1] == '[' || message[start-1] == '=' || message[start-1] == '"' || message[start-1] == '\''
-		afterOK := end == len(message) || message[end] == ' ' || message[end] == ')' || message[end] == ']' || message[end] == ',' || message[end] == ';' || message[end] == ':' || message[end] == '.' || message[end] == '"' || message[end] == '\''
-		if beforeOK && afterOK {
+	}
+	// Also accept "<code > <label>" (e.g. "401 unauthorized", "403 forbidden").
+	suffix := code + " " + label
+	idx := strings.Index(message, suffix)
+	for idx >= 0 {
+		if idx == 0 || !isASCIIDigit(message[idx-1]) {
 			return true
 		}
-		idx = start + 1
+		next := strings.Index(message[idx+len(suffix):], suffix)
+		if next < 0 {
+			break
+		}
+		idx = idx + len(suffix) + next
 	}
 	return false
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }
 
 func isTransportReachabilityError(err error) bool {
@@ -263,7 +295,7 @@ func isTransportReachabilityError(err error) bool {
 	if _, _, _, isAuth := classifyTransportAuthError(err); isAuth {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
@@ -272,6 +304,9 @@ func isTransportReachabilityError(err error) bool {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return true
+		}
 		if urlErr.Err != nil {
 			if errors.Is(urlErr.Err, context.Canceled) || isTLSError(urlErr.Err) {
 				return false
@@ -279,16 +314,40 @@ func isTransportReachabilityError(err error) bool {
 			if _, _, _, isAuth := classifyTransportAuthError(urlErr.Err); isAuth {
 				return false
 			}
+			return isTransportReachabilityError(urlErr.Err)
 		}
-		return true
+		return false
 	}
 	message := strings.ToLower(err.Error())
-	for _, needle := range []string{"connection refused", "no such host", "i/o timeout", "tls handshake timeout", "dial tcp", "eof"} {
+	for _, needle := range []string{"connection refused", "no such host", "i/o timeout", "tls handshake timeout", "dial tcp", "unexpected eof"} {
 		if strings.Contains(message, needle) {
 			return true
 		}
 	}
+	return hasWordBoundedEOF(message)
+}
+
+func hasWordBoundedEOF(message string) bool {
+	idx := 0
+	for idx < len(message) {
+		rel := strings.Index(message[idx:], "eof")
+		if rel < 0 {
+			return false
+		}
+		start := idx + rel
+		end := start + 3
+		beforeOK := start == 0 || !isWordChar(message[start-1])
+		afterOK := end == len(message) || !isWordChar(message[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		idx = start + 1
+	}
 	return false
+}
+
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func sanitizeErrorDetails(details *ErrorDetails) *ErrorDetails {
@@ -323,10 +382,10 @@ func (e sanitizedError) Unwrap() error {
 
 func kubeErrorWithContext(err error, meta errorContext) *operationError {
 	if err == nil {
-		return &operationError{code: "kubernetes_error", err: errors.New("unknown error")}
+		return &operationError{code: protocol.ErrCodeKubernetesError, err: errors.New("unknown error")}
 	}
 	return &operationError{
-		code:    "kubernetes_error",
+		code:    protocol.ErrCodeKubernetesError,
 		err:     sanitizedError{err: err},
 		details: classifyKubeError(err, meta),
 	}

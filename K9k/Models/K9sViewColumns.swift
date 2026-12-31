@@ -5,8 +5,8 @@ import Foundation
 /// `READY`) and to custom JSONPath expressions such as
 /// `POD IP:.status.podIP|R`. The browser uses this value rather than treating
 /// every configured view as one concatenated string column.
-struct K9sViewColumn: Identifiable, Hashable {
-    enum Source: Hashable {
+struct K9sViewColumn: Identifiable, Hashable, Sendable {
+    enum Source: Hashable, Sendable {
         case name, namespace, status, age, kind, apiVersion, uid, resourceVersion, labels
         case label(String)
         case projection(String)
@@ -35,7 +35,9 @@ struct K9sViewColumn: Identifiable, Hashable {
     func value(for resource: ResourceSummary) -> String {
         switch source {
         case .name: return resource.name
-        case .namespace: return resource.namespace?.isEmpty == false ? resource.namespace! : "—"
+        case .namespace:
+            if let namespace = resource.namespace, !namespace.isEmpty { return namespace }
+            return "—"
         case .status: return resource.status
         case .age: return resource.age
         case .kind: return resource.kind
@@ -76,11 +78,30 @@ struct K9sViewColumn: Identifiable, Hashable {
         }
         let left = value(for: lhs)
         let right = value(for: rhs)
-        if let leftNumber = Double(left), let rightNumber = Double(right) {
+        if let leftNumber = Double(left), let rightNumber = Double(right),
+           leftNumber.isFinite, rightNumber.isFinite {
             return leftNumber == rightNumber ? .orderedSame : (leftNumber < rightNumber ? .orderedAscending : .orderedDescending)
         }
         return left.localizedStandardCompare(right)
     }
+}
+
+struct K9sColumnSortComparator: SortComparator, Hashable, Sendable {
+    let column: K9sViewColumn
+    var order: SortOrder = .forward
+
+    func compare(_ lhs: ResourceSummary, _ rhs: ResourceSummary) -> ComparisonResult {
+        let base = column.compare(lhs, rhs)
+        guard order == .reverse else { return base }
+        switch base {
+        case .orderedAscending: return .orderedDescending
+        case .orderedDescending: return .orderedAscending
+        case .orderedSame: return .orderedSame
+        }
+    }
+}
+
+extension K9sViewColumn {
 
     /// Parses the portable subset that K9k can project efficiently for every
     /// row. Invalid, array/filter, and unknown renderer expressions return nil
@@ -191,16 +212,34 @@ struct K9sViewColumn: Identifiable, Hashable {
             switch type.kind.lowercased() {
             case "deployment", "statefulset", "replicaset", "replicationcontroller":
                 .ready(readyPath: "status.readyReplicas", desiredPath: "spec.replicas")
+            case "daemonset":
+                .ready(readyPath: "status.numberReady", desiredPath: "status.desiredNumberScheduled")
             default: nil
             }
         case "REPLICAS", "DESIRED":
-            ["deployment", "statefulset", "replicaset", "replicationcontroller"].contains(type.kind.lowercased()) ? .projection("spec.replicas") : nil
+            switch type.kind.lowercased() {
+            case "deployment", "statefulset", "replicaset", "replicationcontroller": .projection("spec.replicas")
+            case "daemonset": .projection("status.desiredNumberScheduled")
+            default: nil
+            }
         case "AVAILABLE":
-            type.kind.lowercased() == "deployment" ? .projection("status.availableReplicas") : nil
+            switch type.kind.lowercased() {
+            case "deployment": .projection("status.availableReplicas")
+            case "daemonset": .projection("status.numberAvailable")
+            default: nil
+            }
         case "UP-TO-DATE", "UP TO DATE":
-            ["deployment", "statefulset", "daemonset"].contains(type.kind.lowercased()) ? .projection("status.updatedReplicas") : nil
+            switch type.kind.lowercased() {
+            case "deployment", "statefulset": .projection("status.updatedReplicas")
+            case "daemonset": .projection("status.updatedNumberScheduled")
+            default: nil
+            }
         case "CURRENT":
-            ["statefulset", "daemonset"].contains(type.kind.lowercased()) ? .projection("status.currentReplicas") : nil
+            switch type.kind.lowercased() {
+            case "statefulset": .projection("status.currentReplicas")
+            case "daemonset": .projection("status.currentNumberScheduled")
+            default: nil
+            }
         default: nil
         }
     }
@@ -238,7 +277,8 @@ struct K9sViewColumn: Identifiable, Hashable {
         return .projection(path)
     }
 
-    private static func isSimpleProjectionPath(_ path: String) -> Bool {
+    static func isSimpleProjectionPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.count <= 256 else { return false }
         let components = path.split(separator: ".", omittingEmptySubsequences: false)
         guard !components.isEmpty, components.count <= 12 else { return false }
         return components.allSatisfy { component in
@@ -280,20 +320,25 @@ struct K9sViewColumn: Identifiable, Hashable {
         }
     }
 
+    private static let fractionalISOStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let standardISOStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     private static func valueFromHydratedObject(_ path: String, _ raw: JSONValue?) -> String? {
         var current = raw
         for component in path.split(separator: ".") {
             current = current?.objectValue?[String(component)]
         }
         if let string = current?.stringValue { return string }
-        if let number = current?.intValue { return String(number) }
+        if let integer = current?.intValue { return String(integer) }
+        if case .number(let value) = current, value.isFinite { return String(value) }
         if let bool = current?.boolValue { return bool ? "true" : "false" }
         return nil
     }
 
     private static func relativeAge(_ string: String) -> String? {
-        let formatter = ISO8601DateFormatter()
-        guard let date = formatter.date(from: string) else { return nil }
+        guard let date = (try? fractionalISOStyle.parse(string)) ?? (try? standardISOStyle.parse(string)) else {
+            return nil
+        }
         let seconds = max(0, Int(Date().timeIntervalSince(date)))
         switch seconds {
         case ..<60: return "\(seconds)s"
@@ -301,6 +346,35 @@ struct K9sViewColumn: Identifiable, Hashable {
         case ..<86_400: return "\(seconds / 3_600)h"
         default: return "\(seconds / 86_400)d"
         }
+    }
+}
+
+private final class K9sViewRegexCache: @unchecked Sendable {
+    static let shared = K9sViewRegexCache()
+    private let lock = NSLock()
+    private let cache: NSCache<NSString, NSRegularExpression> = {
+        let cache = NSCache<NSString, NSRegularExpression>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    static func regex(for pattern: String) -> NSRegularExpression? {
+        shared.cachedRegex(for: pattern)
+    }
+
+    private func cachedRegex(for pattern: String) -> NSRegularExpression? {
+        let key = pattern as NSString
+        lock.lock()
+        let existing = cache.object(forKey: key)
+        lock.unlock()
+        if let existing {
+            return existing
+        }
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+        lock.lock()
+        cache.setObject(compiled, forKey: key)
+        lock.unlock()
+        return compiled
     }
 }
 
@@ -324,7 +398,7 @@ extension K9sConfigSummary {
             guard parts.count == 2 else { return (view, baseScore) }
             let pattern = String(parts[1])
             guard !selectedNamespace.isEmpty,
-                  let expression = try? NSRegularExpression(pattern: pattern),
+                  let expression = K9sViewRegexCache.regex(for: pattern),
                   expression.firstMatch(in: selectedNamespace, range: NSRange(selectedNamespace.startIndex..., in: selectedNamespace)) != nil
             else { return nil }
             return (view, baseScore + 100 + pattern.count)

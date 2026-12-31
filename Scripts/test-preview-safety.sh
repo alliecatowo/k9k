@@ -9,10 +9,17 @@
 # never launches GUI apps, and never builds Xcode or Go targets.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-preview-safety.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+# shellcheck disable=SC2329
+cleanup() {
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Isolate HOME/XDG/KUBECONFIG and scrub proxy overrides.
 mkdir -p "$scratch/home/.kube" "$scratch/home/.config" "$scratch/stub-bin"
@@ -455,12 +462,16 @@ if grep -q -- '--verify-archive' "$pkg"; then
     "$pkg" --verify-archive "$scratch/does-not-exist.zip"
 
   printf 'not-a-zip\n' > "$scratch/corrupt.zip"
+  printf '%s  corrupt.zip\n' "$(shasum -a 256 "$scratch/corrupt.zip" | awk '{print $1}')" > "$scratch/corrupt.zip.sha256"
   assert_rejected "package-preview.sh --verify-archive rejects corrupt zip" \
     "$pkg" --verify-archive "$scratch/corrupt.zip"
 
   mkdir -p "$scratch/empty-payload/unrelated"
   printf 'hello\n' > "$scratch/empty-payload/unrelated/file.txt"
   ditto -c -k "$scratch/empty-payload" "$scratch/no-app.zip"
+  assert_rejected "package-preview.sh --verify-archive rejects zip missing .sha256 sidecar" \
+    "$pkg" --verify-archive "$scratch/no-app.zip"
+  printf '%s  no-app.zip\n' "$(shasum -a 256 "$scratch/no-app.zip" | awk '{print $1}')" > "$scratch/no-app.zip.sha256"
   assert_rejected "package-preview.sh --verify-archive rejects zip missing K9k.app" \
     "$pkg" --verify-archive "$scratch/no-app.zip"
 
@@ -493,6 +504,7 @@ if grep -q -- '--verify-archive' "$pkg"; then
   chmod 755 "$bad_plist_stage/Contents/MacOS/K9k" "$bad_plist_stage/Contents/Resources/k9k-core"
   printf 'not-a-valid-plist<<<\n' > "$bad_plist_stage/Contents/Info.plist"
   ditto -c -k --keepParent --norsrc --noextattr "$bad_plist_stage" "$scratch/tampered-bad-plist.zip"
+  printf '%s  tampered-bad-plist.zip\n' "$(shasum -a 256 "$scratch/tampered-bad-plist.zip" | awk '{print $1}')" > "$scratch/tampered-bad-plist.zip.sha256"
   assert_rejected "package-preview.sh --verify-archive rejects tampered zip with invalid Info.plist" \
     "$pkg" --verify-archive "$scratch/tampered-bad-plist.zip"
 
@@ -519,6 +531,7 @@ if grep -q -- '--verify-archive' "$pkg"; then
 </plist>
 EOF
   ditto -c -k --keepParent --norsrc --noextattr "$unsigned_stage" "$scratch/tampered-unsigned.zip"
+  printf '%s  tampered-unsigned.zip\n' "$(shasum -a 256 "$scratch/tampered-unsigned.zip" | awk '{print $1}')" > "$scratch/tampered-unsigned.zip.sha256"
   assert_rejected "package-preview.sh --verify-archive rejects tampered zip with unsigned binaries" \
     "$pkg" --verify-archive "$scratch/tampered-unsigned.zip"
 fi
@@ -710,6 +723,7 @@ assert_rejected "notarize.sh rejects app bundle missing executable k9k-core befo
   APPLE_APP_PASSWORD="synthetic-not-a-password" \
   "$notarize_script" "$empty_notarize_app"
 
+# shellcheck disable=SC2016
 if ruby -e '
   text = File.read(ARGV[0])
   helper_idx = text.index(/codesign\s+--force\s+--timestamp\s+--options\s+runtime(?:[^\n]|\\\n)*k9k-core/)
@@ -718,16 +732,40 @@ if ruby -e '
   required = [
     "codesign --verify --deep --strict",
     "xcrun notarytool submit",
+    "--keychain-profile",
     "xcrun stapler staple",
+    "xcrun stapler validate",
     "spctl --assess --type execute"
   ]
   missing = required.reject { |tok| text.include?(tok) }
   abort("notarize.sh missing required commands: #{missing.join(", ")}") unless missing.empty?
+  if text.include?("--password \"$APPLE_APP_PASSWORD\"")
+    abort("notarize.sh must not pass APPLE_APP_PASSWORD via CLI argv")
+  end
 ' "$notarize_script"; then
   pass_test "Scripts/notarize.sh enforces inside-out hardened runtime signing, notarytool, stapler, and spctl"
 else
   fail_test "Scripts/notarize.sh enforces inside-out hardened runtime signing, notarytool, stapler, and spctl"
 fi
+
+# Verify shared path-guard rejects real-account ~/.kube even when HOME is overridden (CI-02)
+# and rejects symlinked parent directories / sym/../real traversal (CI-18).
+real_acct_home=$(ruby "$root/Scripts/lib/path-guard.rb" real-home)
+mkdir -p "$scratch/fake-home" "$scratch/real-parent"
+ln -s "$scratch/real-parent" "$scratch/sym-parent"
+printf '#!/bin/sh\nexit 0\n' > "$scratch/real-parent/helper"
+chmod 755 "$scratch/real-parent/helper"
+
+assert_rejected "package-preview.sh --dry-run refuses real-account ~/.kube even when HOME is overridden" \
+  env HOME="$scratch/fake-home" "$pkg" --dry-run "$real_acct_home/.kube/preview"
+assert_rejected "qualify-preview-archive.sh --dry-run refuses real-account ~/.kube even when HOME is overridden" \
+  env HOME="$scratch/fake-home" sh "$qual" --dry-run "$real_acct_home/.kube/preview.zip"
+assert_rejected "path-guard.rb refuses real-account ~/.kube executable even when HOME is overridden" \
+  env HOME="$scratch/fake-home" ruby "$root/Scripts/lib/path-guard.rb" validate-executable "$real_acct_home/.kube/k9k-core" "K9K_CORE_PATH"
+assert_rejected "path-guard.rb refuses executable under symlinked parent directory" \
+  ruby "$root/Scripts/lib/path-guard.rb" validate-executable "$scratch/sym-parent/helper" "K9K_CORE_PATH"
+assert_rejected "path-guard.rb refuses executable via sym-parent/../real-parent traversal" \
+  ruby "$root/Scripts/lib/path-guard.rb" validate-executable "$scratch/sym-parent/../real-parent/helper" "K9K_CORE_PATH"
 
 assert_rejected "package-release.sh rejects missing version argument" \
   "$release_script"
@@ -738,6 +776,7 @@ assert_rejected "package-release.sh rejects invalid version string" \
 assert_rejected "package-release.sh rejects incomplete semver v1.2" \
   "$release_script" "v1.2" "$scratch/rel-dist"
 
+# shellcheck disable=SC2016
 if grep -Fq 'codesign --verify --deep --strict' "$release_script" \
   && grep -Fq 'NOTARIZE:-' "$release_script" \
   && grep -Fq 'Scripts/notarize.sh' "$release_script" \

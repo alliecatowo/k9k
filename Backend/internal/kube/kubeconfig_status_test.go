@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -18,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -824,5 +828,73 @@ func TestContextNamespaceMutationsValidateDNS1123(t *testing.T) {
 	}
 	if err := cluster.CopyContext("dev", "dev-default", ""); err != nil {
 		t.Fatalf("CopyContext with empty default namespace = %v", err)
+	}
+}
+
+func TestDisposableOnlyModeDanglingSymlinkCaseVariantEmptyAuthInfoAndProxy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("K9K_DISPOSABLE_ONLY", "1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+
+	// 1. Dangling symlink pointing into ~/.kube/does-not-exist must be rejected (G2-01).
+	dangling := filepath.Join(t.TempDir(), "dangling.yaml")
+	target := filepath.Join(home, ".kube", "does-not-exist")
+	if err := os.Symlink(target, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDisposablePath(dangling); err == nil {
+		t.Fatalf("validateDisposablePath(%q -> %q) unexpectedly allowed dangling symlink into ~/.kube", dangling, target)
+	}
+
+	// 2. Case-variant ~/.KUBE/config must be rejected on macOS (G2-01).
+	if goruntime.GOOS == "darwin" {
+		upperKube := filepath.Join(home, ".KUBE", "config")
+		if err := validateDisposablePath(upperKube); err == nil {
+			t.Fatalf("validateDisposablePath(%q) unexpectedly allowed case-variant ~/.KUBE/config", upperKube)
+		}
+		if err := validateDisposablePath("~/.KUBE/config"); err == nil {
+			t.Fatal("validateDisposablePath(~/.KUBE/config) unexpectedly allowed tilde case-variant")
+		}
+	}
+
+	// 3. Empty-keyed AuthInfo "" with Exec plugin or TokenFile must be rejected (G2-08).
+	execCfg := &clientcmdapi.Config{
+		CurrentContext: "dev",
+		Contexts:       map[string]*clientcmdapi.Context{"dev": {Cluster: "c1", AuthInfo: ""}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"": {Exec: &clientcmdapi.ExecConfig{Command: "/bin/echo"}}},
+	}
+	if err := validateDisposableClientConfig(execCfg, "dev", nil); err == nil {
+		t.Fatal("empty-keyed AuthInfo with Exec plugin was unexpectedly allowed")
+	}
+	tokenFileCfg := &clientcmdapi.Config{
+		CurrentContext: "dev",
+		Contexts:       map[string]*clientcmdapi.Context{"dev": {Cluster: "c1", AuthInfo: ""}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"": {TokenFile: "/tmp/secret-token"}},
+	}
+	if err := validateDisposableClientConfig(tokenFileCfg, "dev", nil); err == nil {
+		t.Fatal("empty-keyed AuthInfo with TokenFile was unexpectedly allowed")
+	}
+
+	// 4. restConfig.Proxy must override environment HTTPS_PROXY and return (nil, nil) (G2-02).
+	validCfg := &clientcmdapi.Config{
+		CurrentContext: "dev",
+		Contexts:       map[string]*clientcmdapi.Context{"dev": {Cluster: "c1", AuthInfo: "u1"}},
+		Clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://127.0.0.1:6443"}},
+		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"u1": {Token: "tok"}},
+	}
+	rc := &rest.Config{Host: "https://127.0.0.1:6443"}
+	if err := validateDisposableClientConfig(validCfg, "dev", rc); err != nil {
+		t.Fatalf("validateDisposableClientConfig(validCfg) = %v", err)
+	}
+	if rc.Proxy == nil {
+		t.Fatal("validateDisposableClientConfig must install non-nil Proxy returning (nil, nil)")
+	}
+	reqURL, _ := url.Parse("https://127.0.0.1:6443/api/v1/pods")
+	proxyURL, err := rc.Proxy(&http.Request{URL: reqURL})
+	if err != nil || proxyURL != nil {
+		t.Fatalf("rc.Proxy() = (%v, %v), want (nil, nil)", proxyURL, err)
 	}
 }

@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 
 struct CoreEnvelope: Codable {
@@ -22,51 +24,143 @@ struct CoreError: Codable, Error, LocalizedError {
     }
 }
 
+/// Process-wide reaper that terminates any live `k9k-core` helper processes on
+/// application quit even if a sheet or secondary controller is still mounted.
+private final class CoreProcessReaper: @unchecked Sendable {
+    static let shared = CoreProcessReaper()
+
+    private let lock = NSLock()
+    private var processes: [ObjectIdentifier: Process] = [:]
+    private var installedObserver = false
+
+    private init() {}
+
+    func register(_ process: Process) {
+        lock.lock()
+        processes[ObjectIdentifier(process)] = process
+        let shouldInstall = !installedObserver
+        if shouldInstall { installedObserver = true }
+        lock.unlock()
+
+        if shouldInstall {
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                CoreProcessReaper.shared.terminateAll()
+            }
+        }
+    }
+
+    func unregister(_ process: Process) {
+        lock.lock()
+        processes.removeValue(forKey: ObjectIdentifier(process))
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let active = Array(processes.values)
+        processes.removeAll()
+        lock.unlock()
+
+        for process in active where process.isRunning {
+            process.terminate()
+        }
+    }
+}
+
+/// Thread-safe handle container so `CoreClient.deinit` can detach pipe handlers
+/// and terminate a running helper cleanly under Swift 6 strict concurrency.
+private final class CoreTransportBox: @unchecked Sendable {
+    private let lock = NSLock()
+    var process: Process?
+    var input: FileHandle?
+    var output: FileHandle?
+    var diagnostics: FileHandle?
+
+    func set(process: Process, input: FileHandle, output: FileHandle, diagnostics: FileHandle) {
+        lock.lock()
+        self.process = process
+        self.input = input
+        self.output = output
+        self.diagnostics = diagnostics
+        lock.unlock()
+    }
+
+    func teardown(terminate: Bool) {
+        lock.lock()
+        let currentProcess = process
+        let currentInput = input
+        let currentOutput = output
+        let currentDiagnostics = diagnostics
+        process = nil
+        input = nil
+        output = nil
+        diagnostics = nil
+        lock.unlock()
+
+        currentOutput?.readabilityHandler = nil
+        currentDiagnostics?.readabilityHandler = nil
+        try? currentInput?.close()
+        try? currentOutput?.close()
+        try? currentDiagnostics?.close()
+        if let currentProcess {
+            CoreProcessReaper.shared.unregister(currentProcess)
+            if terminate && currentProcess.isRunning {
+                currentProcess.terminate()
+            }
+        }
+    }
+}
+
 @MainActor
 final class CoreClient {
-    /// One protocol envelope must fit comfortably below macOS pipe pressure.
-    /// The Go helper independently bounds all potentially large responses; this
-    /// is the client-side guard against a malformed or runaway child process
-    /// retaining an unbounded partial NDJSON line on the main actor.
-    private static let maximumBufferedEnvelopeBytes = 8 * 1024 * 1024
+    /// One protocol envelope must fit within Go's `maxRequestBytes` (16 MiB).
+    private static let maximumBufferedEnvelopeBytes = 16 * 1024 * 1024
+    private nonisolated static let pipeReadChunkBytes = 65_536
+
+    private static let ignoreSIGPIPE: Void = {
+        signal(SIGPIPE, SIG_IGN)
+    }()
+
+    private static let processConfiguration = AppRuntimeConfiguration.fromProcess()
 
     // The helper's read-only switch deliberately lives in its own process. A
     // view that creates a short-lived CoreClient must therefore inherit the
     // same policy as the main ClusterStore client before it can do anything
-    // else. Keep the desired value in this app-wide actor-isolated state,
-    // rather than trusting each feature view to remember a setup request.
+    // else.
     private static var applicationReadOnlyPolicy: Bool = {
-        let config = AppRuntimeConfiguration.fromProcess()
-        if let override = config.initialReadOnlyOverride { return override }
-        return config.isDisposableOnly ? false : UserDefaults.standard.bool(forKey: "k9k.readOnly")
+        if let override = processConfiguration.initialReadOnlyOverride { return override }
+        return processConfiguration.isDisposableOnly ? false : UserDefaults.standard.bool(forKey: "k9k.readOnly")
     }()
     private static var applicationPolicyGeneration: UInt64 = 0
-    private static var applicationDisposableOnly = AppRuntimeConfiguration.fromProcess().isDisposableOnly
-    // Explicit kubeconfig override and active context are synchronized across
-    // primary, secondary, and relaunched helpers just like read-only policy, so
-    // secondary sheets never read from a stale or default user context.
+    private static var applicationDisposableOnly = processConfiguration.isDisposableOnly
     private static var applicationKubeconfigPath: String?
     private static var applicationKubeconfigGeneration: UInt64 = 0
     private static var applicationSelectedContext: String?
     private static var applicationContextGeneration: UInt64 = 0
 
+    private let transport = CoreTransportBox()
+    private let writeQueue = DispatchQueue(label: "com.k9k.coreclient.write")
+    private var readStreamContinuation: AsyncStream<(Process, Data)>.Continuation?
+    private var readConsumerTask: Task<Void, Never>?
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
     private var diagnostics: FileHandle?
     private var buffer = Data()
     private var continuations: [String: CheckedContinuation<CoreEnvelope, Error>] = [:]
-    // Reset with the transport: a relaunched helper starts writable and at its
-    // process-startup kubeconfig/context state.
     private var appliedPolicyGeneration: UInt64?
     private var appliedKubeconfigGeneration: UInt64 = 0
     private var appliedContextGeneration: UInt64 = 0
     var onEvent: ((CoreEnvelope) -> Void)?
 
-    /// Updates the desired policy synchronously on the main actor. Existing
-    /// helpers replay it on their next request; fresh helpers replay it before
-    /// their first normal request. This makes a Settings toggle global without
-    /// requiring views with secondary clients to coordinate manually.
+    deinit {
+        transport.teardown(terminate: true)
+    }
+
     static func setApplicationReadOnlyPolicy(_ enabled: Bool) {
         guard applicationReadOnlyPolicy != enabled else { return }
         applicationReadOnlyPolicy = enabled
@@ -87,10 +181,10 @@ final class CoreClient {
         applicationContextGeneration = 0
     }
 
-    static func setApplicationKubeconfigPath(_ path: String?) {
+    static func setApplicationKubeconfigPath(_ path: String?, forceReload: Bool = false) {
         let normalized = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = (normalized?.isEmpty == false) ? normalized : nil
-        guard applicationKubeconfigPath != target else { return }
+        guard forceReload || applicationKubeconfigPath != target else { return }
         applicationKubeconfigPath = target
         applicationKubeconfigGeneration &+= 1
     }
@@ -104,82 +198,117 @@ final class CoreClient {
     }
 
     func start() throws {
+        _ = Self.ignoreSIGPIPE
         if let process, process.isRunning { return }
-        // Process termination is delivered asynchronously. If a new request
-        // arrives after a child has exited but before its handler reaches the
-        // main actor, discard the stale pipe and launch a fresh helper.
         if process != nil {
-            resetTransport()
+            resetTransport(terminate: false)
             failOutstanding(CoreError(code: "helperExited", message: "The K9k Kubernetes helper stopped unexpectedly. Retry to relaunch it."))
         }
-        guard let executable = helperURL() else { throw CoreError(code: "helperMissing", message: "K9k’s bundled helper is missing. Run `mise run build` to bundle k9k-core.") }
+        guard let executable = helperURL() else {
+            throw CoreError(code: "helperMissing", message: "K9k’s bundled helper is missing. Run `mise run build` to bundle k9k-core.")
+        }
         let newProcess = Process()
         newProcess.executableURL = executable
         newProcess.arguments = ["serve"]
         if Self.applicationDisposableOnly {
-            var environment = ProcessInfo.processInfo.environment
-            environment["K9K_DISPOSABLE_ONLY"] = "1"
-            for blocked in [
-                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                "http_proxy", "https_proxy", "all_proxy",
-                "KUBERNETES_MASTER", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT",
-                "K9S_CONFIG_DIR",
-            ] {
-                environment.removeValue(forKey: blocked)
-            }
-            for key in Array(environment.keys) where key.lowercased().hasPrefix("kubectl_") {
-                environment.removeValue(forKey: key)
-            }
-            // An inherited XDG_CONFIG_HOME inside the real account home would
-            // make the helper read and rewrite personal ~/.config/k9s files.
-            // Isolated roots (e.g. HOME=$iso XDG_CONFIG_HOME=$iso/.config) pass.
-            if let xdgConfigHome = environment["XDG_CONFIG_HOME"],
-               !AppRuntimeConfiguration.isDisposableConfigHomePermitted(xdgConfigHome) {
-                environment.removeValue(forKey: "XDG_CONFIG_HOME")
-            }
-            if let envKubeconfig = environment["KUBECONFIG"], !envKubeconfig.isEmpty {
-                let disposableBoundary = AppRuntimeConfiguration.disposable()
-                if !disposableBoundary.isPathPermitted(envKubeconfig) {
-                    environment.removeValue(forKey: "KUBECONFIG")
-                }
-            }
-            newProcess.environment = environment
+            newProcess.environment = Self.disposableEnvironment(from: ProcessInfo.processInfo.environment)
         }
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+        // Never allow a broken helper pipe to terminate the macOS GUI via SIGPIPE.
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         newProcess.standardInput = stdin
         newProcess.standardOutput = stdout
         newProcess.standardError = stderr
-        stdout.fileHandleForReading.readabilityHandler = { [weak self, weak newProcess] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            guard let newProcess else { return }
-            Task { @MainActor in self?.receive(data, from: newProcess) }
+        let (readStream, readContinuation) = AsyncStream<(Process, Data)>.makeStream()
+        readStreamContinuation = readContinuation
+        readConsumerTask = Task { @MainActor [weak self] in
+            for await (sourceProcess, data) in readStream {
+                self?.receive(data, from: sourceProcess)
+            }
         }
-        // The helper keeps stderr out of the protocol by design, but client-go
-        // and auth providers may still write diagnostics there. Always drain
-        // it so a noisy child can never block on a full pipe and appear to
-        // hang the native app. User-facing failures remain structured stdout
-        // protocol errors, never arbitrary stderr text.
+        let readFD = stdout.fileHandleForReading.fileDescriptor
+        stdout.fileHandleForReading.readabilityHandler = { [weak newProcess] handle in
+            let data = Self.readPipeChunk(fd: readFD)
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                readContinuation.finish()
+                return
+            }
+            guard let newProcess else { return }
+            readContinuation.yield((newProcess, data))
+        }
+        let stderrFD = stderr.fileHandleForReading.fileDescriptor
         stderr.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+            let data = Self.readPipeChunk(fd: stderrFD)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            }
         }
         newProcess.terminationHandler = { [weak self, weak newProcess] _ in
+            readContinuation.finish()
             guard let newProcess else { return }
             Task { @MainActor in
                 self?.helperDidExit(newProcess)
             }
         }
         try newProcess.run()
+        CoreProcessReaper.shared.register(newProcess)
         process = newProcess
         input = stdin.fileHandleForWriting
         output = stdout.fileHandleForReading
         diagnostics = stderr.fileHandleForReading
+        transport.set(
+            process: newProcess,
+            input: stdin.fileHandleForWriting,
+            output: stdout.fileHandleForReading,
+            diagnostics: stderr.fileHandleForReading
+        )
+    }
+
+    /// Performs a single POSIX `read(2)` on a readable pipe fd so it returns
+    /// available bytes immediately without blocking for `pipeReadChunkBytes`
+    /// and without raising Objective-C exceptions on closed descriptors.
+    private nonisolated static func readPipeChunk(fd: Int32) -> Data {
+        var buffer = [UInt8](repeating: 0, count: pipeReadChunkBytes)
+        while true {
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count > 0 {
+                return Data(buffer.prefix(count))
+            }
+            if count == 0 {
+                return Data()
+            }
+            if errno == EINTR {
+                continue
+            }
+            return Data()
+        }
+    }
+
+    private static func disposableEnvironment(from source: [String: String]) -> [String: String] {
+        var environment: [String: String] = ["K9K_DISPOSABLE_ONLY": "1"]
+        var allowlist: [String] = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"]
+        #if K9K_ALLOW_HELPER_OVERRIDE
+        allowlist.append(contentsOf: ["K9K_POLICY_TEST_LOG", "K9K_ENV_AUDIT_LOG", "K9K_PF_DIR", "K9K_TEST_HELPER_DIR"])
+        #endif
+        for key in allowlist {
+            if let value = source[key] {
+                environment[key] = value
+            }
+        }
+        if let xdgConfigHome = source["XDG_CONFIG_HOME"],
+           AppRuntimeConfiguration.isDisposableConfigHomePermitted(xdgConfigHome) {
+            environment["XDG_CONFIG_HOME"] = xdgConfigHome
+        }
+        if let envKubeconfig = source["KUBECONFIG"], !envKubeconfig.isEmpty,
+           AppRuntimeConfiguration.disposable().isPathPermitted(envKubeconfig) {
+            environment["KUBECONFIG"] = envKubeconfig
+        }
+        return environment
     }
 
     func stop() {
-        let current = process
-        resetTransport()
-        if current?.isRunning == true { current?.terminate() }
+        resetTransport(terminate: true)
         failOutstanding(CoreError(code: "helperStopped", message: "The K9k Kubernetes helper was stopped."))
     }
 
@@ -189,37 +318,50 @@ final class CoreClient {
             if let enabled = parameters.objectValue?["enabled"]?.boolValue {
                 Self.setApplicationReadOnlyPolicy(enabled)
             }
+            let generation = Self.applicationPolicyGeneration
             let response = try await sendRequest(operation, parameters: parameters)
             if let enabled = parameters.objectValue?["enabled"]?.boolValue,
-               enabled == Self.applicationReadOnlyPolicy {
-                appliedPolicyGeneration = Self.applicationPolicyGeneration
+               enabled == Self.applicationReadOnlyPolicy,
+               generation == Self.applicationPolicyGeneration {
+                appliedPolicyGeneration = generation
             }
             return response
         }
-        try await synchronizeApplicationReadOnlyPolicy()
+
+        let needsContext = !Self.contextIndependentOperations.contains(operation)
         if operation == "kubeconfig.reload" {
+            try await synchronizePolicyOnly()
             let response = try await sendRequest(operation, parameters: parameters)
+            let previousGen = Self.applicationKubeconfigGeneration
             if let path = parameters.objectValue?["path"]?.stringValue, !path.isEmpty {
-                Self.setApplicationKubeconfigPath(path)
+                Self.setApplicationKubeconfigPath(path, forceReload: true)
             } else if parameters.objectValue?["useDefault"]?.boolValue == true {
-                Self.setApplicationKubeconfigPath(nil)
+                Self.setApplicationKubeconfigPath(nil, forceReload: true)
+            } else {
+                Self.setApplicationKubeconfigPath(Self.applicationKubeconfigPath, forceReload: true)
             }
-            appliedKubeconfigGeneration = Self.applicationKubeconfigGeneration
+            if Self.applicationKubeconfigGeneration == previousGen &+ 1 {
+                appliedKubeconfigGeneration = Self.applicationKubeconfigGeneration
+            }
             appliedContextGeneration = 0
             return response
         }
-        try await synchronizeApplicationKubeconfig()
+
         if operation == "context.select" {
+            try await synchronizeSessionState(needsContext: false)
+            let previousContextGen = Self.applicationContextGeneration
             let response = try await sendRequest(operation, parameters: parameters)
             if let name = parameters.objectValue?["name"]?.stringValue, !name.isEmpty {
                 Self.setApplicationSelectedContext(name)
-                appliedContextGeneration = Self.applicationContextGeneration
+                if Self.applicationContextGeneration == previousContextGen
+                    || Self.applicationContextGeneration == previousContextGen &+ 1 {
+                    appliedContextGeneration = Self.applicationContextGeneration
+                }
             }
             return response
         }
-        if !Self.contextIndependentOperations.contains(operation) {
-            try await synchronizeApplicationSelectedContext()
-        }
+
+        try await synchronizeSessionState(needsContext: needsContext)
         return try await sendRequest(operation, parameters: parameters)
     }
 
@@ -227,82 +369,95 @@ final class CoreClient {
         "health", "health.ping", "ping",
         "kubeconfig.status", "kubeconfig.reload",
         "context.list", "context.inspect",
+        "context.update", "context.rename", "context.copy", "context.delete",
         "config.summary", "config.document", "config.write",
+        "exec.stdin", "exec.stdin.close", "exec.resize",
         "helm.repository.inspect", "stream.cancel",
     ]
 
-    /// Explicit synchronization is useful after the Settings toggle changes,
-    /// while `request` still calls this automatically for every non-policy
-    /// operation. The latter is the safety boundary for secondary sheets and
-    /// helper relaunches.
-    func synchronizeApplicationReadOnlyPolicy() async throws {
+    /// Replays policy, kubeconfig, and (when required) selected context until
+    /// all applicable generations match simultaneously so a read-only toggle
+    /// made during a kubeconfig/context await can never slip through.
+    private func synchronizeSessionState(needsContext: Bool) async throws {
+        try start()
+        while appliedPolicyGeneration != Self.applicationPolicyGeneration
+            || appliedKubeconfigGeneration != Self.applicationKubeconfigGeneration
+            || (needsContext && appliedContextGeneration != Self.applicationContextGeneration) {
+            if appliedPolicyGeneration != Self.applicationPolicyGeneration {
+                try await synchronizePolicyOnly()
+                continue
+            }
+            if appliedKubeconfigGeneration != Self.applicationKubeconfigGeneration {
+                let generation = Self.applicationKubeconfigGeneration
+                let path = Self.applicationKubeconfigPath
+                let params: JSONValue = if let path {
+                    .object(["path": .string(path)])
+                } else {
+                    .object(["useDefault": .bool(true)])
+                }
+                _ = try await sendRequest("kubeconfig.reload", parameters: params)
+                if generation == Self.applicationKubeconfigGeneration {
+                    appliedKubeconfigGeneration = generation
+                    appliedContextGeneration = 0
+                }
+                continue
+            }
+            if needsContext && appliedContextGeneration != Self.applicationContextGeneration {
+                let generation = Self.applicationContextGeneration
+                guard let contextName = Self.applicationSelectedContext else {
+                    appliedContextGeneration = generation
+                    continue
+                }
+                _ = try await sendRequest("context.select", parameters: .object(["name": .string(contextName)]))
+                if generation == Self.applicationContextGeneration {
+                    appliedContextGeneration = generation
+                }
+            }
+        }
+    }
+
+    private func synchronizePolicyOnly() async throws {
         try start()
         while appliedPolicyGeneration != Self.applicationPolicyGeneration {
             let generation = Self.applicationPolicyGeneration
             let enabled = Self.applicationReadOnlyPolicy
             _ = try await sendRequest("policy.readOnly", parameters: .object(["enabled": .bool(enabled)]))
-            // A Settings change can occur while the helper responds. Replay
-            // the newer value before allowing an ordinary operation through.
             if generation == Self.applicationPolicyGeneration {
                 appliedPolicyGeneration = generation
             }
         }
     }
 
-    private func synchronizeApplicationKubeconfig() async throws {
-        while appliedKubeconfigGeneration != Self.applicationKubeconfigGeneration {
-            let generation = Self.applicationKubeconfigGeneration
-            let path = Self.applicationKubeconfigPath
-            let params: JSONValue = if let path {
-                .object(["path": .string(path)])
-            } else {
-                .object(["useDefault": .bool(true)])
-            }
-            _ = try await sendRequest("kubeconfig.reload", parameters: params)
-            if generation == Self.applicationKubeconfigGeneration {
-                appliedKubeconfigGeneration = generation
-                // Reloading kubeconfig resets the helper's active context to
-                // the file's current-context; force context replay if needed.
-                appliedContextGeneration = 0
-            }
-        }
-    }
-
-    private func synchronizeApplicationSelectedContext() async throws {
-        while appliedContextGeneration != Self.applicationContextGeneration {
-            let generation = Self.applicationContextGeneration
-            guard let contextName = Self.applicationSelectedContext else {
-                appliedContextGeneration = generation
-                return
-            }
-            _ = try await sendRequest("context.select", parameters: .object(["name": .string(contextName)]))
-            if generation == Self.applicationContextGeneration {
-                appliedContextGeneration = generation
-            }
-        }
+    /// Explicit synchronization helper preserved for callers needing a barrier.
+    func synchronizeApplicationReadOnlyPolicy() async throws {
+        try await synchronizePolicyOnly()
     }
 
     private func sendRequest(_ operation: String, parameters: JSONValue) async throws -> CoreEnvelope {
         let id = UUID().uuidString
         let request = CoreRequest(version: 1, id: id, operation: operation, streamID: nil, params: parameters)
         let data = try JSONEncoder().encode(request) + Data([0x0A])
-        guard let input else { throw CoreError(code: "transport", message: "K9k could not write to its helper.") }
+        guard let handle = input, let targetProcess = process else {
+            throw CoreError(code: "transport", message: "K9k could not write to its helper.")
+        }
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
-                // Cancellation may have occurred while this request was
-                // queued for the main actor. Do not leave a continuation that
-                // only a future helper response could clear.
                 guard !Task.isCancelled else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
                 continuations[id] = continuation
-                do {
-                    try input.write(contentsOf: data)
-                } catch {
-                    continuations.removeValue(forKey: id)
-                    continuation.resume(throwing: CoreError(code: "transport", message: "K9k could not write to its helper."))
-                    handleBrokenTransport()
+                writeQueue.async { [weak self, weak targetProcess] in
+                    do {
+                        try handle.write(contentsOf: data)
+                    } catch {
+                        Task { @MainActor [weak self, weak targetProcess] in
+                            guard let self, let targetProcess, self.process === targetProcess else { return }
+                            self.continuations.removeValue(forKey: id)?
+                                .resume(throwing: CoreError(code: "transport", message: "K9k could not write to its helper."))
+                            self.handleBrokenTransport()
+                        }
+                    }
                 }
             }
         }, onCancel: { [weak self] in
@@ -310,24 +465,36 @@ final class CoreClient {
         })
     }
 
-    func cancel(streamID: String) async { _ = try? await request("stream.cancel", parameters: .object(["streamID": .string(streamID)])) }
+    func cancel(streamID: String) async {
+        // Never relaunch a stopped/dead helper solely to cancel a defunct stream.
+        guard let process, process.isRunning else { return }
+        _ = try? await sendRequest("stream.cancel", parameters: .object(["streamID": .string(streamID)]))
+    }
 
     private func receive(_ data: Data, from sourceProcess: Process) {
-        // A buffered read from an exited helper can arrive after a successful
-        // relaunch. Never let an old child's NDJSON corrupt the new session.
         guard process === sourceProcess else { return }
         buffer.append(data)
-        guard buffer.count <= Self.maximumBufferedEnvelopeBytes else {
-            handleProtocolViolation("The K9k Kubernetes helper sent an oversized or incomplete protocol message.")
-            return
-        }
         while let newline = buffer.firstIndex(of: 0x0A) {
             let line = buffer.prefix(upTo: newline)
             buffer.removeSubrange(...newline)
-            guard let envelope = try? JSONDecoder.k9k.decode(CoreEnvelope.self, from: line) else { continue }
+            guard line.count <= Self.maximumBufferedEnvelopeBytes else {
+                handleProtocolViolation("The K9k Kubernetes helper sent an oversized protocol message.")
+                return
+            }
+            guard !line.isEmpty else { continue }
+            guard let envelope = try? JSONDecoder.k9k.decode(CoreEnvelope.self, from: line) else {
+                handleProtocolViolation("The K9k Kubernetes helper sent an unreadable protocol message.")
+                return
+            }
             if envelope.type == "response", let id = envelope.id, let continuation = continuations.removeValue(forKey: id) {
                 if let error = envelope.error { continuation.resume(throwing: error) } else { continuation.resume(returning: envelope) }
-            } else { onEvent?(envelope) }
+            } else {
+                onEvent?(envelope)
+            }
+        }
+        guard buffer.count <= Self.maximumBufferedEnvelopeBytes else {
+            handleProtocolViolation("The K9k Kubernetes helper sent an oversized or incomplete protocol message.")
+            return
         }
     }
 
@@ -342,35 +509,29 @@ final class CoreClient {
     }
 
     private func helperDidExit(_ exitedProcess: Process) {
-        // An old termination handler must never tear down a newer helper that
-        // was relaunched after a transient crash.
         guard process === exitedProcess else { return }
-        resetTransport()
+        resetTransport(terminate: false)
         failOutstanding(CoreError(code: "helperExited", message: "The K9k Kubernetes helper stopped unexpectedly. Retry to relaunch it."))
     }
 
     private func handleBrokenTransport() {
-        let current = process
-        resetTransport()
-        if current?.isRunning == true { current?.terminate() }
+        resetTransport(terminate: true)
         failOutstanding(CoreError(code: "transport", message: "K9k lost its connection to the Kubernetes helper. Retry to relaunch it."))
     }
 
     private func handleProtocolViolation(_ message: String) {
-        let current = process
-        resetTransport()
-        if current?.isRunning == true { current?.terminate() }
+        resetTransport(terminate: true)
         failOutstanding(CoreError(code: "protocol", message: message))
     }
 
-    private func resetTransport() {
-        input?.closeFile()
+    private func resetTransport(terminate: Bool) {
+        readStreamContinuation?.finish()
+        readStreamContinuation = nil
+        readConsumerTask?.cancel()
+        readConsumerTask = nil
+        transport.teardown(terminate: terminate)
         input = nil
-        output?.readabilityHandler = nil
-        output?.closeFile()
         output = nil
-        diagnostics?.readabilityHandler = nil
-        diagnostics?.closeFile()
         diagnostics = nil
         process = nil
         buffer.removeAll(keepingCapacity: false)
@@ -380,8 +541,25 @@ final class CoreClient {
     }
 
     private func helperURL() -> URL? {
-        if let override = ProcessInfo.processInfo.environment["K9K_CORE_PATH"] { return URL(fileURLWithPath: override) }
-        return Bundle.main.resourceURL?.appending(path: "k9k-core")
+        #if DEBUG || K9K_ALLOW_HELPER_OVERRIDE
+        if let rawOverride = ProcessInfo.processInfo.environment["K9K_CORE_PATH"] {
+            let trimmed = rawOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return nil }
+            let resolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath()
+            return Self.isExecutableRegularFile(atPath: resolved.path) ? resolved : nil
+        }
+        #endif
+        guard let bundled = Bundle.main.resourceURL?.appending(path: "k9k-core") else { return nil }
+        return Self.isExecutableRegularFile(atPath: bundled.path) ? bundled : nil
+    }
+
+    private static func isExecutableRegularFile(atPath path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return false
+        }
+        return fm.isExecutableFile(atPath: path)
     }
 }
 

@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -16,7 +18,7 @@ func TestLoadSummaryTreatsMissingFilesAsEmptyConfiguration(t *testing.T) {
 	if summary.Directory != directory {
 		t.Errorf("directory = %q, want %q", summary.Directory, directory)
 	}
-	if len(summary.Aliases) != 0 || len(summary.Hotkeys) != 0 || len(summary.Plugins) != 0 || len(summary.Views) != 0 {
+	if len(summary.Aliases) != 0 || len(summary.Hotkeys) != 0 || len(summary.Plugins) != 0 || len(summary.Views) != 0 || len(summary.Jumps) != 0 {
 		t.Errorf("missing configuration = %#v", summary)
 	}
 	for name, status := range summary.Files {
@@ -32,6 +34,7 @@ func TestLoadSummaryReturnsValidSiblingsWhenOneFileIsInvalid(t *testing.T) {
 	writeConfigFile(t, directory, hotkeysFile, "hotKeys:\n  logs:\n    shortCut: l\n    description: Logs\n    command: logs\n")
 	writeConfigFile(t, directory, pluginsFile, "plugins:\n  restart:\n    scopes: [deploy]\n    shortCut: shift-r\n    description: Restart\n    command: kubectl rollout restart deployment $NAME\n")
 	writeConfigFile(t, directory, viewsFile, "views: [\n")
+	writeConfigFile(t, directory, jumpsFile, "jumps:\n  v1/pods:\n    targetGVR: v1/events\n")
 
 	summary, err := LoadSummary(directory)
 	if err != nil {
@@ -45,6 +48,9 @@ func TestLoadSummaryReturnsValidSiblingsWhenOneFileIsInvalid(t *testing.T) {
 	}
 	if got := summary.Plugins; len(got) != 1 || got[0].Name != "restart" {
 		t.Errorf("plugins = %#v", got)
+	}
+	if got := summary.Jumps; len(got) != 1 || got[0].SourceGVR != "v1/pods" || got[0].TargetGVR != "v1/events" {
+		t.Errorf("jumps = %#v", got)
 	}
 	if got := summary.Files["views"]; !got.Present || got.Error == "" {
 		t.Errorf("views status = %#v, want present parse error", got)
@@ -84,9 +90,15 @@ func useOwnedAccountHome(t *testing.T) (accountHome, isolatedHome string) {
 	t.Helper()
 	accountHome = t.TempDir()
 	isolatedHome = t.TempDir()
+	accountHomeMu.Lock()
 	previous := accountHomeDirectory
 	accountHomeDirectory = func() (string, error) { return accountHome, nil }
-	t.Cleanup(func() { accountHomeDirectory = previous })
+	accountHomeMu.Unlock()
+	t.Cleanup(func() {
+		accountHomeMu.Lock()
+		accountHomeDirectory = previous
+		accountHomeMu.Unlock()
+	})
 	t.Setenv("HOME", isolatedHome)
 	return accountHome, isolatedHome
 }
@@ -131,4 +143,79 @@ func TestLoadSummaryFileErrorsRedactHomeDirectory(t *testing.T) {
 	if got == "" || strings.Contains(got, home) || !strings.Contains(got, "~/.config/k9s/aliases.yaml") {
 		t.Fatalf("aliases error = %q, want a ~ path without %q", got, home)
 	}
+}
+
+func TestSaveDocumentConcurrentWritesOnlyOneWins(t *testing.T) {
+	directory := t.TempDir()
+	initial, err := LoadDocument(directory, "aliases")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers = 8
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			content := "aliases:\n  a" + string(rune('a'+idx)) + ": v1/pods\n"
+			if _, err := SaveDocument(directory, "aliases", initial.SHA256, content); err == nil {
+				successes.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("concurrent SaveDocument successes = %d, want exactly 1", got)
+	}
+}
+
+func TestLoadSummaryLoadsPluginsDirectoryAndIgnoresRelativeXDG(t *testing.T) {
+	directory := t.TempDir()
+	pluginsDir := filepath.Join(directory, "plugins")
+	if err := os.MkdirAll(pluginsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfigFile(t, pluginsDir, "extra.yaml", "shortCut: shift-e\ndescription: Extra plugin\nscopes: [po]\ncommand: echo\n")
+	writeConfigFile(t, directory, pluginsFile, "plugins:\n  base:\n    shortCut: shift-b\n    description: Base plugin\n    scopes: [po]\n    command: echo\n")
+
+	summary, err := LoadSummary("  " + directory + "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.Plugins) != 2 || summary.Plugins[0].Name != "base" || summary.Plugins[1].Name != "extra" {
+		t.Fatalf("plugins = %#v", summary.Plugins)
+	}
+
+	home := t.TempDir()
+	t.Setenv("K9K_DISPOSABLE_ONLY", "")
+	t.Setenv("K9S_CONFIG_DIR", "")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "relative/xdg")
+	dir, err := DefaultDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".config", "k9s"); dir != want {
+		t.Fatalf("DefaultDirectory() with relative XDG = %q, want %q", dir, want)
+	}
+
+	if _, err := LoadDocument(directory, "../evil"); err == nil {
+		t.Fatal("invalid document name accepted")
+	}
+	if _, err := SaveDocument(directory, "aliases", initialSHA(t, directory), "aliases:\n  big: "+strings.Repeat("x", maxConfigFileBytes+1)+"\n"); err == nil {
+		t.Fatal("oversized SaveDocument accepted")
+	}
+}
+
+func initialSHA(t *testing.T, dir string) string {
+	t.Helper()
+	doc, err := LoadDocument(dir, "aliases")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc.SHA256
 }

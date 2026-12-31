@@ -31,19 +31,21 @@ import (
 type fakeCluster struct {
 	mu sync.Mutex
 
-	contexts       []Context
-	kubeStatus     KubeconfigStatus
-	kubeReloaded   []KubeconfigReloadRequest
-	inspection     KubeconfigContextInspection
-	namespaces     []string
-	discovery      []ResourceType
-	list           []ResourceSummary
-	listPage       ResourceListPage
-	rolloutHistory RolloutHistory
-	effectiveRBAC  EffectiveRBACAnalysis
-	object         *unstructured.Unstructured
-	objects        map[string]*unstructured.Unstructured
-	watcher        *contextWatch
+	activeContext     string
+	contexts          []Context
+	kubeStatus        KubeconfigStatus
+	kubeReloaded      []KubeconfigReloadRequest
+	inspection        KubeconfigContextInspection
+	namespaces        []string
+	discovery         []ResourceType
+	discoveryWarnings []string
+	list              []ResourceSummary
+	listPage          ResourceListPage
+	rolloutHistory    RolloutHistory
+	effectiveRBAC     EffectiveRBACAnalysis
+	object            *unstructured.Unstructured
+	objects           map[string]*unstructured.Unstructured
+	watcher           *contextWatch
 
 	kubeStatusErr, kubeReloadErr                                           error
 	contextsErr, inspectContextErr, selectErr, namespacesErr, discoveryErr error
@@ -76,10 +78,16 @@ type fakeCluster struct {
 	lists             []resourceCall
 	gets              []resourceCall
 	watches           []resourceCall
+	eventWatches      []struct{ namespace, uid, rv string }
+	eventWatcher      *contextWatch
+	eventWatchErr     error
 	deletes           []resourceCall
 	patches           []patchCall
 	accesses          []AccessCheck
 	forwards          []PortForwardRequest
+	serviceForwards   []ServiceForwardTarget
+	serviceForwardErr error
+	serviceForwardRes ServiceForwardTarget
 	metrics           []MetricsQuery
 	metricItems       []ResourceMetrics
 	drains            []NodeDrainRequest
@@ -119,6 +127,38 @@ type resourceCall struct {
 type patchCall struct {
 	resourceCall
 	patch []byte
+}
+
+func (f *fakeCluster) ActiveContextName() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeContext
+}
+
+func (f *fakeCluster) WatchEvents(_ context.Context, namespace, involvedUID, resourceVersion string) (watch.Interface, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.eventWatches = append(f.eventWatches, struct{ namespace, uid, rv string }{namespace, involvedUID, resourceVersion})
+	if f.eventWatchErr != nil {
+		return nil, f.eventWatchErr
+	}
+	if f.eventWatcher != nil {
+		return f.eventWatcher, nil
+	}
+	return newContextWatch(), nil
+}
+
+func (f *fakeCluster) ResolveServiceForward(_ context.Context, namespace, name string, servicePort int) (ServiceForwardTarget, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serviceForwards = append(f.serviceForwards, ServiceForwardTarget{Namespace: namespace, Service: name, ServicePort: servicePort})
+	if f.serviceForwardErr != nil {
+		return ServiceForwardTarget{}, f.serviceForwardErr
+	}
+	if f.serviceForwardRes.Pod != "" {
+		return f.serviceForwardRes, nil
+	}
+	return ServiceForwardTarget{Namespace: namespace, Service: name, Pod: "web-0", ServicePort: servicePort, TargetPort: servicePort}, nil
 }
 
 func (f *fakeCluster) KubeconfigStatus() (KubeconfigStatus, error) {
@@ -210,6 +250,16 @@ func (f *fakeCluster) Discovery(context.Context) ([]ResourceType, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]ResourceType(nil), f.discovery...), f.discoveryErr
+}
+
+func (f *fakeCluster) DiscoveryWithWarnings(context.Context) (DiscoveryResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	warnings := append([]string{}, f.discoveryWarnings...)
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return DiscoveryResult{Resources: append([]ResourceType(nil), f.discovery...), Warnings: warnings}, f.discoveryErr
 }
 
 func (f *fakeCluster) List(_ context.Context, gvr schema.GroupVersionResource, namespace string, namespaced bool, selector, fieldSelector string) ([]ResourceSummary, error) {
@@ -600,7 +650,7 @@ func TestServerContextSelectCancelsAllStreamsBeforeReplacingClients(t *testing.T
 	server := NewServer(client, strings.NewReader(""), &output)
 	for _, id := range []string{"watch", "logs", "exec", "attach", "forward"} {
 		streamID := id
-		if got := server.registerStream(streamID, func() { cancelled <- streamID }); got != streamRegistered {
+		if _, got := server.registerStreamWithToken(streamID, streamID, func() { cancelled <- streamID }); got != streamRegistered {
 			t.Fatalf("register %q = %v", streamID, got)
 		}
 	}
@@ -744,8 +794,8 @@ func TestProtectedReadOnlyOperationCoversMutatingAndInteractiveRoutes(t *testing
 		"resource.patch", "resource.delete", "resource.scale",
 		"manifest.apply", "manifest.applyBatch", "manifest.applyMixed", "manifest.deleteBatch",
 		"node.drain", "pod.debug", "cronjob.trigger", "deployment.rollback",
-		"exec.open", "attach.open", "portforward.open",
-		"helm.rollback", "helm.uninstall", "helm.upgrade",
+		"exec.open", "attach.open", "exec.stdin", "exec.stdin.close", "exec.resize", "portforward.open",
+		"helm.rollback", "helm.uninstall", "helm.upgrade.plan", "helm.upgrade",
 	}
 	for _, operation := range protected {
 		if !protectedReadOnlyOperation(operation) {
@@ -855,7 +905,10 @@ func TestServerRejectsMalformedAndInvalidRequests(t *testing.T) {
 func TestServerContextAndReadOperations(t *testing.T) {
 	object := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "api", "namespace": "demo"}}}
 	client := &fakeCluster{
-		contexts:   []Context{{Name: "dev", Cluster: "dev-cluster", User: "alice", Active: true}},
+		contexts: []Context{
+			{Name: "dev", Cluster: "dev-cluster", User: "alice", Active: true},
+			{Name: "prod", Cluster: "prod-cluster", User: "alice", Active: false},
+		},
 		namespaces: []string{"default", "demo"},
 		discovery:  []ResourceType{{Version: "v1", Resource: "pods", Kind: "Pod", Namespaced: true, ShortNames: []string{"po"}}},
 		list:       []ResourceSummary{{APIVersion: "v1", Kind: "Pod", Namespace: "demo", Name: "api", Status: "Running"}},
@@ -872,7 +925,7 @@ func TestServerContextAndReadOperations(t *testing.T) {
 	if got := mustObject(t, envelopeByID(t, responses, "select").Result)["selected"]; got != "prod" {
 		t.Errorf("selected = %#v", got)
 	}
-	if got := decodeResult[[]Context](t, envelopeByID(t, responses, "contexts").Result); len(got) != 1 || got[0].Name != "dev" || !got[0].Active {
+	if got := decodeResult[[]Context](t, envelopeByID(t, responses, "contexts").Result); len(got) != 2 || got[0].Name != "dev" || !got[0].Active || got[1].Name != "prod" {
 		t.Errorf("context list = %#v", got)
 	}
 	if got := decodeResult[[]string](t, envelopeByID(t, responses, "namespaces").Result); len(got) != 2 || got[1] != "demo" {
@@ -1218,7 +1271,7 @@ func TestManifestBatchMarksOnlyNewObjectsAsCreated(t *testing.T) {
 		{"missing object was created", apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, "first"), true},
 	}
 	for _, tc := range cases {
-		client := &fakeCluster{object: object, manifestErr: tc.err}
+		client := &fakeCluster{object: object, getErr: tc.err}
 		result := mustObject(t, envelopeByID(t, runRequests(t, client, apply), "apply").Result)
 		items, ok := result["items"].([]any)
 		if !ok || len(items) != 1 {
@@ -2368,7 +2421,7 @@ func TestServerKubeconfigStatusAndReloadCancelStreams(t *testing.T) {
 	server := NewServer(client, strings.NewReader(""), &output)
 	for _, id := range []string{"watch-1", "logs-1"} {
 		streamID := id
-		if got := server.registerStream(streamID, func() { cancelled <- streamID }); got != streamRegistered {
+		if _, got := server.registerStreamWithToken(streamID, streamID, func() { cancelled <- streamID }); got != streamRegistered {
 			t.Fatalf("register %q = %v", streamID, got)
 		}
 	}
@@ -2688,7 +2741,7 @@ func TestServerLogsStreamReattachAfterCompletionAndCancel(t *testing.T) {
 	if !reflect.DeepEqual(closeReasons, wantReasons) {
 		t.Fatalf("close reasons = %#v, want %#v", closeReasons, wantReasons)
 	}
-	if got := server.activeStreamCount(); got != 0 {
+	if got := testActiveStreamCount(server); got != 0 {
 		t.Fatalf("activeStreamCount = %d, want 0", got)
 	}
 }
@@ -2771,7 +2824,7 @@ func TestServerLogsMidStreamReadErrorEmitsLogsErrorAndAllowsReattach(t *testing.
 	if want := []string{"error", "completed"}; !reflect.DeepEqual(closeReasons, want) {
 		t.Fatalf("close reasons = %#v, want %#v", closeReasons, want)
 	}
-	if got := server.activeStreamCount(); got != 0 {
+	if got := testActiveStreamCount(server); got != 0 {
 		t.Fatalf("activeStreamCount = %d, want 0", got)
 	}
 }
@@ -2818,7 +2871,7 @@ func TestServerLogsRBAC403ReleasesSlotAndAllowsRecoveryReattach(t *testing.T) {
 	if details["category"] != "forbidden" || details["verb"] != "get" || details["resource"] != "pods" || details["subresource"] != "log" || details["namespace"] != "team-a" || details["name"] != "web-0" || details["scope"] != "namespace" {
 		t.Fatalf("logs-403 details = %#v", details)
 	}
-	if got := server.activeStreamCount(); got != 0 {
+	if got := testActiveStreamCount(server); got != 0 {
 		t.Fatalf("activeStreamCount after 403 = %d, want 0", got)
 	}
 
@@ -2858,7 +2911,7 @@ func TestServerLogsRBAC403ReleasesSlotAndAllowsRecoveryReattach(t *testing.T) {
 	if !sawRecoveredLine || !sawCompletedClose {
 		t.Fatalf("missing recovered log stream lifecycle (line=%t closed=%t): %#v", sawRecoveredLine, sawCompletedClose, values)
 	}
-	if got := server.activeStreamCount(); got != 0 {
+	if got := testActiveStreamCount(server); got != 0 {
 		t.Fatalf("activeStreamCount after recovery = %d, want 0", got)
 	}
 }

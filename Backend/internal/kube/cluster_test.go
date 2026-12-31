@@ -566,10 +566,14 @@ func TestMetricsClassifiesAbsentAPIAndRequiresContext(t *testing.T) {
 	if _, err := (&Cluster{}).Metrics(context.Background(), api.MetricsQuery{Resource: "pods"}); err == nil || err.Error() != "no usable Kubernetes context is selected" {
 		t.Errorf("missing context error = %v", err)
 	}
-	err := normalizeMetricsError(apierrors.NewNotFound(schema.GroupResource{Group: "metrics.k8s.io", Resource: "pods"}, "api"))
+	err := normalizeMetricsError(apierrors.NewNotFound(schema.GroupResource{Group: "metrics.k8s.io", Resource: "pods"}, ""), "")
 	var unavailable *api.MetricsUnavailableError
 	if !errors.As(err, &unavailable) {
 		t.Errorf("not found metrics API error must be unavailable, got %T: %v", err, err)
+	}
+	pod404 := normalizeMetricsError(apierrors.NewNotFound(schema.GroupResource{Group: "metrics.k8s.io", Resource: "pods"}, "new-pod"), "new-pod")
+	if errors.As(pod404, &unavailable) {
+		t.Errorf("object-level pod 404 must not be classified as MetricsUnavailableError, got %T: %v", pod404, pod404)
 	}
 }
 
@@ -874,6 +878,25 @@ func TestLocalTLSFakeAPIServerCheckAccessAndEffectiveRBACRecovery(t *testing.T) 
 					"denied":  denied,
 					"reason":  reason,
 				},
+			})
+
+		case "/apis/rbac.authorization.k8s.io/v1/rolebindings":
+			if isRestricted {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "code": 403,
+					"message": `rolebindings.rbac.authorization.k8s.io is forbidden at the cluster scope`,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "rbac.authorization.k8s.io/v1",
+				"kind":       "RoleBindingList",
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "api-pod-reader", "namespace": "team-a"},
+					"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "pod-reader"},
+					"subjects": []map[string]any{{"kind": "ServiceAccount", "name": "api", "namespace": "team-a"}},
+				}},
 			})
 
 		case "/apis/rbac.authorization.k8s.io/v1/namespaces/team-a/rolebindings":

@@ -4,12 +4,13 @@ import SwiftUI
 struct ResourceBrowserView: View {
     @Environment(ClusterStore.self) private var store
     @Binding var inspectorIsPresented: Bool
-    @Binding var destructiveConfirmation: Bool
+    var destructiveConfirmation: Binding<Bool>? = nil
+    var onRequestDelete: ((Set<ResourceSummary.ID>) -> Void)? = nil
     let availableColumnWidth: CGFloat
     var focusFilterNonce: Int = 0
     var openCustomNamespace: () -> Void = {}
     var openContextManager: () -> Void = {}
-    @State private var sortOrder = [KeyPathComparator(\ResourceSummary.name)]
+    @State private var sortOrder: [K9sColumnSortComparator] = []
     @FocusState private var filterFieldFocused: Bool
 
     var body: some View {
@@ -70,12 +71,9 @@ struct ResourceBrowserView: View {
                     let configuredColumns = customColumns.isEmpty ? K9sViewColumn.nativeColumns(for: type) : customColumns
                     let columns = columnsThatFit(configuredColumns, availableWidth: availableColumnWidth)
                     Table(store.visibleResources, selection: $store.selectedResources, sortOrder: $sortOrder) {
-                        // Native resource layouts and K9s custom views share the
-                        // same Table rendering path. No concatenated pseudo-cell
-                        // or unsupported empty renderer columns are introduced.
                         TableColumnForEach(columns) { column in
-                            TableColumn(column.title) { resource in
-                                browserCell(column, resource: resource, showsNamespaceSubtitle: customColumns.isEmpty)
+                            TableColumn(column.title, sortUsing: K9sColumnSortComparator(column: column)) { resource in
+                                ResourceBrowserCell(column: column, resource: resource, showsNamespaceSubtitle: customColumns.isEmpty)
                             }
                             .width(
                                 min: columnMinimumWidth(column),
@@ -87,27 +85,41 @@ struct ResourceBrowserView: View {
                     .tableStyle(.inset)
                     .alternatingRowBackgrounds(.disabled)
                     .scrollContentBackground(.hidden)
-                    // Keep operational row text and selection fills inside the
-                    // system-negotiated detail column. The split view already
-                    // accounts for its sidebar; adding a second inset crushes the
-                    // browser at compact widths.
                     .clipped()
-                    .onChange(of: sortOrder) { _, newOrder in store.sortResources(using: newOrder) }
+                    .onChange(of: sortOrder) { _, newOrder in
+                        guard !newOrder.isEmpty else { return }
+                        store.sortResources(using: newOrder)
+                    }
+                    .onChange(of: store.selectedResourceType?.id) { _, _ in
+                        sortOrder = []
+                    }
                     .contextMenu(forSelectionType: ResourceSummary.ID.self) { selection in
-                        Button("Copy Name") { store.copySelectedName() }
+                        Button("Copy Name") { store.copyNames(for: selection) }
+                            .disabled(selection.isEmpty)
                         Divider()
-                        Button("Delete…", role: .destructive) { destructiveConfirmation = true }
-                            .disabled(!store.canDeleteSelected || selection.isEmpty)
+                        Button("Delete…", role: .destructive) {
+                            if let onRequestDelete {
+                                onRequestDelete(selection)
+                            } else {
+                                store.selectedResources = selection
+                                destructiveConfirmation?.wrappedValue = true
+                            }
+                        }
+                        .disabled(store.isReadOnly || selection.isEmpty)
                     } primaryAction: { _ in inspectorIsPresented = true }
                     .navigationTitle(title)
                 }
             } else {
                 ContentUnavailableView("No Resource Selected", systemImage: "cube.transparent", description: Text("Choose a Kubernetes resource from the resource catalog."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .navigationTitle("K9k")
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if store.connectionState == .ready {
+            let showFilterBar = store.connectionState == .ready
+                && store.selectedResourceType != nil
+                && !(store.resourceListDiagnostic != nil && store.resources.isEmpty)
+            if showFilterBar {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Image(systemName: "line.3.horizontal.decrease.circle")
@@ -154,10 +166,14 @@ struct ResourceBrowserView: View {
                         }
                         Menu("Export") {
                             Button("Copy Visible Rows as TSV") { copyVisibleRows() }
+                                .disabled(store.visibleResources.isEmpty)
                             Divider()
                             Button("Save Visible Rows as JSON…") { saveVisibleRows(as: .json) }
+                                .disabled(store.visibleResources.isEmpty)
                             Button("Save Visible Rows as CSV…") { saveVisibleRows(as: .csv) }
+                                .disabled(store.visibleResources.isEmpty)
                             Button("Save Visible Rows as TSV…") { saveVisibleRows(as: .tsv) }
+                                .disabled(store.visibleResources.isEmpty)
                             Divider()
                             Button("Save Current Window as PNG…") { saveCurrentWindowScreenshot() }
                         }
@@ -185,8 +201,24 @@ struct ResourceBrowserView: View {
                     .padding(.vertical, 9)
                     .background(WindowBackgroundShapeStyle.windowBackground)
 
-                    if store.namespaceDiagnostic == nil && store.watchDiagnostic == nil {
+                    if store.namespaceDiagnostic == nil && store.watchDiagnostic == nil && !(store.resourceListDiagnostic != nil && !store.resources.isEmpty) {
                         Divider()
+                    }
+
+                    if let partialDiagnostic = store.resourceListDiagnostic, !store.resources.isEmpty {
+                        InlineRecoveryBanner(
+                            diagnostic: partialDiagnostic,
+                            onCheckAccess: { store.openAccessCheck(prefill: $0) },
+                            onRetry: {
+                                Task {
+                                    if partialDiagnostic.category == .unauthorized {
+                                        await store.reloadKubeconfig()
+                                    } else {
+                                        await store.loadResources()
+                                    }
+                                }
+                            }
+                        )
                     }
 
                     if let nsDiagnostic = store.namespaceDiagnostic {
@@ -287,91 +319,6 @@ struct ResourceBrowserView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func statusColor(_ status: String) -> Color {
-        switch status.lowercased() {
-        case "running", "active", "bound", "ready", "healthy", "available": .green
-        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": .red
-        case "pending", "terminating", "progressing", "containercreating", "podinitializing": .orange
-        default: .secondary
-        }
-    }
-
-    private func statusSymbol(_ status: String) -> String? {
-        switch status.lowercased() {
-        case "running", "active", "bound", "ready", "healthy", "available": "checkmark.circle.fill"
-        case "succeeded", "completed": "checkmark.circle"
-        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": "xmark.circle.fill"
-        case "pending", "terminating", "progressing", "containercreating", "podinitializing": "clock.fill"
-        default: nil
-        }
-    }
-
-    private func statusForegroundStyle(for status: String, isSelected: Bool) -> AnyShapeStyle {
-        if isSelected {
-            return AnyShapeStyle(HierarchicalShapeStyle.primary)
-        }
-        return AnyShapeStyle(statusColor(status))
-    }
-
-    private func truncationMode(for source: K9sViewColumn.Source) -> Text.TruncationMode {
-        switch source {
-        case .name, .namespace, .uid, .projection, .labels:
-            .middle
-        default:
-            .tail
-        }
-    }
-
-    /// `TableColumn` uses a deeply generic builder. Type-erasing this small
-    /// runtime-configured cell keeps custom K9s view columns scalable without
-    /// making Swift's type checker re-solve every source-kind combination.
-    private func browserCell(_ column: K9sViewColumn, resource: ResourceSummary, showsNamespaceSubtitle: Bool) -> AnyView {
-        if case .name = column.source {
-            return AnyView(VStack(alignment: .leading, spacing: 2) {
-                Text(resource.name)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(resource.name)
-                if showsNamespaceSubtitle, let namespace = resource.namespace, !namespace.isEmpty {
-                    Text(namespace)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(namespace)
-                }
-            })
-        } else if case .status = column.source {
-            let value = column.value(for: resource)
-            let isSelected = store.selectedResources.contains(resource.id)
-            let style = statusForegroundStyle(for: resource.status, isSelected: isSelected)
-            return AnyView(HStack(spacing: 5) {
-                if let symbol = statusSymbol(resource.status) {
-                    Image(systemName: symbol)
-                        .font(.caption2)
-                        .accessibilityHidden(true)
-                }
-                Text(value)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .foregroundStyle(style)
-            .frame(maxWidth: .infinity, alignment: column.rightAligned ? .trailing : .leading)
-            .help(value))
-        } else {
-            let value = column.value(for: resource)
-            return AnyView(Text(value)
-                .foregroundStyle(.primary)
-                .monospacedDigit()
-                .lineLimit(1)
-                .truncationMode(truncationMode(for: column.source))
-                .multilineTextAlignment(column.rightAligned ? .trailing : .leading)
-                .frame(maxWidth: .infinity, alignment: column.rightAligned ? .trailing : .leading)
-                .help(value))
-        }
-    }
-
     private func columnMinimumWidth(_ column: K9sViewColumn) -> CGFloat {
         switch column.source {
         case .name: WorkspaceGeometry.tableNameMinimumWidth
@@ -440,6 +387,20 @@ struct ResourceBrowserView: View {
         NSPasteboard.general.setString(tabularRows(separator: "\t"), forType: .string)
     }
 
+    private struct ExportedResourceRow: Encodable {
+        let apiVersion: String
+        let kind: String
+        let namespace: String?
+        let name: String
+        let uid: String
+        let resourceVersion: String?
+        let createdAt: Date
+        let age: String
+        let status: String
+        let labels: [String: String]?
+        let columns: [String: String]?
+    }
+
     private func saveVisibleRows(as format: ExportFormat) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "k9k-\(store.selectedResourceType?.resource ?? "resources").\(format.rawValue)"
@@ -447,6 +408,9 @@ struct ResourceBrowserView: View {
         case .json: [.json]
         case .csv: [.commaSeparatedText]
         case .tsv: [.tabSeparatedText]
+        }
+        if store.isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let contents: String
@@ -477,22 +441,56 @@ struct ResourceBrowserView: View {
     }
 
     private func tabularRows(separator: String) -> String {
-        let headers = ["Name", "Namespace", "Kind", "Status", "Age"]
-        let rows = store.visibleResources.map { [$0.name, $0.namespace ?? "", $0.kind, $0.status, $0.age] }
+        let headers: [String]
+        let rows: [[String]]
+        if let type = store.selectedResourceType {
+            let columns = store.browserColumns(for: type)
+            headers = columns.map(\.title)
+            rows = store.visibleResources.map { resource in
+                columns.map { $0.value(for: resource) }
+            }
+        } else {
+            headers = ["Name", "Namespace", "Kind", "Status", "Age"]
+            rows = store.visibleResources.map { [$0.name, $0.namespace ?? "", $0.kind, $0.status, $0.age] }
+        }
         return ([headers] + rows).map { $0.map { escaped($0, separator: separator) }.joined(separator: separator) }.joined(separator: "\n") + "\n"
     }
 
     private func escaped(_ value: String, separator: String) -> String {
-        guard separator == "," else { return value.replacing("\t", with: " ").replacing("\n", with: " ") }
-        guard value.contains(",") || value.contains("\"") || value.contains("\n") else { return value }
+        guard separator == "," else {
+            return value
+                .replacing("\t", with: " ")
+                .replacing("\n", with: " ")
+                .replacing("\r", with: " ")
+        }
+        guard value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") else {
+            return value
+        }
         return "\"\(value.replacing("\"", with: "\"\""))\""
     }
 
+    /// Lean export DTO strictly excluding `raw` so hydrated `Secret` payloads
+    /// are never serialized to disk.
     private func prettyJSONRows() -> String {
+        let leanRows = store.visibleResources.map {
+            ExportedResourceRow(
+                apiVersion: $0.apiVersion,
+                kind: $0.kind,
+                namespace: $0.namespace,
+                name: $0.name,
+                uid: $0.uid,
+                resourceVersion: $0.resourceVersion,
+                createdAt: $0.createdAt,
+                age: $0.age,
+                status: $0.status,
+                labels: $0.labels,
+                columns: $0.columns
+            )
+        }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(store.visibleResources) else { return "[]\n" }
+        guard let data = try? encoder.encode(leanRows) else { return "[]\n" }
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 }

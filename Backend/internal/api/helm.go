@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +18,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"github.com/k9k-app/k9k/backend/internal/protocol"
+	"go.yaml.in/yaml/v3"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -25,11 +27,14 @@ import (
 
 const (
 	maxHelmHistoryRevisions      = 128
+	maxHelmHistoryPages          = 10
 	maxHelmDecodedReleaseBytes   = 4 << 20
 	maxHelmSensitiveContentBytes = 1 << 20
 	maxHelmUpgradeChartBytes     = 8 << 20
 	maxHelmUpgradeValuesBytes    = 1 << 20
 	maxHelmRepositoryConfigBytes = 1 << 20
+	maxHelmRepositories          = 200
+	helmStorageSecretType        = "helm.sh/release.v1"
 	helmSensitiveContentWarning  = "This release content can contain credentials, tokens, endpoints, or other production-sensitive values."
 )
 
@@ -45,28 +50,49 @@ var (
 )
 
 // helmHistory converts Helm v3's standard Secret labels into a stable,
-// metadata-only history. It deliberately does not decode a release payload;
-// the separately gated helmInspect path verifies a selected revision before
-// reading its bounded, opt-in sensitive fields.
+// metadata-only history. It uses a bounded paginated ListPage with a label
+// selector matching both owner=helm and name=<release> and never requests raw
+// Secret payloads.
 func (s *Server) helmHistory(ctx context.Context, namespace, release string) (HelmReleaseHistory, error) {
-	secrets, err := s.cluster.List(ctx, helmSecretsGVR, namespace, true, "owner=helm", "")
-	if err != nil {
-		return HelmReleaseHistory{}, err
-	}
-
 	history := HelmReleaseHistory{Release: release, Namespace: namespace, Revisions: []HelmReleaseRevision{}}
-	for _, secret := range secrets {
-		if helmReleaseName(secret) != release {
-			continue
-		}
-		history.Total++
-		history.Revisions = append(history.Revisions, HelmReleaseRevision{
-			Revision:    helmRevision(secret),
-			Status:      helmStatus(secret),
-			StorageName: secret.Name,
-			CreatedAt:   secret.CreatedAt,
-			Age:         secret.Age,
+	selector := "owner=helm,name=" + release
+	continueToken := ""
+	for pageIndex := 0; pageIndex < maxHelmHistoryPages; pageIndex++ {
+		page, err := s.cluster.ListPage(ctx, helmSecretsGVR, namespace, true, ResourceListQuery{
+			Selector:   selector,
+			Limit:      maxResourcePageLimit,
+			Continue:   continueToken,
+			IncludeRaw: false,
 		})
+		if err != nil {
+			return HelmReleaseHistory{}, err
+		}
+		for _, secret := range page.Items {
+			if helmReleaseName(secret) != release {
+				continue
+			}
+			revNamespace := secret.Namespace
+			if revNamespace == "" {
+				revNamespace = namespace
+			}
+			history.Total++
+			history.Revisions = append(history.Revisions, HelmReleaseRevision{
+				Revision:    helmRevision(secret),
+				Status:      helmStatus(secret),
+				Namespace:   revNamespace,
+				StorageName: secret.Name,
+				CreatedAt:   secret.CreatedAt,
+				Age:         secret.Age,
+			})
+		}
+		if page.Continue == "" {
+			break
+		}
+		if pageIndex == maxHelmHistoryPages-1 {
+			history.Truncated = true
+			break
+		}
+		continueToken = page.Continue
 	}
 
 	sort.SliceStable(history.Revisions, func(i, j int) bool {
@@ -200,17 +226,17 @@ func validateHelmUninstallParams(params HelmUninstallRequest) (HelmUninstallRequ
 	return params, nil
 }
 
-func validateHelmUpgradeParams(params HelmUpgradeRequest, requirePlanDigest bool) (HelmUpgradeRequest, error) {
+func validateHelmUpgradeParams(activeContext string, params HelmUpgradeRequest, requirePlanDigest bool) (HelmUpgradeRequest, []byte, error) {
 	namespace, release, err := validateHelmHistoryParams(params.Namespace, params.Release)
 	if err != nil {
-		return HelmUpgradeRequest{}, err
+		return HelmUpgradeRequest{}, nil, err
 	}
 	params.Namespace, params.Release = namespace, release
 	params.ExpectedStorageName = strings.TrimSpace(params.ExpectedStorageName)
 	params.ValuesMode = strings.ToLower(strings.TrimSpace(params.ValuesMode))
 	params.PlanDigest = strings.ToLower(strings.TrimSpace(params.PlanDigest))
 	if params.Namespace == "" || params.ExpectedRevision < 1 || params.ExpectedStorageName == "" || len(params.ExpectedStorageName) > 253 {
-		return HelmUpgradeRequest{}, fmt.Errorf("namespace and a valid current Helm storage revision are required")
+		return HelmUpgradeRequest{}, nil, fmt.Errorf("namespace and a valid current Helm storage revision are required")
 	}
 	if params.ValuesMode == "" {
 		params.ValuesMode = "reset"
@@ -218,37 +244,52 @@ func validateHelmUpgradeParams(params HelmUpgradeRequest, requirePlanDigest bool
 	switch params.ValuesMode {
 	case "reset", "reuse", "reset-then-reuse":
 	default:
-		return HelmUpgradeRequest{}, fmt.Errorf("valuesMode must be reset, reuse, or reset-then-reuse")
+		return HelmUpgradeRequest{}, nil, fmt.Errorf("valuesMode must be reset, reuse, or reset-then-reuse")
 	}
 	if len(params.ValuesYAML) > maxHelmUpgradeValuesBytes {
-		return HelmUpgradeRequest{}, fmt.Errorf("valuesYAML exceeds the %d-byte limit", maxHelmUpgradeValuesBytes)
+		return HelmUpgradeRequest{}, nil, fmt.Errorf("valuesYAML exceeds the %d-byte limit", maxHelmUpgradeValuesBytes)
 	}
 	if len(params.ChartArchiveBase64) == 0 || len(params.ChartArchiveBase64) > base64.StdEncoding.EncodedLen(maxHelmUpgradeChartBytes) {
-		return HelmUpgradeRequest{}, fmt.Errorf("chartArchiveBase64 must contain a packaged chart no larger than %d bytes", maxHelmUpgradeChartBytes)
+		return HelmUpgradeRequest{}, nil, fmt.Errorf("chartArchiveBase64 must contain a packaged chart no larger than %d bytes", maxHelmUpgradeChartBytes)
 	}
 	archive, err := base64.StdEncoding.DecodeString(params.ChartArchiveBase64)
 	if err != nil || len(archive) == 0 || len(archive) > maxHelmUpgradeChartBytes {
-		return HelmUpgradeRequest{}, fmt.Errorf("chartArchiveBase64 is not a valid bounded packaged chart")
+		return HelmUpgradeRequest{}, nil, fmt.Errorf("chartArchiveBase64 is not a valid bounded packaged chart")
 	}
 	if requirePlanDigest {
 		if len(params.PlanDigest) != sha256.Size*2 {
-			return HelmUpgradeRequest{}, fmt.Errorf("a planDigest from helm.upgrade.plan is required")
+			return HelmUpgradeRequest{}, nil, fmt.Errorf("a planDigest from helm.upgrade.plan is required")
 		}
-		if _, err := hex.DecodeString(params.PlanDigest); err != nil {
-			return HelmUpgradeRequest{}, fmt.Errorf("planDigest must be hexadecimal")
+		provided, err := hex.DecodeString(params.PlanDigest)
+		if err != nil || len(provided) != sha256.Size {
+			return HelmUpgradeRequest{}, nil, fmt.Errorf("planDigest must be hexadecimal")
 		}
-		if !strings.EqualFold(params.PlanDigest, helmUpgradeDigest(params, archive)) {
-			return HelmUpgradeRequest{}, fmt.Errorf("planDigest does not match this exact chart, values, and release revision")
+		expected, _ := hex.DecodeString(helmUpgradeDigest(activeContext, params, archive))
+		if subtle.ConstantTimeCompare(provided, expected) != 1 {
+			return HelmUpgradeRequest{}, nil, fmt.Errorf("planDigest does not match this exact chart, values, context, and release revision")
 		}
 	}
-	return params, nil
+	return params, archive, nil
 }
 
-func helmUpgradeDigest(params HelmUpgradeRequest, archive []byte) string {
+// helmUpgradeDigest binds a reviewed upgrade plan to the active context name
+// plus every release, chart, and values field using unambiguous length-prefixed
+// framing so no boundary shift can collide.
+func helmUpgradeDigest(activeContext string, params HelmUpgradeRequest, archive []byte) string {
 	hash := sha256.New()
-	for _, value := range [][]byte{[]byte(params.Namespace), []byte{0}, []byte(params.Release), []byte{0}, []byte(params.ExpectedStorageName), []byte{0}, []byte(strconv.Itoa(params.ExpectedRevision)), []byte{0}, []byte(params.ValuesMode), []byte{0}, []byte(params.ValuesYAML), []byte{0}, archive} {
-		_, _ = hash.Write(value)
+	writePart := func(data []byte) {
+		_, _ = fmt.Fprintf(hash, "%d:", len(data))
+		_, _ = hash.Write(data)
+		_, _ = hash.Write([]byte{0})
 	}
+	writePart([]byte(activeContext))
+	writePart([]byte(params.Namespace))
+	writePart([]byte(params.Release))
+	writePart([]byte(params.ExpectedStorageName))
+	writePart([]byte(strconv.Itoa(params.ExpectedRevision)))
+	writePart([]byte(params.ValuesMode))
+	writePart([]byte(params.ValuesYAML))
+	writePart(archive)
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
 
@@ -272,14 +313,18 @@ func inspectHelmRepositoryConfig(document string) (HelmRepositoryInspection, err
 	result := HelmRepositoryInspection{Repositories: []HelmRepositorySource{}, Warnings: []string{}}
 	seen := make(map[string]struct{}, len(parsed.Repositories))
 	for _, candidate := range parsed.Repositories {
+		if len(result.Repositories) >= maxHelmRepositories {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Truncated repository list to the first %d entries.", maxHelmRepositories))
+			break
+		}
 		name, rawURL := strings.TrimSpace(candidate.Name), strings.TrimSpace(candidate.URL)
 		if name == "" || rawURL == "" {
 			result.Warnings = append(result.Warnings, "Ignored a repository entry without both a name and URL.")
 			continue
 		}
 		parsedURL, err := url.Parse(rawURL)
-		if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "https" && parsedURL.Scheme != "http") || parsedURL.User != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Ignored repository %q because its URL is not a credential-free HTTP(S) endpoint.", name))
+		if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "https" && parsedURL.Scheme != "http") || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Ignored repository %q because its URL is not a credential-free, query-free HTTP(S) endpoint.", name))
 			continue
 		}
 		key := strings.ToLower(name) + "\x00" + rawURL
@@ -313,7 +358,7 @@ func (s *Server) verifyHelmCurrentRevision(ctx context.Context, namespace, relea
 		return fmt.Errorf("%w; refresh Helm history before retrying", ErrHelmReleaseChanged)
 	}
 	switch strings.ToLower(strings.TrimSpace(current.Status)) {
-	case "uninstalled", "uninstalling", "pending-install", "pending-upgrade", "pending-rollback":
+	case "uninstalled", "uninstalling", "pending-install", "pending-upgrade", "pending-rollback", "unknown":
 		return fmt.Errorf("%w: current status is %q", ErrHelmReleaseUnsafe, current.Status)
 	}
 	// List metadata is not sufficient to trust an opaque Secret reference.
@@ -343,14 +388,30 @@ func (s *Server) checkHelmStorageAccess(ctx context.Context, namespace string, v
 	for _, verb := range verbs {
 		review, err := s.cluster.CheckAccess(ctx, AccessCheck{Verb: verb, Resource: "secrets", Namespace: namespace})
 		if err != nil {
-			return kubeError(err)
+			return kubeErrorWithContext(err, errorContext{
+				Verb: "create", Group: "authorization.k8s.io", Version: "v1",
+				Resource: "selfsubjectaccessreviews", Namespaced: boolPtr(false),
+			})
 		}
 		if !review.Allowed {
 			reason := strings.TrimSpace(review.Reason)
 			if reason == "" {
 				reason = "Kubernetes did not authorize this Helm storage action"
 			}
-			return &operationError{code: "forbidden", err: fmt.Errorf("Helm lifecycle requires secrets.%s in namespace %q: %s", verb, namespace, reason)}
+			return &operationError{
+				code: protocol.ErrCodeForbidden,
+				err:  fmt.Errorf("Helm lifecycle requires secrets.%s in namespace %q: %s", verb, namespace, reason),
+				details: &ErrorDetails{
+					Category:   protocol.ErrCategoryForbidden,
+					StatusCode: 403,
+					Verb:       verb,
+					Version:    "v1",
+					Resource:   "secrets",
+					Namespace:  namespace,
+					Scope:      "namespace",
+					Reason:     protocol.SanitizeErrorMessage(reason),
+				},
+			}
 		}
 	}
 	return nil
@@ -369,6 +430,10 @@ func (s *Server) helmInspect(ctx context.Context, request HelmReleaseInspectionR
 	if secret.GetName() != request.StorageName || secret.GetNamespace() != request.Namespace {
 		return HelmReleaseInspection{}, fmt.Errorf("Helm storage Secret identity no longer matches the selected revision")
 	}
+	secretType, _, _ := unstructured.NestedString(secret.Object, "type")
+	if secretType != helmStorageSecretType {
+		return HelmReleaseInspection{}, fmt.Errorf("requested Secret has type %q, not %q", secretType, helmStorageSecretType)
+	}
 	labels := secret.GetLabels()
 	if labels["owner"] != "helm" || helmReleaseNameFromMetadata(labels, secret.GetAnnotations()) != request.Release {
 		return HelmReleaseInspection{}, fmt.Errorf("requested Secret is not Helm storage for release %q", request.Release)
@@ -381,7 +446,7 @@ func (s *Server) helmInspect(ctx context.Context, request HelmReleaseInspectionR
 	if err != nil {
 		return HelmReleaseInspection{}, err
 	}
-	if payload.Name != request.Release || (payload.Version != 0 && payload.Version != request.Revision) {
+	if payload.Name != request.Release || payload.Version != request.Revision {
 		return HelmReleaseInspection{}, fmt.Errorf("Helm storage payload identity does not match the selected revision")
 	}
 	if payload.Namespace != "" && payload.Namespace != request.Namespace {
@@ -392,9 +457,22 @@ func (s *Server) helmInspect(ctx context.Context, request HelmReleaseInspectionR
 	if metadata == nil {
 		return HelmReleaseInspection{}, fmt.Errorf("Helm release has no chart metadata")
 	}
+	created := secret.GetCreationTimestamp().Time
+	age := "—"
+	if !created.IsZero() {
+		age = HumanDuration(created)
+	}
 	inspection := HelmReleaseInspection{
-		Release: request.Release, Namespace: request.Namespace,
-		Revision:                  HelmReleaseRevision{Revision: request.Revision, Status: helmStatusFromLabels(labels), StorageName: secret.GetName(), CreatedAt: secret.GetCreationTimestamp().Time},
+		Release:   request.Release,
+		Namespace: request.Namespace,
+		Revision: HelmReleaseRevision{
+			Revision:    request.Revision,
+			Status:      helmStatusFromLabels(labels),
+			Namespace:   secret.GetNamespace(),
+			StorageName: secret.GetName(),
+			CreatedAt:   created,
+			Age:         age,
+		},
 		Chart:                     chartMetadataProjection(metadata),
 		SensitiveContentAvailable: payload.Manifest != "" || payload.Info.Notes != "" || len(payload.Config) > 0,
 	}
@@ -479,12 +557,19 @@ func decodeHelmStorageSecret(secret *unstructured.Unstructured) (helmReleasePayl
 	if err != nil || !found || strings.TrimSpace(encodedSecretData) == "" {
 		return helmReleasePayload{}, fmt.Errorf("Helm storage Secret has no release payload")
 	}
+	maxEncodedLen := base64.StdEncoding.EncodedLen(base64.StdEncoding.EncodedLen(maxHelmDecodedReleaseBytes)) + 16
+	if len(encodedSecretData) > maxEncodedLen {
+		return helmReleasePayload{}, fmt.Errorf("Helm storage Secret exceeds the %d-byte encoded size limit", maxEncodedLen)
+	}
 	// Kubernetes serializes Secret data as base64 JSON. Helm then stores its
 	// own base64 release envelope inside that byte sequence, so two decodes are
 	// required for dynamic/unstructured client-go reads.
 	helmEnvelope, err := base64.StdEncoding.DecodeString(encodedSecretData)
 	if err != nil {
 		return helmReleasePayload{}, fmt.Errorf("decode Kubernetes Helm Secret data: %w", err)
+	}
+	if len(helmEnvelope) > base64.StdEncoding.EncodedLen(maxHelmDecodedReleaseBytes)+16 {
+		return helmReleasePayload{}, fmt.Errorf("Helm release envelope exceeds the %d-byte inspection limit", maxHelmDecodedReleaseBytes)
 	}
 	payload, err := base64.StdEncoding.DecodeString(string(helmEnvelope))
 	if err != nil {

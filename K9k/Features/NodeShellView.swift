@@ -2,43 +2,84 @@ import SwiftUI
 
 /// K9s-compatible node shell without creating an implicit privileged Pod.
 /// The operator explicitly chooses a pre-existing, trusted DaemonSet and its
-/// container; the core verifies its exact controller ownership and node
-/// placement before enabling a terminal.
+/// container; settings are scoped per active context and execution requires
+/// explicit confirmation.
 struct NodeShellView: View {
     @Environment(ClusterStore.self) private var store
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let node: ResourceSummary
     @Binding var isPresented: Bool
 
-    @AppStorage("nodeShell.trustedNamespace") private var namespace = ""
-    @AppStorage("nodeShell.trustedDaemonSet") private var daemonSet = ""
-    @AppStorage("nodeShell.trustedContainer") private var container = ""
+    @State private var namespace = ""
+    @State private var daemonSet = ""
+    @State private var container = ""
     @State private var isResolving = false
+    @State private var resolveTask: Task<Void, Never>?
+    @State private var inlineError: String?
     @State private var terminalPresented = false
     @State private var target: NodeShellTarget?
 
+    private var contextKeyPrefix: String {
+        let raw = store.selectedContext?.name ?? "default"
+        let safe = raw.replacing(/[^A-Za-z0-9._-]/, with: "_")
+        return "nodeShell.ctx.\(safe)."
+    }
+
+    private var trimmedNamespace: String { namespace.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedDaemonSet: String { daemonSet.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedContainer: String { container.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var hasInvalidNamespace: Bool {
+        !trimmedNamespace.isEmpty && !NamespaceValidator.isValidDNS1123Label(trimmedNamespace)
+    }
+
     private var configurationIsComplete: Bool {
-        !namespace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !daemonSet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !container.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !trimmedNamespace.isEmpty
+            && !hasInvalidNamespace
+            && !trimmedDaemonSet.isEmpty
+            && !trimmedContainer.isEmpty
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                if store.isReadOnly {
+                    Section {
+                        Label("Read-only Mode blocks opening node shell terminals.", systemImage: "lock.fill")
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                if let inlineError {
+                    Section {
+                        Label(inlineError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                }
+
                 Section("Selected node") {
                     LabeledContent("Name", value: node.name)
                     Text("K9k will only resolve a running shell Pod scheduled on this exact node.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
 
                 Section("Trusted shell target") {
                     TextField("Namespace", text: $namespace, prompt: Text("e.g. platform-tools"))
+                        .disabled(isResolving || store.isReadOnly)
+                    if hasInvalidNamespace {
+                        Label("Namespace “\(trimmedNamespace)” is not a valid DNS-1123 label.", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     TextField("DaemonSet", text: $daemonSet, prompt: Text("e.g. node-shell"))
+                        .disabled(isResolving || store.isReadOnly)
                     TextField("Container", text: $container, prompt: Text("e.g. shell"))
-                    Text("Choose a DaemonSet your team already deploys and trusts. K9k does not create a debug Pod, choose an image, infer a label selector, or mount host paths for node shells.")
+                        .disabled(isResolving || store.isReadOnly)
+                    Text("Saved per active Kubernetes context. Choose a DaemonSet your team already deploys and trusts; K9k never creates a debug Pod or mounts host paths.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
 
                 Section("Safety checks") {
@@ -60,10 +101,19 @@ struct NodeShellView: View {
             .formStyle(.grouped)
             .navigationTitle("Node Shell")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { isPresented = false } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") {
+                        resolveTask?.cancel()
+                        isPresented = false
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Verify & Open Terminal") { resolveTarget() }
-                        .disabled(store.isReadOnly || isResolving || !configurationIsComplete)
+                    HStack(spacing: 8) {
+                        if isResolving { ProgressView().controlSize(.small) }
+                        Button("Verify & Open Terminal") { resolveTarget() }
+                            .disabled(store.isReadOnly || isResolving || !configurationIsComplete)
+                    }
                 }
             }
             .sheet(isPresented: $terminalPresented) {
@@ -71,96 +121,90 @@ struct NodeShellView: View {
             }
         }
         .frame(minWidth: 580, minHeight: 520)
+        .onAppear { loadContextPreferences() }
+        .onDisappear { resolveTask?.cancel() }
+    }
+
+    private func loadContextPreferences() {
+        let defaults = store.preferencesStore
+        namespace = defaults.string(forKey: contextKeyPrefix + "namespace") ?? ""
+        daemonSet = defaults.string(forKey: contextKeyPrefix + "daemonSet") ?? ""
+        container = defaults.string(forKey: contextKeyPrefix + "container") ?? ""
+    }
+
+    private func persistContextPreferences() {
+        guard store.canPersistPreferences else { return }
+        let defaults = store.preferencesStore
+        defaults.set(trimmedNamespace, forKey: contextKeyPrefix + "namespace")
+        defaults.set(trimmedDaemonSet, forKey: contextKeyPrefix + "daemonSet")
+        defaults.set(trimmedContainer, forKey: contextKeyPrefix + "container")
     }
 
     private func resolveTarget() {
+        guard configurationIsComplete, !store.isReadOnly else { return }
+        persistContextPreferences()
         isResolving = true
-        let configuredNamespace = namespace.trimmingCharacters(in: .whitespacesAndNewlines)
-        let configuredDaemonSet = daemonSet.trimmingCharacters(in: .whitespacesAndNewlines)
-        let configuredContainer = container.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            target = await store.resolveNodeShell(
-                node: node.name, namespace: configuredNamespace,
-                daemonSet: configuredDaemonSet, container: configuredContainer
+        inlineError = nil
+        let configuredNamespace = trimmedNamespace
+        let configuredDaemonSet = trimmedDaemonSet
+        let configuredContainer = trimmedContainer
+        resolveTask?.cancel()
+        resolveTask = Task {
+            defer { isResolving = false }
+            let resolved = await store.resolveNodeShell(
+                node: node.name,
+                namespace: configuredNamespace,
+                daemonSet: configuredDaemonSet,
+                container: configuredContainer
             )
-            terminalPresented = target != nil
-            isResolving = false
+            guard !Task.isCancelled else { return }
+            if let resolved {
+                target = resolved
+                terminalPresented = true
+            } else if let error = store.errorMessage {
+                inlineError = SensitiveMetadataRedactor.redactText(error)
+                store.errorMessage = nil
+            } else {
+                inlineError = "Could not verify a running shell Pod matching that DaemonSet on node \(node.name)."
+            }
         }
     }
 }
 
 private struct NodeShellTerminalSessionView: View {
     @Environment(ClusterStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
     let target: NodeShellTarget
-    @State private var isStarting = false
+    @State private var selectedContainer = ""
+    @State private var access: AccessReview?
     @AppStorage("terminal.preferredShell") private var preferredShell = "/bin/sh"
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Node Shell").font(.headline)
-                    Text("\(target.node) · \(target.namespace)/\(target.pod) · \(target.container)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Label(store.activeExecStreamID == nil ? "Disconnected" : "Connected", systemImage: store.activeExecStreamID == nil ? "circle.dashed" : "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(store.activeExecStreamID == nil ? Color.secondary : Color.green)
-                Button("Close") { dismiss() }
+        ExecTerminalSheetView(
+            title: "Node Shell",
+            subtitle: "\(target.node) · \(target.namespace)/\(target.pod) · \(target.container)",
+            footerNote: "ANSI/VT terminal · direct Kubernetes exec into the verified trusted shell Pod",
+            startButtonTitle: "Start Shell",
+            access: access,
+            missingNamespace: false,
+            selectedContainer: $selectedContainer,
+            showsShellControls: true,
+            preferredShell: $preferredShell,
+            shellAccessibilityLabel: "Shell program to execute in the trusted node shell Pod",
+            confirmStartTitle: "Open privileged node shell?",
+            confirmStartMessage: {
+                let shell = ExecShellValidator.validatedProgram(preferredShell) ?? preferredShell
+                return "K9k will execute “\(shell)” inside Pod \(target.namespace)/\(target.pod) (DaemonSet \(target.daemonSet), container \(target.container)) on node \(target.node)."
             }
-            .padding()
-            Divider()
-
-            KubernetesTerminalView(
-                bindOutput: { sink in store.setTerminalOutputSink(sink) },
-                sendInput: { data in Task { await store.sendExecInput(data) } },
-                resize: { columns, rows in Task { await store.resizeExec(columns: columns, rows: rows) } }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black)
-
-            Divider()
-            HStack(spacing: 10) {
-                Text("ANSI/VT terminal · direct Kubernetes exec into the verified trusted shell Pod")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if store.activeExecStreamID == nil {
-                    TextField("Shell program", text: $preferredShell)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 180)
-                        .accessibilityLabel("Shell program to execute in the trusted node shell Pod")
-                    Button("Start Shell") { startTerminal() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(isStarting || shellProgram == nil)
-                } else {
-                    Button("Interrupt") { Task { await store.sendExecInput(Data([3])) } }
-                    Button("Disconnect", role: .destructive) { Task { await store.closeExec() } }
-                }
-            }
-            .padding()
+        ) { sessionID, shellProgram in
+            guard let shellProgram else { return }
+            await store.openNodeShell(sessionID: sessionID, target: target, command: [shellProgram])
         }
-        .frame(minWidth: 820, minHeight: 540)
-        .onDisappear {
-            store.clearTerminalOutputSink()
-            Task { await store.closeExec() }
+        .onAppear {
+            selectedContainer = target.container
         }
-    }
-
-    private func startTerminal() {
-        guard let shellProgram else { return }
-        isStarting = true
-        Task {
-            await store.openNodeShell(target: target, command: [shellProgram])
-            isStarting = false
+        .task {
+            await store.updateNodeShellAccess(for: target)
+            access = store.nodeShellAccess
         }
-    }
-
-    private var shellProgram: String? {
-        let program = preferredShell.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !program.isEmpty && !program.contains(where: { $0.isWhitespace }) ? program : nil
     }
 }

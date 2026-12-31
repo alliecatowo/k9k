@@ -29,23 +29,23 @@ Cluster → Namespace → Deployment → Inspector → Rollout / Events / Raw JS
 
 ## Production workflows
 
-- Browse built-in resources and CRDs through discovery, with live list/watch updates.
-- Filter, sort, select, export, and inspect resources without leaving the app; save named per-context production and staging query scopes.
-- Inspect syntax-highlighted raw JSON, metadata, owners, annotations, events, RBAC, rollout state, and available metrics.
+- Browse built-in resources and CRDs through discovery, with progressive list/watch updates and live `events.watch` streaming (`events.k8s.io/v1` with `core/v1` fallback).
+- Filter, interactively sort, select, export, and inspect resources without leaving the app; save named per-context production and staging query scopes.
+- Inspect syntax-highlighted raw JSON (with explicit reveal gating for Secrets and sensitive annotations), metadata, owners, annotations, live events, RBAC, rollout state, and available metrics.
 - Stream logs; open a real ANSI/VT Pod terminal; attach; add a confirmed ephemeral debug container.
 - Transfer regular files or directories directly to and from a Pod through bounded, traversal-safe tar streams over `pods/exec`.
 - Create loopback-only Pod or Service port-forwards, manage several at once, and benchmark a K9k-owned forward with a bounded session-only history, native rate chart, and explicit JSON export.
 - Scale, restart, roll back Deployments, trigger CronJobs, cordon/drain Nodes, and apply UID-protected manifests.
-- Import up to 100 mixed-resource manifests from pasted YAML, files, or a directory: live discovery resolves each GVR, every document dry-runs before a confirmed, explicitly non-atomic apply.
+- Import up to 100 mixed-resource manifests from local YAML files or directories: live discovery resolves each GVR, every document dry-runs before a confirmed, explicitly non-atomic apply, and post-apply removal is strictly restricted to newly created objects.
 - Manage kubeconfig context references graphically, including default namespace, duplicate, rename, delete, and switch.
 - See K9s aliases, custom views, jumps, hotkeys, and plugins; edit K9s-compatible configuration safely.
-- Browse metadata-only Helm release revisions, use native navigation history, and check access with a graphical `kubectl auth can-i` equivalent.
+- Browse Helm v3 Secret-backed release revisions with metadata-only defaults and explicitly acknowledged sensitive inspection (rendered manifest, `NOTES.txt`, and release values), perform confirmed Helm SDK rollbacks and typed-name history-preserving uninstalls, dry-run and apply local packaged `.tgz` chart upgrades, and inspect `repositories.yaml` offline without credentials or network fetches; use native navigation history and check access with a graphical `kubectl auth can-i` equivalent.
 
 ### Example: inspect and safely change a rollout
 
-1. Select **Deployment** in the sidebar and choose a workload.
+1. Select **Deployments** in the sidebar and choose a workload.
 2. Read readiness, revision, conditions, related events, and RBAC access in the inspector.
-3. Use **Resource Actions → Scale…**, **Restart…**, or select an inactive ReplicaSet and **Roll Back to This Revision…**.
+3. Use **Resource Actions → Scale…** or **Restart…**. To roll back to an earlier revision, either select an inactive Deployment-owned ReplicaSet and choose **Resource Actions → Roll Back to This Revision…**, or click **Load Revision History** in the Deployment inspector, open an inactive revision, and choose **Roll Back…**.
 4. Every mutating action is access-reviewed, read-only-aware, and confirmed.
 
 ### Example: work inside a production Pod
@@ -92,11 +92,23 @@ The app never reads kubeconfig credentials into Swift. The helper owns Kubernete
 
 ## Install
 
+The recommended way to evaluate K9k today is to **build, locally ad-hoc sign, and verify directly from source** on your own Mac:
+
+```sh
+mise install
+mise run bootstrap
+mise run build
+```
+
+For a verified local Release preview archive and isolated disposable launch walkthrough, follow [LOCAL_PREVIEW_DEMO.md](Docs/LOCAL_PREVIEW_DEMO.md).
+
+Prebuilt Apple Silicon release artifacts are also published on [GitHub Releases](https://github.com/alliecatowo/k9k/releases) (with `checksums.txt` and Go dependency SBOMs) and via the Homebrew cask:
+
 ```sh
 brew install --cask alliecatowo/tap/k9k
 ```
 
-Releases are Apple Silicon builds that are currently **locally ad-hoc signed only** — they are **not** Developer ID signed and **not** notarized until the Apple distribution secrets described in `Scripts/notarize.sh` are configured. Do not bypass macOS Gatekeeper or quarantine protections; to build, sign locally, and verify from source on your own Mac, follow [LOCAL_PREVIEW_DEMO.md](Docs/LOCAL_PREVIEW_DEMO.md). `checksums.txt` is attached to every release on the [Releases](https://github.com/alliecatowo/k9k/releases) page, and release builds are produced by `.github/workflows/release.yml`.
+Releases are currently **locally ad-hoc signed only** — they are **not** Developer ID signed and **not** notarized until the Apple distribution secrets described in `Scripts/notarize.sh` are configured. Do not bypass macOS Gatekeeper or quarantine protections. Release builds are produced by `.github/workflows/release.yml`.
 
 ## Build and run
 
@@ -138,9 +150,9 @@ When finished, remove `"$iso"` and, if you created the disposable `k9k-test` clu
 
 ## Parity status
 
-K9k is actively developed and deliberately candid about parity. It covers many high-value K9s workflows today, but it is not yet complete K9s parity. Notable remaining areas include remote/OCI Helm sources and non-Secret storage, Kustomize rendering, truly progressive browsing of very large resource sets, modern live Event streams, and the remainder of K9s's specialised renderers. Host SSH is an explicit handoff to macOS OpenSSH using a supplied host/alias and existing SSH configuration/agent—K9k stores no credentials and never prompts for a password. Image scanning is available only through an explicitly configured local scanner; K9k never downloads, guesses, or auto-runs one. Node Shell is available through an explicitly configured, existing trusted DaemonSet rather than an automatically created privileged Pod.
+K9k is actively developed and deliberately candid about parity. It covers many high-value K9s workflows today, but it is not yet complete K9s parity. Notable remaining areas include remote/OCI Helm sources and non-Secret storage, Kustomize rendering, multi-container merged Pod logs, the remainder of K9s's specialised renderers, independent per-window `ClusterStore` state, and Developer ID notarization. Host SSH is an explicit handoff to macOS OpenSSH using a supplied host/alias and existing SSH configuration/agent—K9k stores no credentials and never prompts for a password. Image scanning is available only through an explicitly configured local scanner; K9k never downloads, guesses, or auto-runs one. Node Shell is available through an explicitly configured, existing trusted DaemonSet rather than an automatically created privileged Pod.
 
-See [RELEASE_AUDIT.md](Docs/RELEASE_AUDIT.md) for the prioritized implementation backlog, [K9S_PARITY.md](Docs/K9S_PARITY.md) for the source-pinned capability ledger, [ARCHITECTURE.md](Docs/ARCHITECTURE.md) for design, and [IPC_PROTOCOL.md](Docs/IPC_PROTOCOL.md) for the helper contract.
+See [CHANGELOG.md](CHANGELOG.md) for release notes, [ROADMAP.md](ROADMAP.md) for upcoming milestones, [MASTER_AUDIT_INVENTORY.md](Docs/MASTER_AUDIT_INVENTORY.md) for the full audit inventory, [RELEASE_AUDIT.md](Docs/RELEASE_AUDIT.md) for the prioritized implementation backlog, [K9S_PARITY.md](Docs/K9S_PARITY.md) for the source-pinned capability ledger, [ARCHITECTURE.md](Docs/ARCHITECTURE.md) for design, and [IPC_PROTOCOL.md](Docs/IPC_PROTOCOL.md) for the helper contract.
 
 ## Provenance
 

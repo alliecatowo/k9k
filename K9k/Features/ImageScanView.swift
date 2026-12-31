@@ -1,13 +1,67 @@
 import Foundation
 import SwiftUI
 
+/// Validates container image references against a conservative OCI grammar so
+/// untrusted Pod manifests cannot smuggle local scanner sources (`file:`,
+/// `dir:`, `sbom:`, `oci-dir:`, `docker-archive:`, etc.) into Grype or Trivy.
+enum OCIImageReferenceValidator {
+    private static let blockedSchemes: Set<String> = [
+        "file", "dir", "sbom", "oci-dir", "oci-archive", "docker-archive",
+        "tar", "singularity", "podman", "docker", "registry", "http", "https",
+        "ftp", "ssh", "purl", "cpe", "root", "rootfs",
+    ]
+
+    static func isValid(_ raw: String) -> Bool {
+        guard !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return false
+        }
+        let ref = raw.trimmingCharacters(in: .whitespaces)
+        guard !ref.isEmpty else { return false }
+        guard !ref.hasPrefix("-"), !ref.hasPrefix("/") else { return false }
+        guard !ref.contains(where: \.isWhitespace) else { return false }
+        guard !ref.contains("..") else { return false }
+        guard !ref.contains("://") else { return false }
+
+        // Separate optional @digest.
+        let beforeDigest: String
+        if let atIndex = ref.firstIndex(of: "@") {
+            let digest = String(ref[ref.index(after: atIndex)...])
+            guard digest.contains(":"), !digest.contains("/") else { return false }
+            beforeDigest = String(ref[..<atIndex])
+        } else {
+            beforeDigest = ref
+        }
+        guard !beforeDigest.isEmpty else { return false }
+
+        // Inspect scheme prefix before first ':'.
+        if let colonIndex = beforeDigest.firstIndex(of: ":") {
+            let prefix = String(beforeDigest[..<colonIndex])
+            let afterColon = String(beforeDigest[beforeDigest.index(after: colonIndex)...])
+            if blockedSchemes.contains(prefix.lowercased()) {
+                return false
+            }
+            // A ':' before '/' is only valid as a registry host:port (digits only).
+            if let slashIndex = afterColon.firstIndex(of: "/") {
+                let port = String(afterColon[..<slashIndex])
+                guard !port.isEmpty, port.allSatisfy(\.isNumber), !prefix.contains("/") else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+}
+
 /// A deliberately opt-in adapter for locally installed image scanners. K9k
 /// does not ship a scanner (unlike K9s' embedded Grype path), invoke a shell,
 /// inherit cloud/Kubernetes credentials, or run a scan automatically.
 struct ImageScanView: View {
+    @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let resource: ResourceSummary
 
+    @State private var configuration = ImageScanPreferences.load()
     @State private var selectedImageIDs = Set<ImageScanTarget.ID>()
     @State private var confirmationPresented = false
     @State private var isRunning = false
@@ -18,22 +72,33 @@ struct ImageScanView: View {
     @State private var currentImage: String?
     @State private var operation: ImageScanOperation?
 
-    private var targets: [ImageScanTarget] { Self.targets(for: resource) }
-    private var configuration: ImageScanConfiguration { ImageScanPreferences.load() }
+    private var liveResource: ResourceSummary {
+        store.resource(for: resource.id) ?? resource
+    }
+
+    private var targets: [ImageScanTarget] { Self.targets(for: liveResource) }
     private var selectedTargets: [ImageScanTarget] { targets.filter { selectedImageIDs.contains($0.id) } }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if resource.raw == nil {
-                    ContentUnavailableView("Loading Resource Images", systemImage: "shippingbox", description: Text("K9k needs the selected resource's live manifest before it can extract image references."))
+                if liveResource.raw == nil {
+                    ContentUnavailableView(
+                        "Loading Resource Images",
+                        systemImage: "shippingbox",
+                        description: Text("K9k needs the selected resource's live manifest before it can extract image references.")
+                    )
                 } else if targets.isEmpty {
-                    ContentUnavailableView("No Container Images", systemImage: "shippingbox", description: Text("The selected resource does not declare Pod or workload-template container images."))
+                    ContentUnavailableView(
+                        "No Container Images",
+                        systemImage: "shippingbox",
+                        description: Text("The selected resource does not declare valid OCI container image references.")
+                    )
                 } else {
                     Form {
                         Section("Target") {
-                            LabeledContent("Resource", value: "\(resource.kind) / \(resource.name)")
-                            LabeledContent("Namespace", value: resource.namespace ?? "Cluster-scoped")
+                            LabeledContent("Resource", value: "\(liveResource.kind) / \(liveResource.name)")
+                            LabeledContent("Namespace", value: liveResource.namespace ?? "Cluster-scoped")
                         }
 
                         Section("Image references") {
@@ -47,7 +112,9 @@ struct ImageScanView: View {
                                 )) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(target.image).font(.system(.body, design: .monospaced))
-                                        Text(target.locations.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                        Text(target.locations.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                                     }
                                 }
                                 .disabled(isRunning)
@@ -60,13 +127,13 @@ struct ImageScanView: View {
                                     .foregroundStyle(.orange)
                                 Text("Set an absolute scanner path and one argument per line in Settings. Include \(ImageScanConfiguration.imagePlaceholder) where the image reference belongs. K9k never downloads or chooses a scanner for you.")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                             } else {
-                                LabeledContent("Executable", value: configuration.executablePath)
+                                LabeledContent("Executable", value: SensitiveMetadataRedactor.redactPath(configuration.executablePath))
                                 LabeledContent("Arguments", value: "\(configuration.arguments.count) configured")
-                                Text("K9k runs this exact non-shell process only after confirmation. It passes the selected image reference as an argument and gives the scanner a minimal environment without Kubernetes or cloud credential variables.")
+                                Text("K9k runs this exact non-shell process only after confirmation. stdout is parsed as Grype JSON separately from stderr. Minimal environment without Kubernetes or cloud credential variables.")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                             }
                         }
                     }
@@ -76,9 +143,15 @@ struct ImageScanView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(showingNormalizedResults && configuration.reportFormat == .grypeJSON ? "Vulnerability findings" : "Scanner output").font(.headline)
+                        Text(showingNormalizedResults && configuration.reportFormat == .grypeJSON ? "Vulnerability findings" : "Scanner output")
+                            .font(.headline)
                         Spacer()
-                        if let currentImage { Text(currentImage).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                        if let currentImage {
+                            Text(currentImage)
+                                .font(.caption)
+                                .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                                .lineLimit(1)
+                        }
                     }
                     if configuration.reportFormat == .grypeJSON, !normalizedReports.isEmpty {
                         Picker("Result presentation", selection: $showingNormalizedResults) {
@@ -87,6 +160,7 @@ struct ImageScanView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .accessibilityLabel("Result presentation")
                     }
                     if showingNormalizedResults, configuration.reportFormat == .grypeJSON, !normalizedReports.isEmpty {
                         ImageScanFindingsView(reports: normalizedReports)
@@ -105,7 +179,9 @@ struct ImageScanView: View {
             .navigationTitle("Image Scan")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }.disabled(isRunning)
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isRunning)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isRunning {
@@ -119,10 +195,22 @@ struct ImageScanView: View {
             }
         }
         .frame(minWidth: 760, minHeight: 600)
-        .onAppear { selectedImageIDs = Set(targets.map(\.id)) }
+        .interactiveDismissDisabled(isRunning)
+        .onAppear {
+            configuration = ImageScanPreferences.load()
+            selectedImageIDs = Set(targets.map(\.id))
+        }
+        .onChange(of: targets) { _, updated in
+            if selectedImageIDs.isEmpty {
+                selectedImageIDs = Set(updated.map(\.id))
+            } else {
+                selectedImageIDs = selectedImageIDs.intersection(Set(updated.map(\.id)))
+            }
+        }
         .onDisappear { operation?.cancel() }
         .confirmationDialog("Run configured image scanner?", isPresented: $confirmationPresented, titleVisibility: .visible) {
             Button("Scan \(selectedTargets.count) Image\(selectedTargets.count == 1 ? "" : "s")") { start() }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text(confirmationMessage)
         }
@@ -131,34 +219,35 @@ struct ImageScanView: View {
     private var confirmationMessage: String {
         let preview = selectedTargets.prefix(4).map(\.image).joined(separator: "\n")
         let remaining = selectedTargets.count > 4 ? "\n… and \(selectedTargets.count - 4) more" : ""
-        return "K9k will run this exact local process once per selected image:\n\n\(configuration.executablePath)\n\(configuration.arguments.joined(separator: "\n"))\n\nImages:\n\(preview)\(remaining)\n\nThe scanner may read its own cache or contact registries. K9k does not pass kubeconfig, cloud tokens, or inherited shell environment variables. Output is capped at 512 KiB per image and redacted before display."
+        return "K9k will run this exact local process once per selected image:\n\n\(configuration.executablePath)\n\(configuration.arguments.joined(separator: "\n"))\n\nImages:\n\(preview)\(remaining)\n\nThe scanner may read its own cache or contact registries. K9k does not pass kubeconfig, cloud tokens, or inherited shell environment variables. Output is redacted before display."
     }
 
     private func start() {
+        configuration = ImageScanPreferences.load()
         guard configuration.validationMessage() == nil, !selectedTargets.isEmpty else { return }
-        let configuration = configuration
-        let selectedTargets = selectedTargets
+        let config = configuration
+        let selected = selectedTargets
         let operation = ImageScanOperation()
         self.operation = operation
         output = ""
         normalizedReports = []
-        showingNormalizedResults = configuration.reportFormat == .grypeJSON
+        showingNormalizedResults = config.reportFormat == .grypeJSON
         currentImage = nil
         isRunning = true
         isCancelling = false
 
         DispatchQueue.global(qos: .userInitiated).async {
             var report = ""
-            for target in selectedTargets {
+            for target in selected {
                 if operation.isCancelled { break }
                 DispatchQueue.main.async { currentImage = target.image }
-                let result = operation.run(configuration: configuration, image: target.image)
-                let normalized = configuration.reportFormat == .grypeJSON
-                    ? ImageScanReportNormalizer.normalizeGrypeJSON(result.output, image: target.image)
+                let result = operation.run(configuration: config, image: target.image)
+                let normalized = config.reportFormat == .grypeJSON
+                    ? ImageScanReportNormalizer.normalizeGrypeJSON(result.stdout, image: target.image)
                     : nil
-                let heading = "\n$ \(configuration.executablePath) \(configuration.expandedArguments(for: target.image).joined(separator: " "))\n"
+                let heading = "\n$ \(config.executablePath) \(config.expandedArguments(for: target.image).joined(separator: " "))\n"
                 report += heading + result.renderedOutput + "\n\(result.status)\n"
-                let visibleReport = ImageScanOutputRedactor.redact(report)
+                let visibleReport = SensitiveMetadataRedactor.redactText(report)
                 DispatchQueue.main.async {
                     output = visibleReport
                     if let normalized {
@@ -168,7 +257,9 @@ struct ImageScanView: View {
                 }
             }
             DispatchQueue.main.async {
-                if operation.isCancelled && report.isEmpty { output = "Scan cancelled before a scanner process started." }
+                if operation.isCancelled && report.isEmpty {
+                    output = "Scan cancelled before a scanner process started."
+                }
                 isRunning = false
                 isCancelling = false
                 currentImage = nil
@@ -182,7 +273,7 @@ struct ImageScanView: View {
         operation?.cancel()
     }
 
-    private static func targets(for resource: ResourceSummary) -> [ImageScanTarget] {
+    static func targets(for resource: ResourceSummary) -> [ImageScanTarget] {
         guard let object = resource.raw?.objectValue else { return [] }
         let directSpec = object["spec"]?.objectValue
         let specs: [(String, [String: JSONValue]?)] = [
@@ -198,11 +289,7 @@ struct ImageScanView: View {
                 for container in spec[field]?.arrayValue ?? [] {
                     guard let container = container.objectValue,
                           let image = container["image"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !image.isEmpty,
-                          // A reference beginning with "-" would be parsed as a scanner option, and
-                          // whitespace cannot appear in a valid reference.
-                          !image.hasPrefix("-"),
-                          !image.contains(where: \.isWhitespace) else { continue }
+                          OCIImageReferenceValidator.isValid(image) else { continue }
                     if locationsByImage[image] == nil { orderedImages.append(image) }
                     let name = container["name"]?.stringValue ?? "unnamed"
                     locationsByImage[image, default: []].append("\(source) · \(title): \(name)")
@@ -225,10 +312,14 @@ struct ImageScanSettingsSection: View {
                 .textFieldStyle(.roundedBorder)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Arguments template (one argument per line)")
-                TextEditor(text: $configuration.argumentTemplate)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 72)
-                    .overlay { RoundedRectangle(cornerRadius: 6).stroke(.quaternary) }
+                SyntaxHighlightingEditor(
+                    source: $configuration.argumentTemplate,
+                    language: .plain,
+                    isEditable: true,
+                    accessibilityLabel: "Scanner arguments template"
+                )
+                .frame(minHeight: 72, maxHeight: 120)
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(.quaternary) }
                 Text("Use \(ImageScanConfiguration.imagePlaceholder) for the image reference. Example for Grype: \(ImageScanConfiguration.imagePlaceholder). Example for Trivy: `image`, then \(ImageScanConfiguration.imagePlaceholder). Arguments are never passed through a shell.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -237,7 +328,7 @@ struct ImageScanSettingsSection: View {
                 ForEach(ImageScanReportFormat.allCases) { format in Text(format.title).tag(format) }
             }
             if configuration.reportFormat == .grypeJSON {
-                Text("K9k will parse only valid Grype JSON into CVE/package/severity/fix fields. Configure Grype's JSON output yourself (for example, separate arguments `-o` and `json`); K9k does not alter or infer scanner arguments.")
+                Text("K9k will parse only valid Grype JSON from stdout into CVE/package/severity/fix fields. Configure Grype's JSON output yourself (for example, separate arguments `-o` and `json`).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -260,6 +351,7 @@ struct ImageScanSettingsSection: View {
 }
 
 private struct ImageScanFindingsView: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let reports: [ImageScanNormalizedReport]
 
     var body: some View {
@@ -269,7 +361,7 @@ private struct ImageScanFindingsView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(report.image)
                             .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                         if let diagnostic = report.diagnostic {
                             Label(diagnostic, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
@@ -292,13 +384,13 @@ private struct ImageScanFindingsView: View {
                                         Text(finding.vulnerabilityID).font(.system(.caption, design: .monospaced))
                                         Text("\(finding.package) \(finding.installedVersion)")
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                                     }
                                     Spacer(minLength: 8)
                                     if let fixedIn = finding.fixedIn, !fixedIn.isEmpty {
                                         Text("Fix: \(fixedIn)")
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                                             .lineLimit(1)
                                     }
                                 }
@@ -320,8 +412,7 @@ private struct ImageScanFindingsView: View {
         case "HIGH": .orange
         case "MEDIUM", "MODERATE": .yellow
         case "LOW": .blue
-        case "NEGLIGIBLE": .secondary
-        default: .secondary
+        default: ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         }
     }
 }
@@ -339,61 +430,121 @@ private final class ImageScanOperation: @unchecked Sendable {
     func cancel() {
         lock.lock()
         cancelled = true
-        let process = process
+        let active = process
         lock.unlock()
-        process?.terminate()
+        guard let active, active.isRunning else { return }
+        active.terminate()
+        let pid = active.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillSame = self.process?.processIdentifier == pid
+            self.lock.unlock()
+            if stillSame, kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
     }
 
     func run(configuration: ImageScanConfiguration, image: String) -> ImageScanRunResult {
-        if isCancelled { return ImageScanRunResult(output: "", status: "Cancelled.") }
+        if isCancelled { return ImageScanRunResult(stdout: "", stderr: "", status: "Cancelled.") }
         let process = Process()
-        let pipe = Pipe()
-        let collector = ImageScanOutputCollector(limit: 512 * 1024)
-        process.executableURL = URL(fileURLWithPath: configuration.executablePath.trimmingCharacters(in: .whitespacesAndNewlines))
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        let stdoutCollector = ImageScanOutputCollector(limit: FeatureLimits.maxImageScanJSONBytes)
+        let stderrCollector = ImageScanOutputCollector(limit: FeatureLimits.maxImageScanRawOutputBytes)
+
+        process.executableURL = URL(fileURLWithPath: configuration.trimmedExecutablePath)
         process.arguments = configuration.expandedArguments(for: image)
-        process.standardOutput = pipe
-        process.standardError = pipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
         process.environment = minimalEnvironment()
-        pipe.fileHandleForReading.readabilityHandler = { handle in
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if !data.isEmpty { collector.append(data) }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            stdoutCollector.append(data)
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            stderrCollector.append(data)
         }
 
         lock.lock()
-        if cancelled { lock.unlock(); pipe.fileHandleForReading.readabilityHandler = nil; return ImageScanRunResult(output: "", status: "Cancelled.") }
+        if cancelled {
+            lock.unlock()
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            return ImageScanRunResult(stdout: "", stderr: "", status: "Cancelled.")
+        }
         self.process = process
         lock.unlock()
 
         let timeoutState = ImageScanTimeoutState()
-        let timeout = DispatchWorkItem { [weak self, weak process] in
-            guard let self, let process else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
             self.lock.lock()
-            let shouldTerminate = self.process === process && !self.cancelled
+            let active = (self.process === process && !self.cancelled) ? self.process : nil
             self.lock.unlock()
-            if shouldTerminate { timeoutState.markTimedOut(); process.terminate() }
+            guard let active, active.isRunning else { return }
+            timeoutState.markTimedOut()
+            active.terminate()
+            let pid = active.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let stillSame = self.process?.processIdentifier == pid
+                self.lock.unlock()
+                if stillSame, kill(pid, 0) == 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
         }
 
         do {
             try process.run()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120, execute: timeout)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + FeatureLimits.imageScanTimeoutSeconds, execute: timeout)
             process.waitUntilExit()
         } catch {
             timeout.cancel()
-            pipe.fileHandleForReading.readabilityHandler = nil
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             clear(process)
-            return ImageScanRunResult(output: "", status: "Could not start scanner: \(error.localizedDescription)")
+            return ImageScanRunResult(stdout: "", stderr: "", status: "Could not start scanner: \(error.localizedDescription)")
         }
+
         timeout.cancel()
-        pipe.fileHandleForReading.readabilityHandler = nil
-        let trailingOutput = pipe.fileHandleForReading.availableData
-        if !trailingOutput.isEmpty { collector.append(trailingOutput) }
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        if let trailingOut = try? stdoutPipe.fileHandleForReading.readToEnd(), !trailingOut.isEmpty {
+            stdoutCollector.append(trailingOut)
+        }
+        if let trailingErr = try? stderrPipe.fileHandleForReading.readToEnd(), !trailingErr.isEmpty {
+            stderrCollector.append(trailingErr)
+        }
+        try? stdoutPipe.fileHandleForReading.close()
+        try? stderrPipe.fileHandleForReading.close()
         clear(process)
-        let suffix: String
+
+        var suffix: String
         if isCancelled { suffix = "Cancelled." }
-        else if timeoutState.didTimeOut { suffix = "Stopped after the 120-second per-image limit." }
+        else if timeoutState.didTimeOut { suffix = "Stopped after the \(Int(FeatureLimits.imageScanTimeoutSeconds))-second per-image limit." }
         else if process.terminationStatus == 0 { suffix = "Completed successfully." }
         else { suffix = "Exited with status \(process.terminationStatus)." }
-        return ImageScanRunResult(output: collector.text, status: suffix + (collector.hasTruncated ? " Output was truncated at 512 KiB." : ""))
+        if stdoutCollector.hasTruncated {
+            suffix += " stdout was truncated at \(FeatureLimits.maxImageScanJSONBytes / (1024 * 1024)) MiB."
+        }
+        if stderrCollector.hasTruncated {
+            suffix += " stderr was truncated at \(FeatureLimits.maxImageScanRawOutputBytes / 1024) KiB."
+        }
+        return ImageScanRunResult(stdout: stdoutCollector.text, stderr: stderrCollector.text, status: suffix)
     }
 
     private func clear(_ completed: Process) {
@@ -415,9 +566,24 @@ private final class ImageScanOperation: @unchecked Sendable {
 }
 
 private struct ImageScanRunResult {
-    let output: String
+    let stdout: String
+    let stderr: String
     let status: String
-    var renderedOutput: String { output.isEmpty ? "(Scanner produced no output.)" : output }
+
+    var renderedOutput: String {
+        var sections: [String] = []
+        if !stdout.isEmpty {
+            if stdout.utf8.count > FeatureLimits.maxImageScanRawOutputBytes {
+                sections.append(String(stdout.prefix(FeatureLimits.maxImageScanRawOutputBytes)) + "\n… (raw stdout preview truncated)")
+            } else {
+                sections.append(stdout)
+            }
+        }
+        if !stderr.isEmpty {
+            sections.append("[stderr]\n" + stderr)
+        }
+        return sections.isEmpty ? "(Scanner produced no output.)" : sections.joined(separator: "\n")
+    }
 }
 
 private final class ImageScanOutputCollector: @unchecked Sendable {
@@ -460,20 +626,5 @@ private final class ImageScanTimeoutState: @unchecked Sendable {
     var didTimeOut: Bool {
         lock.lock(); defer { lock.unlock() }
         return timedOut
-    }
-}
-
-private enum ImageScanOutputRedactor {
-    static func redact(_ value: String) -> String {
-        var result = value
-        let patterns = [
-            #"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s]+"#,
-            #"(?i)((?:token|password|secret|api[-_]?key)\s*[:=]\s*)[^\s,;]+"#,
-            #"(?i)(https?://)[^/@\s]+@"#,
-        ]
-        for pattern in patterns {
-            result = result.replacingOccurrences(of: pattern, with: "$1<redacted>", options: .regularExpression)
-        }
-        return result
     }
 }

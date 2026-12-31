@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
 if ! xcodebuild -version >/dev/null 2>&1; then
   echo "K9k requires Xcode 26 or later. Install it from Apple and select it with xcode-select." >&2

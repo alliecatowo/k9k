@@ -32,13 +32,26 @@ struct KubeconfigReference: Codable, Hashable {
     let name: String
     let exists: Bool
     let usedBy: [String]
+
+    init(name: String, exists: Bool, usedBy: [String]) {
+        self.name = name
+        self.exists = exists
+        self.usedBy = usedBy
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        exists = try container.decode(Bool.self, forKey: .exists)
+        usedBy = try container.decodeIfPresent([String].self, forKey: .usedBy) ?? []
+    }
 }
 
 struct KubeconfigDiagnostic: Codable, Hashable, Identifiable {
     let code: String
     let severity: String
     let message: String
-    var id: String { code }
+    var id: String { "\(code)|\(severity)|\(message)" }
 
     var symbolName: String {
         switch severity {
@@ -86,7 +99,25 @@ struct K9sHotkey: Codable, Identifiable, Hashable {
     let shortcut: String
     let description: String
     let command: String
+    let override: Bool?
+    let keepHistory: Bool?
     var id: String { name }
+
+    init(name: String, shortcut: String, description: String, command: String, override: Bool? = nil, keepHistory: Bool? = nil) {
+        self.name = name
+        self.shortcut = shortcut
+        self.description = description
+        self.command = command
+        self.override = override
+        self.keepHistory = keepHistory
+    }
+}
+
+struct K9sPluginInput: Codable, Hashable {
+    let name: String
+    let label: String
+    let type: String?
+    let defaultValue: String?
 }
 
 struct K9sPlugin: Codable, Identifiable, Hashable {
@@ -99,7 +130,41 @@ struct K9sPlugin: Codable, Identifiable, Hashable {
     let background: Bool
     let confirm: Bool?
     let dangerous: Bool
+    let override: Bool?
+    let overwriteOutput: Bool?
+    let pipes: Bool?
+    let inputs: [K9sPluginInput]?
     var id: String { name }
+
+    init(
+        name: String,
+        scopes: [String],
+        shortcut: String,
+        description: String,
+        command: String,
+        args: [String],
+        background: Bool,
+        confirm: Bool?,
+        dangerous: Bool,
+        override: Bool? = nil,
+        overwriteOutput: Bool? = nil,
+        pipes: Bool? = nil,
+        inputs: [K9sPluginInput]? = nil
+    ) {
+        self.name = name
+        self.scopes = scopes
+        self.shortcut = shortcut
+        self.description = description
+        self.command = command
+        self.args = args
+        self.background = background
+        self.confirm = confirm
+        self.dangerous = dangerous
+        self.override = override
+        self.overwriteOutput = overwriteOutput
+        self.pipes = pipes
+        self.inputs = inputs
+    }
 }
 
 struct K9sCustomView: Codable, Identifiable, Hashable {
@@ -128,10 +193,28 @@ struct ResourceType: Codable, Identifiable, Hashable {
     var id: String { "\(group)/\(version)/\(resource)" }
     var gvr: String { group.isEmpty ? "\(version)/\(resource)" : "\(group)/\(version)/\(resource)" }
 
-    var groupDisplayName: String { group.isEmpty ? "core" : group }
     var requestParameters: JSONValue {
         .object(["group": .string(group), "version": .string(version), "resource": .string(resource), "namespaced": .bool(namespaced)])
     }
+}
+
+struct DiscoveryResult: Codable, Hashable {
+    let resources: [ResourceType]
+    let warnings: [String]
+}
+
+struct ServiceForwardTarget: Codable, Hashable {
+    let namespace: String
+    let service: String
+    let pod: String
+    let servicePort: Int
+    let targetPort: Int
+}
+
+struct CronJobTriggerResult: Codable, Hashable {
+    let namespace: String
+    let cronJob: String
+    let job: String
 }
 
 /// A compact, credential-free record of a place the operator visited.  The
@@ -174,7 +257,10 @@ struct ResourceSummary: Codable, Identifiable, Hashable {
     let raw: JSONValue?
 
     var id: String { uid.isEmpty ? "\(apiVersion)/\(namespace ?? "")/\(name)" : uid }
-    var subtitle: String { namespace?.isEmpty == false ? namespace! : "Cluster-scoped" }
+    var subtitle: String {
+        if let namespace, !namespace.isEmpty { return namespace }
+        return "Cluster-scoped"
+    }
 }
 
 /// Bounded resource-browser snapshot. Its list revision is handed straight to
@@ -240,10 +326,20 @@ struct HelmReleaseHistory: Codable, Hashable {
 struct HelmReleaseRevision: Codable, Identifiable, Hashable {
     let revision: Int
     let status: String
+    let namespace: String?
     let storageName: String
     let createdAt: Date
     let age: String
     var id: String { storageName }
+
+    init(revision: Int, status: String, namespace: String? = nil, storageName: String, createdAt: Date, age: String) {
+        self.revision = revision
+        self.status = status
+        self.namespace = namespace
+        self.storageName = storageName
+        self.createdAt = createdAt
+        self.age = age
+    }
 }
 
 /// Read-only projection of one Helm v3 Secret-backed release revision. The
@@ -366,7 +462,12 @@ struct RelationshipNode: Codable, Identifiable, Hashable {
 
     var title: String { "\(kind) / \(name)" }
     var subtitle: String {
-        var values = [namespace?.isEmpty == false ? namespace! : "Cluster-scoped"]
+        var values: [String]
+        if let namespace, !namespace.isEmpty {
+            values = [namespace]
+        } else {
+            values = ["Cluster-scoped"]
+        }
         if let status, !status.isEmpty, status != "Unknown" { values.append(status) }
         if !resolved { values.append("unresolved reference") }
         return values.joined(separator: " · ")
@@ -389,7 +490,9 @@ struct ClusterEvent: Codable, Identifiable, Hashable {
     let firstSeen: Date
     let lastSeen: Date
     let source: String?
-    var id: String { "\(namespace)/\(reason)/\(message)/\(lastSeen.timeIntervalSince1970)" }
+    var id: String {
+        "\(namespace)/\(reason)/\(message)/\(count)/\(source ?? "")/\(firstSeen.timeIntervalSince1970)/\(lastSeen.timeIntervalSince1970)"
+    }
 }
 
 /// The active context's answer to a Kubernetes SelfSubjectAccessReview.
@@ -409,7 +512,29 @@ struct PortForwardBinding: Codable, Hashable {
     let localPort: Int
     let remotePort: Int
 
-    var endpoint: String { "\(localAddress):\(localPort) → \(pod):\(remotePort)" }
+    var formattedLocalHost: String {
+        let trimmed = localAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains(":") && !(trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    var loopbackHostPort: String {
+        "\(formattedLocalHost):\(localPort)"
+    }
+
+    var preferredScheme: String {
+        (remotePort == 443 || remotePort == 8443) ? "https" : "http"
+    }
+
+    var loopbackURL: URL? {
+        guard (1...65535).contains(localPort), !formattedLocalHost.isEmpty else { return nil }
+        return URL(string: "\(preferredScheme)://\(loopbackHostPort)")
+    }
+
+    var endpoint: String { "\(loopbackHostPort) → \(pod):\(remotePort)" }
 }
 
 enum PortForwardConnectionState: Hashable {
@@ -442,6 +567,18 @@ struct ActivePortForward: Identifiable, Hashable {
     var streamID: String
     var binding: PortForwardBinding
     var connectionState: PortForwardConnectionState
+    var sourceKind: String? = nil
+    var sourceName: String? = nil
+    var sourceNamespace: String? = nil
+
+    func matches(resource: ResourceSummary) -> Bool {
+        if let sourceKind, let sourceName {
+            return sourceKind == resource.kind
+                && sourceName == resource.name
+                && sourceNamespace == resource.namespace
+        }
+        return binding.namespace == resource.namespace && binding.pod == resource.name
+    }
 }
 
 struct MetricsListResponse: Codable, Hashable {
@@ -630,20 +767,9 @@ enum JSONValue: Codable, Hashable {
     var stringValue: String? { if case .string(let value) = self { value } else { nil } }
     var boolValue: Bool? { if case .bool(let value) = self { value } else { nil } }
     var intValue: Int? {
-        if case .number(let value) = self, value.rounded() == value { return Int(value) }
+        if case .number(let value) = self { return Int(exactly: value) }
         return nil
     }
     var objectValue: [String: JSONValue]? { if case .object(let value) = self { value } else { nil } }
     var arrayValue: [JSONValue]? { if case .array(let value) = self { value } else { nil } }
-}
-
-enum NavigationDestination: String, CaseIterable, Identifiable {
-    case overview, workloads, networking, configuration, storage, rbac, cluster, customResources, pulses, xray, portForwards
-    var id: String { rawValue }
-    var title: String {
-        switch self { case .overview: "Overview"; case .workloads: "Workloads"; case .networking: "Networking"; case .configuration: "Configuration"; case .storage: "Storage"; case .rbac: "RBAC"; case .cluster: "Cluster"; case .customResources: "Custom Resources"; case .pulses: "Pulses"; case .xray: "XRay"; case .portForwards: "Port Forwards" }
-    }
-    var symbol: String {
-        switch self { case .overview: "rectangle.3.group"; case .workloads: "cube.box"; case .networking: "point.3.connected.trianglepath.dotted"; case .configuration: "slider.horizontal.3"; case .storage: "externaldrive"; case .rbac: "lock.shield"; case .cluster: "server.rack"; case .customResources: "puzzlepiece.extension"; case .pulses: "waveform.path.ecg"; case .xray: "scope"; case .portForwards: "arrow.left.arrow.right" }
-    }
 }

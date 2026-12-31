@@ -19,12 +19,17 @@ enum PulseHistoryExporter {
         }
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     static func save(_ snapshot: PulseHistoryExport, as format: Format, defaultName: String) throws {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(defaultName).\(format.rawValue)"
         panel.allowedContentTypes = [format.contentType]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
+        if AppRuntimeConfiguration.fromProcess().isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try data(for: snapshot, as: format).write(to: url, options: .atomic)
     }
@@ -47,8 +52,8 @@ enum PulseHistoryExporter {
         let rows = snapshot.samples.map { sample in
             [
                 formatter.string(from: sample.timestamp),
-                sample.cpuMilli.formatted(.number.precision(.fractionLength(3))),
-                sample.memoryMi.formatted(.number.precision(.fractionLength(3))),
+                String(format: "%.3f", locale: posixLocale, sample.cpuMilli),
+                String(format: "%.3f", locale: posixLocale, sample.memoryMi),
                 String(sample.nodeCount),
                 String(sample.podCount),
             ]
@@ -59,7 +64,9 @@ enum PulseHistoryExporter {
     }
 
     private static func csvField(_ value: String) -> String {
-        guard value.contains(",") || value.contains("\"") || value.contains("\n") else { return value }
+        guard value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") else {
+            return value
+        }
         return "\"\(value.replacing("\"", with: "\"\""))\""
     }
 }

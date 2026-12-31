@@ -10,6 +10,8 @@ import (
 	"github.com/k9k-app/k9k/backend/internal/protocol"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -33,6 +35,27 @@ var errRelationshipResolutionLimit = errors.New("relationship resolution limit r
 type relationshipObject struct {
 	node   RelationshipNode
 	object map[string]any
+	labels map[string]string
+	owners []ownerReference
+	refs   []RelationshipNode
+}
+
+func newRelationshipObject(node RelationshipNode, object map[string]any) relationshipObject {
+	var lbls map[string]string
+	var owners []ownerReference
+	var refs []RelationshipNode
+	if len(object) > 0 {
+		lbls, _, _ = unstructured.NestedStringMap(object, "metadata", "labels")
+		owners = ownerReferences(object)
+		refs = objectReferences(object, node.Namespace)
+	}
+	return relationshipObject{
+		node:   node,
+		object: object,
+		labels: lbls,
+		owners: owners,
+		refs:   refs,
+	}
 }
 
 type relationshipResolver struct {
@@ -60,7 +83,7 @@ func (s *Server) relationships(ctx context.Context, params resourceParams) (Rela
 	}
 	byKind := relationshipTypes(discovery)
 	inventory := s.relationshipInventory(ctx, byKind, root.GetNamespace(), &graph)
-	rootRecord := relationshipObject{node: graph.Nodes[0], object: root.Object}
+	rootRecord := newRelationshipObject(graph.Nodes[0], root.Object)
 	byReference := map[string]relationshipObject{relationshipReferenceKey(rootRecord.node): rootRecord}
 	for _, item := range inventory {
 		if item.node.ID != graph.RootID {
@@ -86,17 +109,37 @@ func (s *Server) relationships(ctx context.Context, params resourceParams) (Rela
 		queue = append(queue, pending{item: item, depth: depth})
 	}
 
+	resolveNode := func(node RelationshipNode) (RelationshipNode, relationshipObject, error) {
+		return resolver.resolve(ctx, node)
+	}
+
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
 		if current.depth >= maxRelationshipDepth {
-			graph.markTruncated("Topology expansion reached the maximum depth of 3 hops.")
+			// Only report depth truncation if this leaf actually connects to
+			// an unvisited neighbor that we declined to expand.
+			if hasUnvisitedNeighbor(current.item, inventory, visitedDepth) {
+				graph.markTruncated("Topology expansion reached the maximum depth of 3 hops.")
+			}
 			continue
 		}
 
 		for _, owner := range rootOwners(current.item.object) {
-			node := RelationshipNode{ID: relationshipID(owner.APIVersion, owner.Kind, current.item.node.Namespace, owner.Name, string(owner.UID)), APIVersion: owner.APIVersion, Kind: owner.Kind, Namespace: current.item.node.Namespace, Name: owner.Name, UID: string(owner.UID)}
-			resolved, resolvedObject, resolveErr := resolver.resolve(ctx, node)
+			ownerNamespace := current.item.node.Namespace
+			group, version := groupVersion(owner.APIVersion)
+			if typ, ok := byKind[group+"/"+version+"/"+owner.Kind]; ok && !typ.Namespaced {
+				ownerNamespace = ""
+			}
+			node := RelationshipNode{
+				ID:         relationshipID(owner.APIVersion, owner.Kind, ownerNamespace, owner.Name, string(owner.UID)),
+				APIVersion: owner.APIVersion,
+				Kind:       owner.Kind,
+				Namespace:  ownerNamespace,
+				Name:       owner.Name,
+				UID:        string(owner.UID),
+			}
+			resolved, resolvedObject, resolveErr := resolveNode(node)
 			if resolveErr != nil && !isMissingRelationshipKind(resolveErr) && !errors.Is(resolveErr, errRelationshipResolutionLimit) {
 				graph.addWarning("Could not resolve owner " + owner.Kind + "/" + owner.Name + ": " + resolveErr.Error())
 			}
@@ -114,7 +157,12 @@ func (s *Server) relationships(ctx context.Context, params resourceParams) (Rela
 			graph.markTruncated("A resource declared more than 64 direct references; XRay kept the first 64.")
 		}
 		for _, reference := range references {
-			resolved, resolvedObject, resolveErr := resolver.resolve(ctx, reference)
+			group, version := groupVersion(reference.APIVersion)
+			if typ, ok := byKind[group+"/"+version+"/"+reference.Kind]; ok && !typ.Namespaced {
+				reference.Namespace = ""
+				reference.ID = relationshipID(reference.APIVersion, reference.Kind, "", reference.Name, reference.UID)
+			}
+			resolved, resolvedObject, resolveErr := resolveNode(reference)
 			if resolveErr != nil && !isMissingRelationshipKind(resolveErr) && !errors.Is(resolveErr, errRelationshipResolutionLimit) {
 				graph.addWarning("Could not resolve reference " + reference.Kind + "/" + reference.Name + ": " + resolveErr.Error())
 			}
@@ -141,6 +189,29 @@ func (s *Server) relationships(ctx context.Context, params resourceParams) (Rela
 	}
 	graph.sort()
 	return graph, nil
+}
+
+func hasUnvisitedNeighbor(item relationshipObject, inventory []relationshipObject, visitedDepth map[string]int) bool {
+	for _, owner := range rootOwners(item.object) {
+		id := relationshipID(owner.APIVersion, owner.Kind, item.node.Namespace, owner.Name, string(owner.UID))
+		if _, seen := visitedDepth[id]; !seen {
+			return true
+		}
+	}
+	for _, ref := range item.refs {
+		if _, seen := visitedDepth[ref.ID]; !seen {
+			return true
+		}
+	}
+	for _, candidate := range inventory {
+		if _, seen := visitedDepth[candidate.node.ID]; seen {
+			continue
+		}
+		if len(relationshipEdgesBetween(item, candidate)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // relationshipInventory performs one bounded first page per common workload
@@ -180,7 +251,7 @@ func (s *Server) relationshipInventory(ctx context.Context, types map[string]rel
 			if summary.APIVersion == "" {
 				summary.APIVersion = apiVersionForGVR(candidate.GVR)
 			}
-			result = append(result, relationshipObject{node: relationshipNodeFromSummary(summary), object: summary.Raw})
+			result = append(result, newRelationshipObject(relationshipNodeFromSummary(summary), summary.Raw))
 		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].node.ID < result[j].node.ID })
@@ -192,20 +263,24 @@ func (r *relationshipResolver) resolve(ctx context.Context, node RelationshipNod
 		return item.node, item, nil
 	}
 	if r.resolved >= maxRelationshipResolutions {
-		return node, relationshipObject{node: node}, errRelationshipResolutionLimit
+		return node, newRelationshipObject(node, nil), errRelationshipResolutionLimit
 	}
 	group, version := groupVersion(node.APIVersion)
 	typ, ok := r.types[group+"/"+version+"/"+node.Kind]
 	if !ok {
-		return node, relationshipObject{node: node}, fmt.Errorf("kind is not discoverable")
+		return node, newRelationshipObject(node, nil), fmt.Errorf("kind is not discoverable")
+	}
+	if !typ.Namespaced {
+		node.Namespace = ""
+		node.ID = relationshipID(node.APIVersion, node.Kind, "", node.Name, node.UID)
 	}
 	r.resolved++
 	object, err := r.server.cluster.Get(ctx, typ.GVR, node.Namespace, node.Name, typ.Namespaced)
 	if err != nil {
-		return node, relationshipObject{node: node}, err
+		return node, newRelationshipObject(node, nil), err
 	}
 	resolved := relationshipNodeFromObject(object)
-	item := relationshipObject{node: resolved, object: object.Object}
+	item := newRelationshipObject(resolved, object.Object)
 	r.byReference[relationshipReferenceKey(resolved)] = item
 	return resolved, item, nil
 }
@@ -231,27 +306,31 @@ func relationshipEdgesBetween(focal, candidate relationshipObject) []Relationshi
 		return nil
 	}
 	edges := make([]RelationshipEdge, 0, 2)
-	for _, owner := range ownerReferences(candidate.object) {
+	for _, owner := range candidate.owners {
 		if focal.node.UID != "" && owner.UID == focal.node.UID {
 			edges = append(edges, RelationshipEdge{From: focal.node.ID, To: candidate.node.ID, Relation: "owns"})
 			break
 		}
 	}
-	if focal.node.Kind == "Pod" && candidate.node.Kind == "Service" && selectorsMatch(candidate.object, labelsForRelationshipObject(focal)) {
+	if focal.node.Kind == "Pod" && candidate.node.Kind == "Service" && selectorsMatch(candidate.object, focal.labels) {
 		edges = append(edges, RelationshipEdge{From: candidate.node.ID, To: focal.node.ID, Relation: "routes"})
 	}
-	if candidate.node.Kind == "Pod" && selectorsMatch(focal.object, labelsForRelationshipObject(candidate)) {
+	if candidate.node.Kind == "Pod" && focal.node.Kind != "Service" && focal.node.Kind != "PersistentVolumeClaim" && selectorsMatch(focal.object, candidate.labels) {
 		edges = append(edges, RelationshipEdge{From: focal.node.ID, To: candidate.node.ID, Relation: "selects"})
 	}
-	if referencesObject(candidate.object, focal.node.Kind, focal.node.Name, focal.node.Namespace) {
+	if candidateReferencesNode(candidate.refs, focal.node) {
 		edges = append(edges, RelationshipEdge{From: candidate.node.ID, To: focal.node.ID, Relation: "uses"})
 	}
 	return edges
 }
 
-func labelsForRelationshipObject(item relationshipObject) map[string]string {
-	labels, _, _ := unstructured.NestedStringMap(item.object, "metadata", "labels")
-	return labels
+func candidateReferencesNode(refs []RelationshipNode, target RelationshipNode) bool {
+	for _, reference := range refs {
+		if reference.Kind == target.Kind && reference.Name == target.Name && (reference.Namespace == "" || reference.Namespace == target.Namespace) {
+			return true
+		}
+	}
+	return false
 }
 
 type relationshipType struct {
@@ -270,28 +349,25 @@ func relationshipTypes(types []ResourceType) map[string]relationshipType {
 }
 
 func relationshipCandidates(types map[string]relationshipType) []relationshipType {
-	wanted := map[string]bool{"Pod": true, "Service": true, "Deployment": true, "StatefulSet": true, "DaemonSet": true, "ReplicaSet": true, "Job": true, "CronJob": true}
+	wanted := map[string]string{
+		"Pod":         "",
+		"Service":     "",
+		"Deployment":  "apps",
+		"StatefulSet": "apps",
+		"DaemonSet":   "apps",
+		"ReplicaSet":  "apps",
+		"Job":         "batch",
+		"CronJob":     "batch",
+	}
 	result := make([]relationshipType, 0, len(wanted))
 	for _, typ := range types {
-		if wanted[typ.Kind] {
+		expectedGroup, ok := wanted[typ.Kind]
+		if ok && typ.GVR.Group == expectedGroup {
 			result = append(result, typ)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Kind < result[j].Kind })
 	return result
-}
-
-func (s *Server) resolveRelationshipNode(ctx context.Context, types map[string]relationshipType, node RelationshipNode) (RelationshipNode, error) {
-	group, version := groupVersion(node.APIVersion)
-	typ, ok := types[group+"/"+version+"/"+node.Kind]
-	if !ok {
-		return node, fmt.Errorf("kind is not discoverable")
-	}
-	object, err := s.cluster.Get(ctx, typ.GVR, node.Namespace, node.Name, typ.Namespaced)
-	if err != nil {
-		return node, err
-	}
-	return relationshipNodeFromObject(object), nil
 }
 
 func isMissingRelationshipKind(err error) bool {
@@ -315,19 +391,20 @@ func relationshipNodeFromObject(object *unstructured.Unstructured) RelationshipN
 	if object == nil {
 		return RelationshipNode{}
 	}
-	return RelationshipNode{ID: relationshipID(object.GetAPIVersion(), object.GetKind(), object.GetNamespace(), object.GetName(), string(object.GetUID())), APIVersion: object.GetAPIVersion(), Kind: object.GetKind(), Namespace: object.GetNamespace(), Name: object.GetName(), UID: string(object.GetUID()), Status: relationshipStatus(object.Object), Resolved: true}
+	return RelationshipNode{
+		ID:         relationshipID(object.GetAPIVersion(), object.GetKind(), object.GetNamespace(), object.GetName(), string(object.GetUID())),
+		APIVersion: object.GetAPIVersion(),
+		Kind:       object.GetKind(),
+		Namespace:  object.GetNamespace(),
+		Name:       object.GetName(),
+		UID:        string(object.GetUID()),
+		Status:     SummaryStatus(object),
+		Resolved:   true,
+	}
 }
 
 func relationshipNodeFromSummary(item ResourceSummary) RelationshipNode {
 	return RelationshipNode{ID: relationshipID(item.APIVersion, item.Kind, item.Namespace, item.Name, item.UID), APIVersion: item.APIVersion, Kind: item.Kind, Namespace: item.Namespace, Name: item.Name, UID: item.UID, Status: item.Status, Resolved: true}
-}
-
-func relationshipStatus(object map[string]any) string {
-	value, _, _ := unstructured.NestedString(object, "status", "phase")
-	if value == "" {
-		value, _, _ = unstructured.NestedString(object, "status", "state")
-	}
-	return value
 }
 
 func relationshipID(apiVersion, kind, namespace, name, uid string) string {
@@ -337,33 +414,32 @@ func relationshipID(apiVersion, kind, namespace, name, uid string) string {
 	return "ref:" + apiVersion + ":" + kind + ":" + namespace + ":" + name
 }
 
-func (g *RelationshipGraph) addNode(node RelationshipNode) {
-	if node.ID == "" {
-		return
-	}
-	for index := range g.Nodes {
-		if g.Nodes[index].ID == node.ID {
-			if node.Resolved {
-				g.Nodes[index] = node
-			}
-			return
-		}
-	}
-	g.Nodes = append(g.Nodes, node)
-}
-
 // addBoundedNode keeps topology output finite while preserving any earlier
-// resolved identity for an existing node. Returning false means callers must
+// resolved identity for an existing node and reconciling ref:/uid: duplicates
+// that refer to the same Kubernetes object. Returning false means callers must
 // not add an edge that would point at an omitted node.
 func (g *RelationshipGraph) addBoundedNode(node RelationshipNode) bool {
 	if node.ID == "" {
 		return false
 	}
+	refID := relationshipID(node.APIVersion, node.Kind, node.Namespace, node.Name, "")
 	for index := range g.Nodes {
-		if g.Nodes[index].ID == node.ID {
+		existing := g.Nodes[index]
+		if existing.ID == node.ID {
 			if node.Resolved {
 				g.Nodes[index] = node
 			}
+			return true
+		}
+		// Reconcile an unresolved ref: placeholder with its newly resolved uid: node.
+		existingRefID := relationshipID(existing.APIVersion, existing.Kind, existing.Namespace, existing.Name, "")
+		if existing.ID == refID && strings.HasPrefix(existing.ID, "ref:") && strings.HasPrefix(node.ID, "uid:") {
+			oldID := existing.ID
+			g.Nodes[index] = node
+			g.rewriteEdgeID(oldID, node.ID)
+			return true
+		}
+		if node.ID == refID && existingRefID == refID && strings.HasPrefix(node.ID, "ref:") && strings.HasPrefix(existing.ID, "uid:") {
 			return true
 		}
 	}
@@ -375,16 +451,15 @@ func (g *RelationshipGraph) addBoundedNode(node RelationshipNode) bool {
 	return true
 }
 
-func (g *RelationshipGraph) addEdge(from, to, relation string) {
-	if from == "" || to == "" || from == to {
-		return
-	}
-	for _, edge := range g.Edges {
-		if edge.From == from && edge.To == to && edge.Relation == relation {
-			return
+func (g *RelationshipGraph) rewriteEdgeID(oldID, newID string) {
+	for i := range g.Edges {
+		if g.Edges[i].From == oldID {
+			g.Edges[i].From = newID
+		}
+		if g.Edges[i].To == oldID {
+			g.Edges[i].To = newID
 		}
 	}
-	g.Edges = append(g.Edges, RelationshipEdge{From: from, To: to, Relation: relation})
 }
 
 func (g *RelationshipGraph) addBoundedEdge(from, to, relation string) {
@@ -459,29 +534,44 @@ func ownerReferences(object map[string]any) []ownerReference {
 	return result
 }
 
-func selectorsMatch(object map[string]any, labels map[string]string) bool {
-	selector, found, _ := unstructured.NestedStringMap(object, "spec", "selector")
-	if !found {
-		selector, found, _ = unstructured.NestedStringMap(object, "spec", "selector", "matchLabels")
-	}
-	if !found || len(selector) == 0 {
+func selectorsMatch(object map[string]any, objectLabels map[string]string) bool {
+	if len(objectLabels) == 0 {
 		return false
 	}
-	for key, value := range selector {
-		if labels[key] != value {
+	rawSelector, found, _ := unstructured.NestedMap(object, "spec", "selector")
+	if !found || len(rawSelector) == 0 {
+		return false
+	}
+	// Structured workload selector (matchLabels / matchExpressions).
+	_, hasMatchLabels := rawSelector["matchLabels"]
+	_, hasMatchExprs := rawSelector["matchExpressions"]
+	if hasMatchLabels || hasMatchExprs {
+		var labelSelector metav1.LabelSelector
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawSelector, &labelSelector); err != nil {
 			return false
 		}
-	}
-	return true
-}
-
-func referencesObject(object map[string]any, kind, name, namespace string) bool {
-	for _, reference := range objectReferences(object, namespace) {
-		if reference.Kind == kind && reference.Name == name && (reference.Namespace == "" || reference.Namespace == namespace) {
-			return true
+		if len(labelSelector.MatchLabels) == 0 && len(labelSelector.MatchExpressions) == 0 {
+			return false
 		}
+		selector, err := metav1.LabelSelectorAsSelector(&labelSelector)
+		if err != nil {
+			return false
+		}
+		return selector.Matches(labels.Set(objectLabels))
 	}
-	return false
+	// Flat map selector (e.g. Service.spec.selector).
+	flat := make(map[string]string, len(rawSelector))
+	for key, val := range rawSelector {
+		strVal, ok := val.(string)
+		if !ok {
+			return false
+		}
+		flat[key] = strVal
+	}
+	if len(flat) == 0 {
+		return false
+	}
+	return labels.SelectorFromSet(flat).Matches(labels.Set(objectLabels))
 }
 
 func objectReferences(object map[string]any, namespace string) []RelationshipNode {
@@ -528,8 +618,8 @@ func boundedObjectReferences(object map[string]any, namespace string) ([]Relatio
 		}
 		return "v1"
 	}
-	var visit func(any, string)
-	visit = func(value any, key string) {
+	var visit func(any, string, string)
+	visit = func(value any, key, parentKey string) {
 		switch item := value.(type) {
 		case map[string]any:
 			name, hasName := item["name"].(string)
@@ -568,6 +658,12 @@ func boundedObjectReferences(object map[string]any, namespace string) ([]Relatio
 				if subjectKind, _ := item["kind"].(string); subjectKind == "ServiceAccount" {
 					kind = subjectKind
 				}
+			case "tls":
+				if parentKey == "spec" {
+					if secretName, ok := item["secretName"].(string); ok && strings.TrimSpace(secretName) != "" {
+						add("v1", "Secret", namespace, secretName)
+					}
+				}
 			}
 			if key == "persistentVolumeClaim" {
 				if value, ok := item["claimName"].(string); ok {
@@ -583,11 +679,11 @@ func boundedObjectReferences(object map[string]any, namespace string) ([]Relatio
 				add(apiVersion, kind, referenceNamespace, name)
 			}
 			for childKey, child := range item {
-				visit(child, childKey)
+				visit(child, childKey, key)
 			}
 		case []any:
 			for _, child := range item {
-				visit(child, key)
+				visit(child, key, parentKey)
 			}
 		case string:
 			switch key {
@@ -597,9 +693,14 @@ func boundedObjectReferences(object map[string]any, namespace string) ([]Relatio
 				// StatefulSet serviceName and legacy Ingress serviceName are
 				// direct Service dependencies, not loose text matches.
 				add("v1", "Service", namespace, item)
+			case "nodeName":
+				// Pod spec.nodeName references the cluster-scoped Node.
+				if parentKey == "spec" {
+					add("v1", "Node", clusterScopedReference, item)
+				}
 			}
 		}
 	}
-	visit(object, "")
+	visit(object, "", "")
 	return result, truncated
 }

@@ -10,5 +10,5 @@ metadata:
 spec:
   message: K9k discovers custom resources
   priority: 10
-status:
-  state: Ready
+# status.state is patched via --subresource=status in Scripts/kind-seed.sh because
+# the Widget CRD defines subresources.status (Kubernetes ignores status on apply).

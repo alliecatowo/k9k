@@ -12,7 +12,7 @@ for arg in "$@"; do
   esac
 done
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=Scripts/kind-env.sh
 . "$root/Scripts/kind-env.sh"
 k9k_assert_safe_kind_env

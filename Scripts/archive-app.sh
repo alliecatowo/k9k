@@ -29,7 +29,7 @@ ditto -c -k --keepParent --norsrc --noextattr "$app" "$work/$zip_name"
 mkdir "$work/extracted"
 ditto -x -k "$work/$zip_name" "$work/extracted"
 extracted="$work/extracted/$(basename "$app")"
-diff -r "$app" "$extracted" >/dev/null || {
+diff -rq --no-dereference "$app" "$extracted" >/dev/null || {
   echo "Archive does not match the staged app: $zip_name" >&2
   exit 1
 }

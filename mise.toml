@@ -3,10 +3,7 @@ go = "1.27.1"
 kubectl = "1.35.3"
 kind = "0.31.0"
 helm = "3.19.2"
-golangci-lint = "2.10.1"
-gofumpt = "0.9.2"
-jq = "1.8.1"
-yq = "4.52.4"
+golangci-lint = "2.16.0"
 
 [env]
 K9K_ROOT = "{{config_root}}"
@@ -29,8 +26,20 @@ description = "Build K9k.app"
 run = "mise run build-app"
 
 [tasks.test-go]
-description = "Run Go unit tests"
-run = "cd Backend && go test -p 2 ./..."
+description = "Run Go unit tests with race detector in an isolated environment"
+run = """
+gopath=$(cd Backend && go env GOPATH)
+gomodcache=$(cd Backend && go env GOMODCACHE)
+gocache=$(cd Backend && go env GOCACHE)
+iso=$(mktemp -d)
+cleanup() { chmod -R u+w "$iso" 2>/dev/null || true; rm -rf "$iso"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$iso/.config"
+cd Backend && HOME="$iso" XDG_CONFIG_HOME="$iso/.config" KUBECONFIG="$iso/missing.yaml" GOPATH="$gopath" GOMODCACHE="$gomodcache" GOCACHE="$gocache" go test -p 2 -race ./...
+"""
 
 [tasks.test-swift]
 description = "Build the app as a Swift smoke test"
@@ -44,9 +53,37 @@ run = "Scripts/test-benchmark-history.sh"
 description = "Test app-wide helper read-only policy replay"
 run = "Scripts/test-core-client-policy.sh"
 
+[tasks.test-namespace-favorites-menu]
+description = "Test namespace favourites menu"
+run = "Scripts/test-namespace-favorites-menu.sh"
+
 [tasks.test-port-forward-retry]
 description = "Test Retry Now reconciliation of in-flight port-forward reconnects"
-run = "sh Scripts/test-port-forward-retry.sh"
+run = "Scripts/test-port-forward-retry.sh"
+
+[tasks.test-log-stream-reload]
+description = "Test log stream reload recovery"
+run = "Scripts/test-log-stream-reload.sh"
+
+[tasks.test-wave3-core]
+description = "Test Wave 3 core store and runtime hardening"
+run = "Scripts/test-wave3-core.sh"
+
+[tasks.test-wave4-views]
+description = "Test Wave 4 view models and styling"
+run = "Scripts/test-wave4-views.sh"
+
+[tasks.test-wave5-part1]
+description = "Test Wave 5 part 1 operational views"
+run = "Scripts/test-wave5-part1.sh"
+
+[tasks.test-wave5-part2]
+description = "Test Wave 5 part 2 operational views"
+run = "Scripts/test-wave5-part2.sh"
+
+[tasks.test-archive-app]
+description = "Test release archive failure handling"
+run = "Scripts/test-archive-app.sh"
 
 [tasks.test-disposable-quit-cleanup]
 description = "Test synchronous disposable quit cleanup and post-shutdown preference isolation"
@@ -70,11 +107,11 @@ run = "Scripts/check-tooling.sh"
 
 [tasks.test]
 description = "Run K9k unit tests"
-run = "mise run test-go && mise run test-benchmark-history && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-disposable-quit-cleanup && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run check-tooling && mise run test-swift"
+run = "mise run test-go && mise run test-benchmark-history && mise run test-namespace-favorites-menu && mise run test-core-client-policy && mise run test-port-forward-retry && mise run test-log-stream-reload && mise run test-wave3-core && mise run test-wave4-views && mise run test-wave5-part1 && mise run test-wave5-part2 && mise run test-disposable-quit-cleanup && mise run test-onboarding-recovery && mise run test-macos-ui-harness && mise run test-workspace-geometry && mise run test-archive-app && mise run check-tooling && mise run test-swift"
 
 [tasks.format]
 description = "Format Go sources"
-run = "cd Backend && gofmt -w $(find . -name '*.go' -not -path './vendor/*')"
+run = "cd Backend && find . -name '*.go' -not -path './vendor/*' -exec gofmt -w {} +"
 
 [tasks.format-check]
 description = "Verify Go formatting without changing the checkout"
@@ -82,7 +119,7 @@ run = "Scripts/check-go-format.sh"
 
 [tasks.lint]
 description = "Run static analysis"
-run = "cd Backend && go vet ./..."
+run = "cd Backend && go vet ./... && golangci-lint run ./..."
 
 [tasks.check]
 description = "Run non-mutating formatting, tests, and static analysis"

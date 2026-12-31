@@ -64,19 +64,11 @@ struct EffectiveRBACAnalysis: Codable, Hashable, Sendable {
         warnings.filter { !Self.isStaticDisclaimer($0) }
     }
 
-    var limitationWarnings: [String] {
-        warnings.filter { Self.isStaticDisclaimer($0) }
-    }
-
     var hasRoleBindingListFailure: Bool {
         readFailureWarnings.contains { warning in
             let lower = warning.lowercased()
             return lower.contains("rolebindings") && !lower.contains("clusterrolebindings")
         }
-    }
-
-    var hasClusterRoleBindingListFailure: Bool {
-        readFailureWarnings.contains { $0.lowercased().contains("clusterrolebindings") }
     }
 
     var coverageState: EffectiveRBACCoverageState {
@@ -90,16 +82,6 @@ struct EffectiveRBACAnalysis: Codable, Hashable, Sendable {
             return .partial
         }
         return .complete
-    }
-
-    var uniqueVerbs: [String] {
-        var set = Set<String>()
-        for binding in bindings where binding.roleResolved {
-            for rule in binding.rules {
-                set.formUnion(rule.verbs)
-            }
-        }
-        return set.sorted()
     }
 
     func filteredBindings(
@@ -227,7 +209,16 @@ struct EffectiveRBACBinding: Codable, Hashable, Identifiable, Sendable {
         self.namespace = try container.decodeIfPresent(String.self, forKey: .namespace)
         self.roleKind = try container.decode(String.self, forKey: .roleKind)
         self.roleName = try container.decode(String.self, forKey: .roleName)
-        self.rules = try container.decodeIfPresent([EffectiveRBACRule].self, forKey: .rules) ?? []
+        self.rules = (try container.decodeIfPresent([EffectiveRBACRule].self, forKey: .rules) ?? []).enumerated().map { index, rule in
+            EffectiveRBACRule(
+                apiGroups: rule.apiGroups,
+                resources: rule.resources,
+                verbs: rule.verbs,
+                resourceNames: rule.resourceNames,
+                nonResourceURLs: rule.nonResourceURLs,
+                ruleIndex: index
+            )
+        }
         self.roleResolved = try container.decode(Bool.self, forKey: .roleResolved)
         self.warning = try container.decodeIfPresent(String.self, forKey: .warning)
     }
@@ -281,6 +272,7 @@ struct EffectiveRBACRule: Codable, Hashable, Identifiable, Sendable {
     let verbs: [String]
     let resourceNames: [String]
     let nonResourceURLs: [String]
+    let ruleIndex: Int
 
     private enum CodingKeys: String, CodingKey {
         case apiGroups, resources, verbs, resourceNames, nonResourceURLs
@@ -291,13 +283,15 @@ struct EffectiveRBACRule: Codable, Hashable, Identifiable, Sendable {
         resources: [String],
         verbs: [String],
         resourceNames: [String],
-        nonResourceURLs: [String]
+        nonResourceURLs: [String],
+        ruleIndex: Int = 0
     ) {
         self.apiGroups = apiGroups
         self.resources = resources
         self.verbs = verbs
         self.resourceNames = resourceNames
         self.nonResourceURLs = nonResourceURLs
+        self.ruleIndex = ruleIndex
     }
 
     init(from decoder: Decoder) throws {
@@ -307,15 +301,20 @@ struct EffectiveRBACRule: Codable, Hashable, Identifiable, Sendable {
         self.verbs = try container.decodeIfPresent([String].self, forKey: .verbs) ?? []
         self.resourceNames = try container.decodeIfPresent([String].self, forKey: .resourceNames) ?? []
         self.nonResourceURLs = try container.decodeIfPresent([String].self, forKey: .nonResourceURLs) ?? []
+        self.ruleIndex = 0
     }
 
     var id: String {
-        [verbs.joined(separator: ","), apiGroups.joined(separator: ","), resources.joined(separator: ","), resourceNames.joined(separator: ","), nonResourceURLs.joined(separator: ",")].joined(separator: "|")
+        [String(ruleIndex), verbs.joined(separator: ","), apiGroups.joined(separator: ","), resources.joined(separator: ","), resourceNames.joined(separator: ","), nonResourceURLs.joined(separator: ",")].joined(separator: "|")
     }
     var groupDisplay: String { apiGroups.isEmpty ? "core" : apiGroups.map { $0.isEmpty ? "core" : $0 }.joined(separator: ", ") }
     var resourceDisplay: String { resources.isEmpty ? "—" : resources.joined(separator: ", ") }
-    var verbDisplay: String { verbs.isEmpty ? "—" : verbs.joined(separator: ", ") }
-    var isWildcard: Bool { verbs.contains("*") || resources.contains("*") || apiGroups.contains("*") }
+    var isWildcard: Bool {
+        verbs.contains("*")
+            || resources.contains(where: { $0.contains("*") })
+            || apiGroups.contains("*")
+            || nonResourceURLs.contains("*")
+    }
     var isReadOnlyRule: Bool { !verbs.isEmpty && verbs.allSatisfy { Self.readOnlyVerbs.contains($0.lowercased()) } }
 
     private static let readOnlyVerbs: Set<String> = ["get", "list", "watch"]
@@ -437,6 +436,7 @@ struct AccessCheckTarget: Equatable, Hashable, Sendable {
 
     private static let mutatingVerbs: Set<String> = [
         "create", "update", "patch", "delete", "deletecollection",
+        "bind", "escalate", "impersonate",
     ]
 }
 

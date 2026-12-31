@@ -14,7 +14,7 @@ for arg in "$@"; do
   esac
 done
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=Scripts/kind-env.sh
 . "$root/Scripts/kind-env.sh"
 k9k_assert_safe_kind_env
@@ -38,9 +38,10 @@ if [ "$dry_run" = "true" ]; then
   echo "  1. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT apply -f $fixtures"
   echo "  2. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT wait --for=condition=Established crd/widgets.k9k.example.com --timeout=60s"
   echo "  3. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT apply -f $custom_resources"
-  echo "  4. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT apply -f $rbac_fixtures"
-  echo "  5. Wait for deployment/web rollout and trigger revision 2 so inactive ReplicaSet history exists"
-  echo "  6. Generate and validate isolated multi-persona kubeconfig at $K9K_KIND_PERSONAS_KUBECONFIG ($K9K_KIND_CONTEXT, k9k-ns-scoped, k9k-logs-denied, k9k-rollout-readonly, k9k-broken-ref)"
+  echo "  4. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT -n k9k-fixtures patch widget sample-widget --subresource=status"
+  echo "  5. kubectl --kubeconfig ... --context $K9K_KIND_CONTEXT apply -f $rbac_fixtures"
+  echo "  6. Wait for deployment/web rollout and trigger revision 2 so inactive ReplicaSet history exists"
+  echo "  7. Generate and validate isolated multi-persona kubeconfig at $K9K_KIND_PERSONAS_KUBECONFIG ($K9K_KIND_CONTEXT, k9k-ns-scoped, k9k-logs-denied, k9k-rollout-readonly, k9k-broken-ref)"
   exit 0
 fi
 
@@ -68,6 +69,8 @@ fi
 run_kubectl apply -f "$fixtures"
 run_kubectl wait --for=condition=Established crd/widgets.k9k.example.com --timeout=60s
 run_kubectl apply -f "$custom_resources"
+run_kubectl -n k9k-fixtures patch widget sample-widget --subresource=status --type=merge \
+  -p '{"status":{"state":"Ready"}}'
 run_kubectl apply -f "$rbac_fixtures"
 
 # Wait for initial rollout and create a second revision so Rollout History has
@@ -84,7 +87,15 @@ mkdir -p "$personas_dir"
 chmod 700 "$personas_dir"
 umask 077
 tmp_personas=$(mktemp "$personas_dir/.kubeconfig-personas.XXXXXX")
-trap 'rm -f "$tmp_personas"' EXIT HUP INT TERM
+cleanup() {
+  if [ -n "$tmp_personas" ]; then
+    rm -f "$tmp_personas"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cp "$K9K_KIND_KUBECONFIG" "$tmp_personas"
 chmod 600 "$tmp_personas"
@@ -94,14 +105,31 @@ env -u KUBECONFIG kubectl --kubeconfig "$tmp_personas" config set-context "$K9K_
 
 for persona in k9k-ns-scoped k9k-logs-denied k9k-rollout-readonly; do
   token=$(run_kubectl -n k9k-fixtures create token "$persona" --duration=2h)
-  env -u KUBECONFIG kubectl --kubeconfig "$tmp_personas" config set-credentials "$persona" \
-    --token="$token" >/dev/null
-  env -u KUBECONFIG kubectl --kubeconfig "$tmp_personas" config set-context "$persona" \
-    --cluster="$K9K_KIND_CONTEXT" \
-    --user="$persona" \
-    --namespace=k9k-fixtures >/dev/null
+  # Inject persona token via ENV and Ruby YAML so short-lived tokens never appear in CLI argv.
+  PERSONA_TOKEN="$token" ruby -ryaml -e '
+    path, persona, admin_context = ARGV
+    token = ENV.fetch("PERSONA_TOKEN")
+    abort("Refusing empty token for persona #{persona}") if token.strip.empty?
+    doc = YAML.safe_load(File.read(path))
+    abort("Kubeconfig YAML must be a mapping") unless doc.is_a?(Hash)
+    users = Array(doc["users"]).reject { |u| u.is_a?(Hash) && u["name"] == persona }
+    users << { "name" => persona, "user" => { "token" => token } }
+    contexts = Array(doc["contexts"]).reject { |c| c.is_a?(Hash) && c["name"] == persona }
+    contexts << {
+      "name" => persona,
+      "context" => {
+        "cluster" => admin_context,
+        "user" => persona,
+        "namespace" => "k9k-fixtures",
+      },
+    }
+    doc["users"] = users
+    doc["contexts"] = contexts
+    File.write(path, YAML.dump(doc))
+  ' "$tmp_personas" "$persona" "$K9K_KIND_CONTEXT"
+  unset token
 done
-unset token
+chmod 600 "$tmp_personas"
 
 # Add a synthetic context with intentionally missing cluster/user references
 # so invalid-context onboarding & diagnostics can be exercised reproducibly.
@@ -114,7 +142,7 @@ env -u KUBECONFIG kubectl --kubeconfig "$tmp_personas" config use-context "$K9K_
 
 k9k_validate_kubeconfig personas "$tmp_personas"
 mv -f "$tmp_personas" "$K9K_KIND_PERSONAS_KUBECONFIG"
-trap - EXIT HUP INT TERM
+tmp_personas=""
 chmod 600 "$K9K_KIND_PERSONAS_KUBECONFIG"
 k9k_validate_kubeconfig personas "$K9K_KIND_PERSONAS_KUBECONFIG"
 

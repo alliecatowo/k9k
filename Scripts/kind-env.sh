@@ -8,6 +8,7 @@
 #     or ambiguous contexts BEFORE any mutation or network/tool call.
 
 K9K_KIND_CLUSTER="${K9K_KIND_CLUSTER:-k9k-test}"
+# shellcheck disable=SC2034
 K9K_KIND_CONTEXT="kind-${K9K_KIND_CLUSTER}"
 K9K_KIND_DIR="${K9K_KIND_DIR:-$root/.local/kind-test}"
 K9K_KIND_KUBECONFIG="${K9K_KIND_KUBECONFIG:-$K9K_KIND_DIR/kubeconfig.yaml}"

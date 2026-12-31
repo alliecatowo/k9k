@@ -2,8 +2,10 @@
 package protocol
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -13,7 +15,10 @@ import (
 
 const Version = 1
 
-const redactedPlaceholder = "[REDACTED]"
+const (
+	redactedPlaceholder    = "[REDACTED]"
+	maxSanitizeDetailDepth = 32
+)
 
 type Request struct {
 	Version   int             `json:"version"`
@@ -38,11 +43,15 @@ type Error struct {
 	Details any    `json:"details,omitempty"`
 }
 
-// MarshalJSON guarantees error messages serialized across the NDJSON protocol
-// are always redacted even when constructed directly as protocol.Error values.
+// MarshalJSON guarantees error messages and structured details serialized
+// across the NDJSON protocol are always redacted even when constructed
+// directly as protocol.Error values.
 func (e Error) MarshalJSON() ([]byte, error) {
 	type wire Error
-	e.Message = SanitizeErrorMessage(e.Message)
+	e.Message = normalizeErrorMessage(e.Message)
+	if e.Details != nil {
+		e.Details = sanitizeDetailsValue(e.Details)
+	}
 	return json.Marshal(wire(e))
 }
 
@@ -55,31 +64,123 @@ func Event(streamID, name string, result any) Envelope {
 }
 
 func Failure(id, code string, err error) Envelope {
+	return FailureWithDetails(id, code, err, nil)
+}
+
+func FailureWithDetails(id, code string, err error, details any) Envelope {
 	message := "unknown error"
 	if err != nil {
-		message = SanitizeErrorMessage(err.Error())
-		if strings.TrimSpace(message) == "" {
-			message = "unknown error"
-		}
+		message = normalizeErrorMessage(err.Error())
 	}
-	return Envelope{Version: Version, ID: id, Type: "response", Error: &Error{Code: code, Message: message}}
+	return Envelope{
+		Version: Version,
+		ID:      id,
+		Type:    "response",
+		Error:   &Error{Code: code, Message: message, Details: details},
+	}
+}
+
+func normalizeErrorMessage(raw string) string {
+	message := SanitizeErrorMessage(raw)
+	if strings.TrimSpace(message) == "" {
+		return "unknown error"
+	}
+	return message
+}
+
+func sanitizeDetailsValue(details any) any {
+	if sanitized, ok := sanitizeAny(details, 0); ok {
+		return sanitized
+	}
+	raw, err := json.Marshal(details)
+	if err != nil {
+		return redactedPlaceholder
+	}
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return redactedPlaceholder
+	}
+	sanitized, _ := sanitizeAny(generic, 0)
+	return sanitized
+}
+
+func sanitizeAny(value any, depth int) (any, bool) {
+	if depth > maxSanitizeDetailDepth {
+		return redactedPlaceholder, true
+	}
+	switch v := value.(type) {
+	case nil, bool, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
+		return v, true
+	case string:
+		return SanitizeErrorMessage(v), true
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			sanitized, ok := sanitizeAny(item, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[i] = sanitized
+		}
+		return out, true
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			sanitized, ok := sanitizeAny(item, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[SanitizeErrorMessage(key)] = sanitized
+		}
+		return out, true
+	case map[string]string:
+		out := make(map[string]string, len(v))
+		for key, item := range v {
+			out[SanitizeErrorMessage(key)] = SanitizeErrorMessage(item)
+		}
+		return out, true
+	case []string:
+		out := make([]string, len(v))
+		for i, item := range v {
+			out[i] = SanitizeErrorMessage(item)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 var (
+	// Matches Authorization headers across plain text, JSON, Go-escaped JSON,
+	// and Go map[Authorization:[...]] representations, including quoted values,
+	// Digest/AWS4-HMAC-SHA256 parameter lists, and unknown auth schemes.
 	authorizationHeaderPattern = regexp.MustCompile(
-		`(?i)\b(authorization)(["']?[ \t]*[:=][ \t]*\[??["']?)(?:(bearer|basic|token|digest|negotiate)[ \t]+)?(\[REDACTED\]|[^\s"',;}\])\[][^\s"',;}\])]*)`,
+		`(?i)\b(authorization)(\\?["']?[ \t]*[:=][ \t]*)(?:(\[REDACTED\][^\s"',;}\])]*)|\[?[ \t]*(?:(bearer|basic|token|negotiate)[ \t]+(\[REDACTED\][^\s"',;}\])]*|(?:\\?"(?:[^\\]|\\[^"])*\\?"|\\?'[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*\\?'|[^\s"',;}\])]+))|((?:digest|aws4-hmac-sha256)[ \t]+[^\r\n\]}]+)|(\[REDACTED\][^\s"',;}\])]*|"(?:\\.|[^"\\\r\n])*(?:"|$)|\\"(?:[^\\]|\\[^"])*(?:\\"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|[^\s"',;}\])]+)))`,
+	)
+	cookieHeaderPattern = regexp.MustCompile(
+		`(?i)\b(set-cookie|cookie)(\\?["']?[ \t]*[:=][ \t]*)(?:(\[REDACTED\][^\r\n\]}]*)|\[?[ \t]*(\[REDACTED\][^\r\n\]}]*|"(?:\\.|[^"\\\r\n])*(?:"|$)|\\"(?:[^\\]|\\[^"])*(?:\\"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|[^\r\n\]}]+))`,
 	)
 	bearerTokenPattern = regexp.MustCompile(
-		`(?i)\b(bearer)([ \t]+)(\[REDACTED\]|[^\s"',;}\])]+)`,
+		`(?i)\b(bearer)([ \t]+)(\[REDACTED\][^\s"',;}\])]*|\\"(?:[^\\]|\\[^"])*(?:\\"|$)|"(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|[^\s"',;}\])]+)`,
 	)
 	basicTokenPattern = regexp.MustCompile(
-		`(?i)\b(basic)([ \t]+)(\[REDACTED\]|[^\s"',;}\])]+)`,
+		`(?i)\b(basic)([ \t]+)(\[REDACTED\][^\s"',;}\])]*|\\"(?:[^\\]|\\[^"])*(?:\\"|$)|"(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|[^\s"',;}\])]+)`,
 	)
+	// Matches 3-segment JWS and 5-segment JWE tokens (including empty encrypted
+	// key segments for alg=dir) even when preceded by "_" (such as "jwt_eyJ...")
+	// or starting with whitespace JSON headers ("eyAi", "ewog").
 	jwtPattern = regexp.MustCompile(
-		`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}`,
+		`(?:^|[^A-Za-z0-9-])((?:ey|ew)[A-Za-z0-9_-]{3,}\.(?:[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+))`,
 	)
+	// Matches inline credential keys (including compound snake_case/camelCase
+	// names like db_password, userPassword, x-api-key, session_token) and
+	// handles plain values, escaped/unescaped quotes, multiline/truncated quotes,
+	// and JSON array values (including already-redacted arrays).
 	inlineCredentialPattern = regexp.MustCompile(
-		`(?i)\b(client[-_]?key[-_]?data|client[-_]?secret|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer[-_]?token|private[-_]?key|api[-_]?key|token|password|passwd|secret)\b(["']?[ \t]*[:=][ \t]*)(\[REDACTED\]|"(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|[^\s"',;}\])&]+)`,
+		`(?i)(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]*(?:client[-_]?key(?:[-_]?data)?|client[-_]?secret|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|bearer[-_]?token|session[-_]?token|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|x[-_]?api[-_]?key|api[-_]?key|passphrase|password|passwd|secret|token))(\\?["']?[ \t]*[:=][ \t]*)(\[REDACTED\][^\s"',;}\])&]*|\[(?:(?:\[REDACTED\]|[^\]\r\n])*)\]|\\"(?:[^\\]|\\[^"])*(?:\\"|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"',;}\])&]+)`,
+	)
+	pemHeaderLinePattern = regexp.MustCompile(
+		`(?i)^(?:proc-type|dek-info):[^\r\n\\]*`,
 	)
 )
 
@@ -102,10 +203,12 @@ func SanitizeErrorMessage(message string) string {
 
 func redactPEMPrivateKeys(s string) string {
 	const beginPrefix = "-----BEGIN "
+	lower := asciiLowerString(s)
 	var out strings.Builder
 	i := 0
+	noMoreEndMarkers := false
 	for i < len(s) {
-		rel := asciiIndexFold(s[i:], beginPrefix)
+		rel := strings.Index(lower[i:], "-----begin ")
 		if rel < 0 {
 			if out.Len() == 0 {
 				return s
@@ -121,8 +224,8 @@ func redactPEMPrivateKeys(s string) string {
 			i = afterBegin
 			continue
 		}
-		label := s[afterBegin : afterBegin+headerEndRel]
-		if asciiIndexFold(label, "PRIVATE KEY") < 0 {
+		label := lower[afterBegin : afterBegin+headerEndRel]
+		if !strings.Contains(label, "private key") {
 			endOfHeader := afterBegin + headerEndRel + len("-----")
 			out.WriteString(s[i:endOfHeader])
 			i = endOfHeader
@@ -130,10 +233,13 @@ func redactPEMPrivateKeys(s string) string {
 		}
 		out.WriteString(s[i:start])
 		bodyStart := afterBegin + headerEndRel + len("-----")
-		if endPos := findPEMEndMarker(s, bodyStart); endPos >= 0 {
-			out.WriteString(redactedPlaceholder)
-			i = endPos
-			continue
+		if !noMoreEndMarkers {
+			if endPos := findPEMEndMarker(s, lower, bodyStart); endPos >= 0 {
+				out.WriteString(redactedPlaceholder)
+				i = endPos
+				continue
+			}
+			noMoreEndMarkers = true
 		}
 		out.WriteString(redactedPlaceholder)
 		i = consumeTruncatedPEMBody(s, bodyStart)
@@ -144,11 +250,11 @@ func redactPEMPrivateKeys(s string) string {
 	return out.String()
 }
 
-func findPEMEndMarker(s string, from int) int {
-	const endPrefix = "-----END "
+func findPEMEndMarker(s, lower string, from int) int {
+	const endPrefix = "-----end "
 	cursor := from
 	for cursor < len(s) {
-		rel := asciiIndexFold(s[cursor:], endPrefix)
+		rel := strings.Index(lower[cursor:], endPrefix)
 		if rel < 0 {
 			return -1
 		}
@@ -157,7 +263,7 @@ func findPEMEndMarker(s string, from int) int {
 		if closeRel < 0 {
 			return -1
 		}
-		if closeRel <= 64 && asciiIndexFold(s[afterEnd:afterEnd+closeRel], "PRIVATE KEY") >= 0 {
+		if closeRel <= 64 && strings.Contains(lower[afterEnd:afterEnd+closeRel], "private key") {
 			return afterEnd + closeRel + len("-----")
 		}
 		cursor = afterEnd
@@ -165,22 +271,50 @@ func findPEMEndMarker(s string, from int) int {
 	return -1
 }
 
+func consumePEMSeparator(s string, pos int) int {
+	for pos < len(s) {
+		if s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n' {
+			pos++
+			continue
+		}
+		if s[pos] == '\\' && pos+1 < len(s) {
+			if s[pos+1] == 'n' || s[pos+1] == 'r' || s[pos+1] == 't' {
+				pos += 2
+				continue
+			}
+			if s[pos+1] == '\\' && pos+2 < len(s) && (s[pos+2] == 'n' || s[pos+2] == 'r' || s[pos+2] == 't') {
+				pos += 3
+				continue
+			}
+			if s[pos+1] == 'u' && pos+5 < len(s) {
+				esc := strings.ToLower(s[pos : pos+6])
+				if esc == `\u000a` || esc == `\u000d` || esc == `\u0009` {
+					pos += 6
+					continue
+				}
+			}
+		}
+		break
+	}
+	return pos
+}
+
 func consumeTruncatedPEMBody(s string, from int) int {
 	pos := from
 	lastEnd := from
 	firstToken := true
+	afterBeginHeader := true
 	for pos < len(s) {
 		beforeWS := pos
-		for pos < len(s) {
-			if s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n' {
-				pos++
+		pos = consumePEMSeparator(s, pos)
+		if afterBeginHeader {
+			// Consume RFC 1421 encrypted PEM headers (Proc-Type / DEK-Info).
+			if loc := pemHeaderLinePattern.FindStringIndex(s[pos:]); loc != nil && loc[0] == 0 {
+				pos += loc[1]
+				lastEnd = pos
 				continue
 			}
-			if s[pos] == '\\' && pos+1 < len(s) && (s[pos+1] == 'n' || s[pos+1] == 'r') {
-				pos += 2
-				continue
-			}
-			break
+			afterBeginHeader = false
 		}
 		tokStart := pos
 		for pos < len(s) {
@@ -188,8 +322,19 @@ func consumeTruncatedPEMBody(s string, from int) int {
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' || c == ',' || c == ';' || c == ')' || c == '}' || c == ']' {
 				break
 			}
-			if c == '\\' && pos+1 < len(s) && (s[pos+1] == 'n' || s[pos+1] == 'r') {
-				break
+			if c == '\\' && pos+1 < len(s) {
+				if s[pos+1] == 'n' || s[pos+1] == 'r' || s[pos+1] == 't' || s[pos+1] == '"' {
+					break
+				}
+				if s[pos+1] == '\\' && pos+2 < len(s) && (s[pos+2] == 'n' || s[pos+2] == 'r' || s[pos+2] == 't') {
+					break
+				}
+				if s[pos+1] == 'u' && pos+5 < len(s) {
+					esc := strings.ToLower(s[pos : pos+6])
+					if esc == `\u000a` || esc == `\u000d` || esc == `\u0009` {
+						break
+					}
+				}
 			}
 			pos++
 		}
@@ -208,35 +353,73 @@ func consumeTruncatedPEMBody(s string, from int) int {
 
 func looksLikePEMBodyToken(token string, firstToken bool) bool {
 	trimmed := strings.TrimSuffix(strings.TrimSuffix(token, "..."), "…")
-	if len(trimmed) < 4 {
+	if len(trimmed) < 4 || strings.HasPrefix(trimmed, "/") {
 		return false
 	}
-	hasUpper, hasLower, hasDigit, hasSymbol := false, false, false, false
+	eqCount := 0
+	hasUpper, hasLower, hasDigit, hasSlashOrPlus := false, false, false, false
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		switch {
 		case c >= 'A' && c <= 'Z':
+			if eqCount > 0 {
+				return false
+			}
 			hasUpper = true
 		case c >= 'a' && c <= 'z':
+			if eqCount > 0 {
+				return false
+			}
 			hasLower = true
 		case c >= '0' && c <= '9':
+			if eqCount > 0 {
+				return false
+			}
 			hasDigit = true
-		case c == '+' || c == '/' || c == '=':
-			hasSymbol = true
+		case c == '+' || c == '/':
+			if eqCount > 0 {
+				return false
+			}
+			hasSlashOrPlus = true
+		case c == '=':
+			eqCount++
+			if eqCount > 2 {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	if hasSymbol || (hasDigit && (hasUpper || hasLower)) {
+	// Reject prose-like tokens containing '=' mid-word (already rejected above)
+	// and require valid trailing base64 padding.
+	if eqCount > 0 && len(trimmed) < 8 && !firstToken {
+		return false
+	}
+	if hasSlashOrPlus || eqCount > 0 || (hasDigit && (hasUpper || hasLower)) {
 		return true
 	}
 	if hasUpper && hasLower && !isTitleCaseASCII(trimmed) {
+		return true
+	}
+	if firstToken && len(trimmed) >= 4 && !isLowercaseASCIIWord(trimmed) && !isTitleCaseASCII(trimmed) {
 		return true
 	}
 	if firstToken && len(trimmed) >= 8 {
 		return true
 	}
 	return len(trimmed) >= 16
+}
+
+func isLowercaseASCIIWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func redactURLCredentials(s string) string {
@@ -252,11 +435,22 @@ func redactURLCredentials(s string) string {
 			return out.String()
 		}
 		sep := i + rel
-		schemeStart := sep
-		for schemeStart > i && isURLSchemeChar(s[schemeStart-1]) {
-			schemeStart--
+		// Walk backward over valid scheme characters and locate the rightmost
+		// valid scheme starting with an ASCII letter (handles "-https://",
+		// "err.https://", "1https://").
+		schemeWalk := sep
+		schemeStart := -1
+		for schemeWalk > i && isURLSchemeChar(s[schemeWalk-1]) {
+			schemeWalk--
+			if isASCIIAlpha(s[schemeWalk]) {
+				schemeStart = schemeWalk
+			} else if s[schemeWalk] == '-' || s[schemeWalk] == '.' || (s[schemeWalk] >= '0' && s[schemeWalk] <= '9') {
+				if schemeStart != -1 {
+					break
+				}
+			}
 		}
-		if schemeStart == sep || !isASCIIAlpha(s[schemeStart]) {
+		if schemeStart < 0 || schemeStart == sep || !isASCIIAlpha(s[schemeStart]) {
 			out.WriteString(s[i : sep+3])
 			i = sep + 3
 			continue
@@ -264,10 +458,24 @@ func redactURLCredentials(s string) string {
 		authStart := sep + 3
 		authEnd := authStart
 		lastAt := -1
+		bracketDepth := 0
 		for authEnd < len(s) {
 			c := s[authEnd]
+			if c == '[' {
+				bracketDepth++
+				authEnd++
+				continue
+			}
+			if c == ']' {
+				if bracketDepth == 0 {
+					break
+				}
+				bracketDepth--
+				authEnd++
+				continue
+			}
 			if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-				c == '"' || c == '\'' || c == '<' || c == '>' || c == '(' || c == ')' || c == ',' || c == ';' {
+				c == '"' || c == '\'' || c == '<' || c == '>' || c == '}' {
 				break
 			}
 			if c == '@' {
@@ -292,22 +500,22 @@ func redactURLCredentials(s string) string {
 }
 
 func redactAuthTokens(s string) string {
-	out := replaceSubmatchGroup(s, authorizationHeaderPattern, 4, func(match, value string) string {
-		if value == redactedPlaceholder {
-			return value
-		}
-		return redactedPlaceholder
-	})
+	// Authorization header: supports Bearer/Basic/Token/Negotiate with optional
+	// quotes, Digest/AWS4-HMAC-SHA256 parameter lists, and raw/unknown schemes.
+	out := replaceAuthHeader(s)
+	out = replaceFirstMatchedGroup(out, cookieHeaderPattern, []int{3, 4}, redactQuotedOrRawValue)
 	out = replaceSubmatchGroup(out, bearerTokenPattern, 3, func(match, value string) string {
-		if value == redactedPlaceholder || isBearerProseWord(value) {
+		unquoted, _, _ := unwrapQuotes(value)
+		if unquoted == redactedPlaceholder || isBearerProseWord(unquoted) {
 			return value
 		}
-		return redactedPlaceholder
+		return redactQuotedOrRawValue(value)
 	})
 	out = replaceSubmatchGroup(out, basicTokenPattern, 3, func(match, value string) string {
-		core := value
+		unquoted, openQ, closeQ := unwrapQuotes(value)
+		core := unquoted
 		suffix := ""
-		if strings.HasSuffix(core, ".") {
+		if openQ == "" && strings.HasSuffix(core, ".") {
 			core = core[:len(core)-1]
 			suffix = "."
 		}
@@ -317,9 +525,43 @@ func redactAuthTokens(s string) string {
 		if !looksLikeBasicCredential(core) {
 			return value
 		}
-		return redactedPlaceholder + suffix
+		return openQ + redactedPlaceholder + closeQ + suffix
 	})
 	return out
+}
+
+func replaceAuthHeader(s string) string {
+	// Group 3: standalone [REDACTED]... before optional "["
+	// Group 5: value after bearer/basic/token/negotiate
+	// Group 6: digest/aws4-hmac-sha256 scheme + params
+	// Group 7: raw/unknown value
+	return replaceFirstMatchedGroup(s, authorizationHeaderPattern, []int{3, 5, 6, 7}, redactQuotedOrRawValue)
+}
+
+func replaceFirstMatchedGroup(s string, re *regexp.Regexp, groups []int, transform func(value string) string) string {
+	indices := re.FindAllStringSubmatchIndex(s, -1)
+	if len(indices) == 0 {
+		return s
+	}
+	var out strings.Builder
+	last := 0
+	for _, loc := range indices {
+		groupStart, groupEnd := -1, -1
+		for _, g := range groups {
+			if 2*g+1 < len(loc) && loc[2*g] >= 0 && loc[2*g+1] >= 0 {
+				groupStart, groupEnd = loc[2*g], loc[2*g+1]
+				break
+			}
+		}
+		if groupStart < 0 {
+			continue
+		}
+		out.WriteString(s[last:groupStart])
+		out.WriteString(transform(s[groupStart:groupEnd]))
+		last = groupEnd
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 func isBearerProseWord(value string) bool {
@@ -358,35 +600,97 @@ func looksLikeBasicCredential(value string) bool {
 	if hasDigit || hasSymbol {
 		return true
 	}
-	if hasUpper && hasLower {
-		return !isTitleCaseASCII(value)
+	if hasUpper && hasLower && !isTitleCaseASCII(value) {
+		return true
 	}
-	return hasUpper && !hasLower && len(value) >= 8
+	if hasUpper && !hasLower && len(value) >= 8 {
+		return true
+	}
+	// Accept valid unpadded base64 encoding of "user:pass" even if all lowercase
+	// or TitleCase (e.g. base64("k:kk:k")).
+	if decoded, err := base64.RawStdEncoding.DecodeString(value); err == nil && len(decoded) >= 3 {
+		if strings.ContainsRune(string(decoded), ':') && isPrintableASCII(decoded) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrintableASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func redactJWTs(s string) string {
-	return jwtPattern.ReplaceAllString(s, redactedPlaceholder)
+	return replaceSubmatchGroup(s, jwtPattern, 1, func(match, value string) string {
+		dot := strings.IndexByte(value, '.')
+		if dot <= 0 {
+			return value
+		}
+		header := value[:dot]
+		if !strings.HasPrefix(header, "eyJ") {
+			decoded, err := base64.RawURLEncoding.DecodeString(header)
+			if err != nil || len(decoded) == 0 || decoded[0] != '{' {
+				return value
+			}
+		}
+		return redactedPlaceholder
+	})
 }
 
 func redactInlineCredentials(s string) string {
 	return replaceSubmatchGroup(s, inlineCredentialPattern, 3, func(match, value string) string {
-		if value == redactedPlaceholder || isValidationProseWord(value) {
+		unquoted, _, _ := unwrapQuotes(value)
+		if value == redactedPlaceholder || unquoted == redactedPlaceholder || isValidationProseWord(value) {
 			return value
 		}
-		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-			if value[1:len(value)-1] == redactedPlaceholder {
+		// JSON array values: {"token": ["secret-123"]} -> {"token": ["[REDACTED]"]}
+		if len(value) >= 2 && value[0] == '[' && value[len(value)-1] == ']' {
+			inner := strings.TrimSpace(value[1 : len(value)-1])
+			if inner == "" || inner == redactedPlaceholder || inner == `"`+redactedPlaceholder+`"` {
 				return value
 			}
-			return `"` + redactedPlaceholder + `"`
-		}
-		if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-			if value[1:len(value)-1] == redactedPlaceholder {
-				return value
+			if strings.HasPrefix(inner, `"`) {
+				return `["` + redactedPlaceholder + `"]`
 			}
-			return `'` + redactedPlaceholder + `'`
+			return `[` + redactedPlaceholder + `]`
 		}
-		return redactedPlaceholder
+		return redactQuotedOrRawValue(value)
 	})
+}
+
+func unwrapQuotes(value string) (unquoted, openQ, closeQ string) {
+	if len(value) >= 4 && strings.HasPrefix(value, `\"`) && strings.HasSuffix(value, `\"`) {
+		return value[2 : len(value)-2], `\"`, `\"`
+	}
+	if len(value) >= 2 && strings.HasPrefix(value, `\"`) {
+		return value[2:], `\"`, ""
+	}
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		return value[1 : len(value)-1], `"`, `"`
+	}
+	if len(value) >= 1 && value[0] == '"' {
+		return value[1:], `"`, ""
+	}
+	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+		return value[1 : len(value)-1], `'`, `'`
+	}
+	if len(value) >= 1 && value[0] == '\'' {
+		return value[1:], `'`, ""
+	}
+	return value, "", ""
+}
+
+func redactQuotedOrRawValue(value string) string {
+	unquoted, openQ, closeQ := unwrapQuotes(value)
+	if unquoted == redactedPlaceholder {
+		return value
+	}
+	return openQ + redactedPlaceholder + closeQ
 }
 
 // isValidationProseWord keeps API server field errors such as
@@ -424,38 +728,64 @@ func replaceSubmatchGroup(s string, re *regexp.Regexp, group int, transform func
 
 func redactHomePaths(s string) string {
 	out := s
+	fold := runtime.GOOS == "darwin"
 	for _, homePrefix := range dynamicHomePrefixes() {
-		out = replaceHomePrefix(out, homePrefix, runtime.GOOS == "darwin")
+		out = replaceHomePrefix(out, homePrefix, fold)
 	}
-	out = replaceStaticUserHomePaths(out)
+	out = replaceStaticUserHomePaths(out, fold)
 	return out
 }
 
 func dynamicHomePrefixes() []string {
-	rawHome := strings.TrimSpace(os.Getenv("HOME"))
-	if rawHome == "" || !filepath.IsAbs(rawHome) {
-		return nil
-	}
-	cleaned := filepath.Clean(rawHome)
-	if cleaned == "/" || cleaned == string(filepath.Separator) {
-		return nil
-	}
-	seen := map[string]struct{}{cleaned: {}}
-	candidates := []string{cleaned}
-	if strings.HasPrefix(cleaned, "/private/") {
-		alt := strings.TrimPrefix(cleaned, "/private")
-		if alt != "" && alt != "/" {
-			if _, ok := seen[alt]; !ok {
-				seen[alt] = struct{}{}
-				candidates = append(candidates, alt)
+	seen := map[string]struct{}{}
+	var candidates []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || !filepath.IsAbs(raw) {
+			return
+		}
+		cleaned := filepath.Clean(raw)
+		if cleaned == "/" || cleaned == string(filepath.Separator) {
+			return
+		}
+		variants := []string{cleaned}
+		if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" && resolved != "/" {
+			variants = append(variants, filepath.Clean(resolved))
+		}
+		for _, v := range variants {
+			if strings.HasPrefix(v, "/private/") {
+				if alt := strings.TrimPrefix(v, "/private"); alt != "" && alt != "/" {
+					variants = append(variants, alt)
+				}
+			} else if strings.HasPrefix(v, "/Users/") || strings.HasPrefix(v, "/var/") || strings.HasPrefix(v, "/tmp/") {
+				variants = append(variants, "/private"+v)
+			}
+			if runtime.GOOS == "darwin" {
+				if strings.HasPrefix(v, "/System/Volumes/Data/") {
+					if alt := strings.TrimPrefix(v, "/System/Volumes/Data"); alt != "" && alt != "/" {
+						variants = append(variants, alt)
+					}
+				} else if strings.HasPrefix(v, "/Users/") || strings.HasPrefix(v, "/private/var/") || strings.HasPrefix(v, "/private/tmp/") {
+					variants = append(variants, "/System/Volumes/Data"+v)
+				}
 			}
 		}
-	} else if strings.HasPrefix(cleaned, "/Users/") || strings.HasPrefix(cleaned, "/var/") || strings.HasPrefix(cleaned, "/tmp/") {
-		alt := "/private" + cleaned
-		if _, ok := seen[alt]; !ok {
-			seen[alt] = struct{}{}
-			candidates = append(candidates, alt)
+		for _, v := range variants {
+			if v == "" || v == "/" {
+				continue
+			}
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				candidates = append(candidates, v)
+			}
 		}
+	}
+	add(os.Getenv("HOME"))
+	if current, err := user.Current(); err == nil {
+		add(current.HomeDir)
+	}
+	if len(candidates) == 0 {
+		return nil
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if len(candidates[i]) != len(candidates[j]) {
@@ -470,15 +800,16 @@ func replaceHomePrefix(s, prefix string, fold bool) string {
 	if prefix == "" || len(s) < len(prefix) {
 		return s
 	}
+	haystack := s
+	needle := prefix
+	if fold {
+		haystack = asciiLowerString(s)
+		needle = asciiLowerString(prefix)
+	}
 	var out strings.Builder
 	i := 0
 	for i < len(s) {
-		var rel int
-		if fold {
-			rel = asciiIndexFold(s[i:], prefix)
-		} else {
-			rel = strings.Index(s[i:], prefix)
-		}
+		rel := strings.Index(haystack[i:], needle)
 		if rel < 0 {
 			if out.Len() == 0 {
 				return s
@@ -503,8 +834,17 @@ func replaceHomePrefix(s, prefix string, fold bool) string {
 	return out.String()
 }
 
-func replaceStaticUserHomePaths(s string) string {
-	staticPrefixes := []string{"/private/Users/", "/Users/", "/home/"}
+func replaceStaticUserHomePaths(s string, fold bool) string {
+	staticPrefixes := []string{"/System/Volumes/Data/Users/", "/private/Users/", "/Users/", "/home/"}
+	checkPrefixes := staticPrefixes
+	haystack := s
+	if fold {
+		haystack = asciiLowerString(s)
+		checkPrefixes = make([]string, len(staticPrefixes))
+		for i, p := range staticPrefixes {
+			checkPrefixes[i] = asciiLowerString(p)
+		}
+	}
 	var out strings.Builder
 	i := 0
 	for i < len(s) {
@@ -517,8 +857,8 @@ func replaceStaticUserHomePaths(s string) string {
 		}
 		matchedPrefix := ""
 		if isPathStartBoundary(s, i) {
-			for _, prefix := range staticPrefixes {
-				if strings.HasPrefix(s[i:], prefix) {
+			for _, prefix := range checkPrefixes {
+				if strings.HasPrefix(haystack[i:], prefix) {
 					matchedPrefix = prefix
 					break
 				}
@@ -529,6 +869,9 @@ func replaceStaticUserHomePaths(s string) string {
 			userEnd := userStart
 			for userEnd < len(s) && isUsernameChar(s[userEnd]) {
 				userEnd++
+			}
+			for userEnd > userStart && s[userEnd-1] == '.' {
+				userEnd--
 			}
 			username := s[userStart:userEnd]
 			if username != "" && username != "." && username != ".." && isPathEndBoundary(s, userEnd) {
@@ -555,7 +898,7 @@ func isPathStartBoundary(s string, pos int) bool {
 	if pos == 0 {
 		return true
 	}
-	if strings.HasSuffix(s[:pos], "file://") {
+	if strings.HasSuffix(s[:pos], "file://") || strings.HasSuffix(s[:pos], "file://localhost") {
 		return true
 	}
 	switch s[pos-1] {
@@ -571,8 +914,14 @@ func isPathEndBoundary(s string, pos int) bool {
 		return true
 	}
 	switch s[pos] {
-	case '/', '\\', ' ', '\t', '\r', '\n', '"', '\'', ':', ',', ';', ')', ']', '}', '>', '?', '#':
+	case '/', '\\', ' ', '\t', '\r', '\n', '"', '\'', '`', ':', ',', ';', ')', ']', '}', '>', '?', '#', '&':
 		return true
+	case '.':
+		if pos+1 >= len(s) {
+			return true
+		}
+		next := s[pos+1]
+		return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '"' || next == '\'' || next == '`' || next == ',' || next == ';' || next == ')' || next == ']' || next == '}'
 	default:
 		return false
 	}
@@ -602,32 +951,24 @@ func isTitleCaseASCII(s string) bool {
 	return true
 }
 
-func asciiIndexFold(s, needle string) int {
-	n := len(needle)
-	if n == 0 {
-		return 0
-	}
-	if n > len(s) {
-		return -1
-	}
-	for i := 0; i <= len(s)-n; i++ {
-		matched := true
-		for j := 0; j < n; j++ {
-			a, b := s[i+j], needle[j]
-			if a >= 'A' && a <= 'Z' {
-				a += 'a' - 'A'
-			}
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if a != b {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return i
+func asciiLowerString(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
 		}
 	}
-	return -1
+	if !hasUpper {
+		return s
+	}
+	buf := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf)
 }

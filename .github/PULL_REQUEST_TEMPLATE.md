@@ -6,7 +6,7 @@
 
 <!-- Commands you ran and what you checked by hand. -->
 
-- [ ] `mise run test-go` passes
+- [ ] `mise run check` passes
 - [ ] `mise run build` succeeds (macOS app)
 - [ ] Tested against a disposable cluster only, never a real one
 - [ ] Docs updated in this PR, or no docs change is needed

@@ -9,9 +9,12 @@ struct HelmUpgradeView: View {
     let release: String
     let namespace: String
     let currentRevision: HelmReleaseRevision
+    var onUpgraded: (() -> Void)? = nil
 
+    @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var client = CoreClient()
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     @State private var chartArchive: Data?
     @State private var chartFilename: String?
     @State private var valuesYAML = ""
@@ -23,31 +26,54 @@ struct HelmUpgradeView: View {
     @State private var upgradeConfirmationPresented = false
     @State private var repositorySourcesPresented = false
     @State private var errorMessage: String?
+    @State private var copiedField: String?
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var valuesTooLarge: Bool {
+        valuesYAML.utf8.count > FeatureLimits.maxHelmValuesBytes
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                sourceSection
-                valuesSection
-                planSection
+            VStack(spacing: 0) {
+                if store.isReadOnly {
+                    banner(icon: "lock.fill", color: .orange, text: "Read-only Mode blocks planning and executing Helm upgrades.")
+                }
+                if let errorMessage {
+                    banner(icon: "exclamationmark.triangle.fill", color: .red, text: errorMessage)
+                }
+                Form {
+                    sourceSection
+                    valuesSection
+                    planSection
+                }
+                .formStyle(.grouped)
             }
-            .formStyle(.grouped)
             .navigationTitle("Upgrade \(release)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                         .disabled(isPlanning || isUpgrading)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Plan Upgrade") {
                         Task { await makePlan() }
                     }
-                    .disabled(chartArchive == nil || !sensitiveAcknowledged || isPlanning || isUpgrading)
+                    .disabled(store.isReadOnly || chartArchive == nil || !sensitiveAcknowledged || valuesTooLarge || isPlanning || isUpgrading)
                     .help("Render a server-side dry-run before a Helm upgrade")
                 }
             }
         }
         .frame(minWidth: 680, idealWidth: 860, minHeight: 620, idealHeight: 780)
+        .interactiveDismissDisabled(isPlanning || isUpgrading)
+        .onChange(of: valuesYAML) { _, _ in plan = nil }
+        .onChange(of: valuesMode) { _, _ in plan = nil }
+        .onChange(of: sensitiveAcknowledged) { _, _ in plan = nil }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
         .confirmationDialog("Upgrade \(release) to \(plan?.chartName ?? "this chart")?", isPresented: $upgradeConfirmationPresented, titleVisibility: .visible) {
             Button("Upgrade", role: .destructive) {
                 Task { await upgrade() }
@@ -56,9 +82,27 @@ struct HelmUpgradeView: View {
         } message: {
             Text("Helm will create a new release revision from the exact chart and values shown in this plan. Hooks remain enabled; K9k will not wait for workload readiness.")
         }
-        .onDisappear { client.stop() }
         .sheet(isPresented: $repositorySourcesPresented) {
             HelmRepositorySourcesView()
+        }
+    }
+
+    private func banner(icon: String, color: Color, text: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(color == .red ? .red : .primary)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(color.opacity(0.08))
+            Divider()
         }
     }
 
@@ -69,7 +113,7 @@ struct HelmUpgradeView: View {
                     Text(chartFilename ?? "No chart selected")
                     Text("Only a local, user-selected `.tgz` chart is accepted. Repository, OCI, and Helm credential-store sources are intentionally not used here.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
                 Spacer()
                 Button("Choose Chart…") { chooseChart() }
@@ -79,11 +123,6 @@ struct HelmUpgradeView: View {
                 .disabled(isPlanning || isUpgrading)
             if let chartArchive {
                 LabeledContent("Archive size", value: ByteCountFormatter.string(fromByteCount: Int64(chartArchive.count), countStyle: .file))
-            }
-            if let errorMessage {
-                Label(errorMessage, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
             }
         }
     }
@@ -95,22 +134,25 @@ struct HelmUpgradeView: View {
                 Text("Reuse current values").tag("reuse")
                 Text("Reset, then reuse current").tag("reset-then-reuse")
             }
+            .disabled(isPlanning || isUpgrading || store.isReadOnly)
             Text("Reset is the predictable default. Reuse options ask Helm to merge the stored release values with this chart and the YAML below.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
-            TextEditor(text: $valuesYAML)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 130, idealHeight: 190)
-                .overlay(alignment: .topLeading) {
-                    if valuesYAML.isEmpty {
-                        Text("Optional values.yaml overrides")
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 8)
-                            .allowsHitTesting(false)
-                    }
-                }
+                .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+            SyntaxHighlightingEditor(
+                source: $valuesYAML,
+                language: .yaml,
+                isEditable: !(isPlanning || isUpgrading || store.isReadOnly),
+                accessibilityLabel: "Helm values.yaml overrides"
+            )
+            .frame(minHeight: 150, idealHeight: 200)
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(.quaternary) }
+            if valuesTooLarge {
+                Text("Values YAML exceeds the \(FeatureLimits.maxHelmValuesBytes / 1024) KiB limit.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
             Toggle("I understand the values and rendered upgrade plan can reveal sensitive production data", isOn: $sensitiveAcknowledged)
+                .disabled(isPlanning || isUpgrading)
         }
     }
 
@@ -118,27 +160,63 @@ struct HelmUpgradeView: View {
         Section("Server-side Plan") {
             if isPlanning {
                 ProgressView("Rendering Helm upgrade plan…")
-            } else if let plan {
+            } else if let plan, sensitiveAcknowledged {
                 LabeledContent("Chart", value: "\(plan.chartName) \(plan.chartVersion)")
                 LabeledContent("Next revision", value: String(plan.nextRevision))
                 LabeledContent("Value strategy", value: plan.valuesMode)
-                Text("Sensitive rendered manifest — review this exact plan before upgrading.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                SyntaxHighlightedTextView(source: plan.manifest, language: .yaml)
-                    .frame(minHeight: 210, idealHeight: 300, maxHeight: 400)
+                HStack {
+                    Text("Sensitive rendered manifest — review this exact plan before upgrading.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    copyButton("Copy Manifest", field: "manifest", value: plan.manifest)
+                }
+                SyntaxHighlightedTextView(
+                    source: plan.manifest,
+                    language: .yaml,
+                    accessibilityLabel: "Rendered Helm upgrade manifest"
+                )
+                .frame(minHeight: 210, idealHeight: 300, maxHeight: 400)
                 if let notes = plan.notes, !notes.isEmpty {
+                    HStack {
+                        Text("Release Notes")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                        Spacer()
+                        copyButton("Copy Notes", field: "notes", value: notes)
+                    }
                     Text(notes).textSelection(.enabled)
                 }
                 Button("Upgrade This Planned Release…", role: .destructive) {
                     upgradeConfirmationPresented = true
                 }
-                .disabled(isUpgrading)
+                .disabled(isUpgrading || store.isReadOnly)
             } else {
                 Text("Select a packaged chart, set values, acknowledge sensitive output, then render a server-side dry-run. Any source/value change requires a new plan.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
             }
         }
+    }
+
+    private func copyButton(_ label: String, field: String, value: String) -> some View {
+        Button {
+            SensitivePasteboard.copy(value, concealed: true)
+            copiedField = field
+            copyResetTask?.cancel()
+            copyResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                copiedField = nil
+                copyResetTask = nil
+            }
+        } label: {
+            if copiedField == field {
+                Label("Copied", systemImage: "checkmark")
+            } else {
+                Text(label)
+            }
+        }
+        .controlSize(.small)
     }
 
     private func chooseChart() {
@@ -147,52 +225,55 @@ struct HelmUpgradeView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.gzip]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let acquired = url.startAccessingSecurityScopedResource()
-        defer {
-            if acquired { url.stopAccessingSecurityScopedResource() }
+        if store.isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
         }
-        do {
-            let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-            guard !data.isEmpty, data.count <= 8 << 20 else {
-                throw CoreError(code: "chartTooLarge", message: "Packaged charts must be between 1 byte and 8 MiB.")
+        Task { @MainActor in
+            let response = await panel.begin()
+            guard response == .OK, let url = panel.url else { return }
+            let acquired = url.startAccessingSecurityScopedResource()
+            defer {
+                if acquired { url.stopAccessingSecurityScopedResource() }
             }
-            chartArchive = data
-            chartFilename = url.lastPathComponent
-            plan = nil
-            errorMessage = nil
-        } catch {
-            errorMessage = "K9k could not read that packaged chart: \(error.localizedDescription)"
+            do {
+                let data = try BoundedFileReader.readRegularFile(at: url, maxBytes: FeatureLimits.maxHelmChartBytes)
+                guard !data.isEmpty else {
+                    throw CoreError(code: "chartEmpty", message: "Packaged charts must be between 1 byte and 8 MiB.")
+                }
+                chartArchive = data
+                chartFilename = url.lastPathComponent
+                plan = nil
+                errorMessage = nil
+            } catch {
+                errorMessage = "K9k could not read that packaged chart: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
+            }
         }
     }
 
     private func makePlan() async {
-        guard chartArchive != nil else { return }
+        guard chartArchive != nil, !store.isReadOnly, !valuesTooLarge else { return }
         isPlanning = true
         plan = nil
         errorMessage = nil
         defer { isPlanning = false }
         do {
-            let envelope = try await client.request("helm.upgrade.plan", parameters: parameters(planDigest: nil, confirm: nil))
-            guard let result = envelope.result else {
-                throw CoreError(code: "emptyResponse", message: "The helper returned no Helm upgrade plan.")
-            }
-            plan = try JSONDecoder.k9k.decode(HelmUpgradePlan.self, from: JSONEncoder().encode(result))
+            plan = try await store.planHelmUpgrade(parameters: parameters(planDigest: nil, confirm: nil))
         } catch {
-            errorMessage = "K9k could not render this Helm upgrade plan: \(error.localizedDescription)"
+            errorMessage = "K9k could not render this Helm upgrade plan: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 
     private func upgrade() async {
-        guard let plan else { return }
+        guard let plan, !store.isReadOnly else { return }
         isUpgrading = true
         errorMessage = nil
         defer { isUpgrading = false }
         do {
-            _ = try await client.request("helm.upgrade", parameters: parameters(planDigest: plan.planDigest, confirm: true))
+            try await store.upgradeHelmRelease(parameters: parameters(planDigest: plan.planDigest, confirm: true))
+            onUpgraded?()
             dismiss()
         } catch {
-            errorMessage = "K9k could not start this Helm upgrade: \(error.localizedDescription)"
+            errorMessage = "K9k could not start this Helm upgrade: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 

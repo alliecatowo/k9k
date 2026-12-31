@@ -1,12 +1,15 @@
 package protocol
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRequestJSONRoundTrip(t *testing.T) {
@@ -287,4 +290,157 @@ func TestSanitizeErrorMessagePreservesValidKubernetesMessages(t *testing.T) {
 			t.Errorf("SanitizeErrorMessage() not idempotent on %q: %q", message, again)
 		}
 	}
+}
+
+func TestFailureWithDetailsAndMarshalJSONSanitizeDetails(t *testing.T) {
+	t.Parallel()
+
+	env := FailureWithDetails("req-details", ErrCodeKubernetesError, errors.New("   "), map[string]any{
+		"message": "open /Users/alice/.kube/config with token=secret-detail-1",
+		"nested":  []any{"Bearer nested-tok-99", 403, true, nil},
+	})
+	if env.Error == nil || env.Error.Message != "unknown error" {
+		t.Fatalf("expected normalized unknown error, got %#v", env.Error)
+	}
+	encoded, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+	wire := string(encoded)
+	for _, secret := range []string{"secret-detail-1", "nested-tok-99", "/Users/alice"} {
+		if strings.Contains(wire, secret) {
+			t.Errorf("wire JSON leaked %q: %s", secret, wire)
+		}
+	}
+	if !strings.Contains(wire, "~/.kube/config") || !strings.Contains(wire, "403") || !strings.Contains(wire, "true") {
+		t.Errorf("wire JSON lost expected sanitized/typed fields: %s", wire)
+	}
+}
+
+func TestSanitizeErrorMessageWave1SecurityRegressions(t *testing.T) {
+	t.Parallel()
+
+	lowBasic := base64.RawStdEncoding.EncodeToString([]byte("k:kk:k"))
+	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aaaa_bbbb.cccc_dddd.eeee_ffff"
+	wsJWT := base64.RawURLEncoding.EncodeToString([]byte(`{ "alg":"none"}`)) + ".eyJzdWIiOiJ1c2VyIn0.sig-999"
+
+	cases := []struct {
+		name      string
+		input     string
+		forbidden []string
+		required  []string
+	}{
+		{
+			name:      "escaped JSON quotes",
+			input:     `bad body: {\"token\":\"super-secret-esc\",\"password\":\"s3cr3t-esc\"}`,
+			forbidden: []string{"super-secret-esc", "s3cr3t-esc"},
+			required:  []string{`\"token\":\"[REDACTED]\"`, `\"password\":\"[REDACTED]\"`},
+		},
+		{
+			name:      "compound snake and camel keys",
+			input:     `db_password=s1 session_token=s2 webhook_secret=s3 userPassword=s4 mySecret=s5 x-api-key: s6 passphrase=s7 client-key=s8 aws_secret_access_key=s9`,
+			forbidden: []string{"=s1", "=s2", "=s3", "=s4", "=s5", ": s6", "=s7", "=s8", "=s9"},
+		},
+		{
+			name:      "JSON array credential value",
+			input:     `{"token": ["array-secret-123"]}`,
+			forbidden: []string{"array-secret-123"},
+			required:  []string{`["[REDACTED]"]`},
+		},
+		{
+			name:      "truncated quoted secret",
+			input:     "token=\"trunc-secret-1",
+			forbidden: []string{"trunc-secret-1"},
+		},
+		{
+			name:      "multiline quoted secret",
+			input:     "secret=\"line1\nline2\"",
+			forbidden: []string{"line1", "line2"},
+		},
+		{
+			name:      "REDACTED prefix bypass",
+			input:     `token=[REDACTED]real-secret Bearer [REDACTED]real-bearer Authorization: [REDACTED]real-auth`,
+			forbidden: []string{"real-secret", "real-bearer", "real-auth"},
+		},
+		{
+			name:      "quoted and complex Authorization headers",
+			input:     `Authorization: Bearer "q-bearer-1" Authorization: Digest username="u", response="6629fae4" Authorization: AWS4-HMAC-SHA256 Credential=AKIA123, Signature=deadbeef`,
+			forbidden: []string{"q-bearer-1", "6629fae4", "AKIA123", "deadbeef"},
+		},
+		{
+			name:      "Cookie and Set-Cookie headers",
+			input:     "Cookie: session=abc123; csrf=xyz\nSet-Cookie: sid=secret999; HttpOnly",
+			forbidden: []string{"abc123", "xyz", "secret999"},
+			required:  []string{"Cookie: [REDACTED]", "Set-Cookie: [REDACTED]"},
+		},
+		{
+			name:      "standalone quoted Bearer and lowercase Basic",
+			input:     `Bearer "quoted-b-tok" and Basic ` + lowBasic,
+			forbidden: []string{"quoted-b-tok", lowBasic},
+		},
+		{
+			name:      "JWT with underscore prefix, JWE, and whitespace header",
+			input:     `jwt_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig1234 ` + jwe + ` ` + wsJWT,
+			forbidden: []string{"eyJhbGciOiJIUzI1NiJ9", "cccc_dddd", "eeee_ffff", "sig-999"},
+		},
+		{
+			name:      "truncated encrypted PEM with Proc-Type and DEK-Info",
+			input:     "failed key:\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIE\nstatus=500 /etc/hosts",
+			forbidden: []string{"Proc-Type", "DEK-Info", "0123456789ABCDEF", "MIIE"},
+			required:  []string{"status=500", "/etc/hosts"},
+		},
+		{
+			name:      "URL preceding char and sub-delim password",
+			input:     `-https://user:sec1@host:6443/api err.https://admin:p(ss)w,rd@10.0.0.1:6443/api [https://api.example.com]alice@example.com`,
+			forbidden: []string{"sec1", "p(ss)w,rd"},
+			required:  []string{"[https://api.example.com]alice@example.com"},
+		},
+		{
+			name:      "APFS firmlink, file localhost, and trailing boundaries",
+			input:     "open /System/Volumes/Data/Users/alice/.kube/config uri file://localhost/Users/bob/.kube/config `/Users/carol` ?dir=/Users/dan&a=1 cannot access /Users/eve.",
+			forbidden: []string{"/System/Volumes/Data/Users/alice", "/Users/bob", "/Users/carol", "/Users/dan", "/Users/eve"},
+			required:  []string{"~/.kube/config", "file://localhost~/.kube/config", "`~`", "?dir=~&a=1", "cannot access ~."},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := SanitizeErrorMessage(tc.input)
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Errorf("leaked %q in %q", secret, got)
+				}
+			}
+			for _, want := range tc.required {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q in %q", want, got)
+				}
+			}
+			if again := SanitizeErrorMessage(got); again != got {
+				t.Errorf("not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+			}
+		})
+	}
+
+	if runtime.GOOS == "darwin" {
+		t.Run("darwin case-variant static user path", func(t *testing.T) {
+			got := SanitizeErrorMessage("open /users/Alice/.kube/config")
+			if strings.Contains(got, "/users/Alice") || !strings.Contains(got, "~/.kube/config") {
+				t.Fatalf("darwin case-variant leak: %q", got)
+			}
+		})
+	}
+
+	t.Run("linear time on repeated unclosed PEM headers", func(t *testing.T) {
+		input := strings.Repeat("-----BEGIN PRIVATE KEY----- ", 5000)
+		start := time.Now()
+		got := SanitizeErrorMessage(input)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("SanitizeErrorMessage took too long (%v); possible quadratic regression", elapsed)
+		}
+		if strings.Contains(got, "BEGIN PRIVATE KEY") {
+			t.Fatalf("unclosed PEM header leaked")
+		}
+	})
 }

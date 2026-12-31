@@ -6,8 +6,9 @@
 
 > [!NOTE]
 > **Current repository baseline update**:
-> - **Toolchain & dependencies**: macOS Tahoe 26+, Swift 6, Go `1.27` (`Backend/go.mod`: `go 1.27.0`), Kubernetes client libraries `k8s.io/* v0.37.2` (`helm.sh/helm/v3 v3.22.1`).
-> - **Active CI & verification harnesses**: `.github/workflows/ci.yml` (Go formatting/race/vet/build, macOS app build, Swift policy/onboarding/UI/geometry/benchmark harnesses, installer/Kind/preview safety audits), `.github/workflows/release.yml` (tag/dispatch release packaging and Homebrew cask rendering), plus offline archive qualification (`Scripts/qualify-preview-archive.sh`) and disposable quit cleanup verification (`Scripts/test-disposable-quit-cleanup.sh`).
+> - **Toolchain & dependencies**: macOS Tahoe 26+, Swift 6, Go `1.27.1` (`Backend/go.mod`), Kubernetes client libraries `k8s.io/* v0.37.4` (`helm.sh/helm/v3 v3.22.2`).
+> - **Active CI & verification harnesses**: `.github/workflows/ci.yml` (Go formatting/race/vet/build, macOS app build, all 13 Swift harnesses: `test-benchmark-history.sh`, `test-namespace-favorites-menu.sh`, `test-core-client-policy.sh`, `test-disposable-quit-cleanup.sh`, `test-port-forward-retry.sh`, `test-log-stream-reload.sh`, `test-wave3-core.sh`, `test-wave4-views.sh`, `test-wave5-part1.sh`, `test-wave5-part2.sh`, `test-onboarding-recovery.sh`, `test-macos-ui-harness.sh`, `check-workspace-geometry.sh`, plus `test-archive-app.sh` and `check-tooling.sh` including ShellCheck, `kind-tooling-test.sh`, and `test-preview-safety.sh`), `.github/workflows/docs.yml` (PR `zola check`/`build`), `.github/workflows/release.yml` (SHA-pinned release packaging, Go dependency SBOM `k9k-<version>-go-sbom.json`, and Homebrew cask rendering), plus offline archive qualification (`Scripts/qualify-preview-archive.sh`).
+> - **Master inventory**: See [MASTER_AUDIT_INVENTORY.md](MASTER_AUDIT_INVENTORY.md) for all 256 findings across Waves 1–7, [CHANGELOG.md](../CHANGELOG.md), and [ROADMAP.md](../ROADMAP.md).
 > - **Signing status (truthful disclosure)**: Local preview (`Scripts/package-preview.sh`) and release artifacts built without Apple distribution secrets remain **ad-hoc signed only (`codesign --sign -`, `Signature=adhoc`, `TeamIdentifier=not set`)** — they are **not** Developer ID signed and **not** notarized until distribution signing credentials are configured. See [SIGNING_AND_NOTARIZATION.md](SIGNING_AND_NOTARIZATION.md) and [LOCAL_PREVIEW_DEMO.md](LOCAL_PREVIEW_DEMO.md).
 
 ## Decision
@@ -78,26 +79,26 @@ Status meanings: **Done** has implementation and verification evidence; **Assign
 | K9K-SEC-002 | P0 | Done | Read-only policy applies to every helper, including restarts. |
 | K9K-CTX-003 | P0 | Done | Context switching is a hard stream barrier. |
 | K9K-UI-004 | P0 | Done | Sidebar, table, and inspector never occlude each other. |
-| K9K-OPS-005 | P0 | Open | Modern UID-scoped live Kubernetes events. |
-| K9K-PERF-006 | P0 | Open | Progressive large-cluster loading and batched watch publication. |
-| K9K-MUT-007 | P1 | Open | Generic mutations are protected against delete/recreate and stale writes. |
-| K9K-IPC-008 | P1 | Open | Unary IPC work has deadlines, concurrency limits, and cancellation. |
-| K9K-PERF-009 | P1 | Open | Service forwarding resolves one Pod without returning a raw Pod list. |
+| K9K-OPS-005 | P0 | Done | Live `events.watch` preferring `events.k8s.io/v1` with `core/v1` fallback (`wave2_test.go`). |
+| K9K-PERF-006 | P0 | Done | Progressive page-1 publication, deduplicated append, and coalesced watch ticks (`Wave3CoreTests`). |
+| K9K-MUT-007 | P1 | Done | Optional `expectedUID`/`expectedResourceVersion` preconditions on `resource.delete`/`patch`/`scale` (`wave2_test.go`). |
+| K9K-IPC-008 | P1 | Partial | 64-concurrency RPC semaphore, context-switch ordering, and bounded Discovery timeout done; per-op wire `busy`/`deadline_exceeded` remains optional follow-up. |
+| K9K-PERF-009 | P1 | Done | Bounded backend `portforward.resolveService` resolver wired into `ClusterStore+PortForward.swift` (`wave2_test.go`, `Wave3CoreTests`). |
 | K9K-UI-010 | P1 | Open | Primary toolbar actions remain discoverable without opaque overflow. |
 | K9K-UI-011 | P1 | Partial | Command Palette has deterministic matching and keyboard handlers; live AX arrow-key verification remains open. |
 | K9K-UI-012 | P1 | Done | Inspector values remain readable and reveal work is latency-aware. |
 | K9K-MAN-013 | P1 | Open | Manifest Workspace safely renders bounded local Kustomizations. |
 | K9K-NAV-014 | P1 | Open | Aggregate workload browsing and direct Show Pods navigation. |
 | K9K-LOG-015 | P1 | Open | Opt-in merged logs for sidecar-heavy Pods. |
-| K9K-REL-016 | P1 | Partial | Non-mutating CI, tooling/preview audits, ad-hoc preview/release packaging, archive qualification, and signing/notarization runbook exist; Developer ID credentials, notarization, and SBOM remain open. |
-| K9K-QA-017 | P1 | Partial | Standalone Swift behavioral/UI/geometry/preview harnesses run in CI; native XCTest target and remaining coverage remain open. |
-| K9K-LOCAL-018 | P2 | Open | Local plugin/scanner output and process lifecycle remain bounded. |
-| K9K-A11Y-019 | P2 | Open | Reduced Motion/Transparency, contrast, and VoiceOver are verified. |
-| K9K-UI-020 | P2 | Open | Operational sheets use consistent, resizable native presentation. |
-| K9K-SEC-021 | P2 | Deferred | Secret reveal is explicit, ephemeral, bounded, and never cached/exported implicitly. |
+| K9K-REL-016 | P1 | Partial | SHA-pinned CI/release/docs/Dependabot workflows, Go dependency SBOM, hardened `notarize.sh`, `package-release.sh` hygiene/minos checks, and signing runbook done; owner-only Apple Developer ID & notarization secrets remain. |
+| K9K-QA-017 | P1 | Partial | 13 standalone Swift harnesses (incl. `test-port-forward-retry.sh`, `test-namespace-favorites-menu.sh`, `Wave3..5`), `test-archive-app.sh`, ShellCheck, and tooling/preview/Kind safety audits run in CI; native XCTest target intentionally deferred for strict disposable env isolation. |
+| K9K-LOCAL-018 | P2 | Done | Bounded `K9sPluginRunnerView` output/timeout/`SIGKILL` + direct `Process` exec; split stdout/stderr & `SIGKILL` in `ImageScanView` (`Wave5Part1Tests`, `Wave5Part2Tests`). |
+| K9K-A11Y-019 | P2 | Partial | Issue #35 concrete contrast-aware cells, Reduce Motion/Transparency/Increase Contrast, Escape shortcuts, VoiceOver labels/identifiers complete; live visible macOS VoiceOver/AX pass remains. |
+| K9K-UI-020 | P2 | Done | Consistent Escape/Cancel, `.interactiveDismissDisabled`, resizable sheet frames, shared `ActiveContextSheetHeader` / `ExecTerminalSheetView` / `PortForwardActionBar`. |
+| K9K-SEC-021 | P2 | Deferred | Secret reveal gate added in Inspector/Manifests; audit logging/TTL policy remains deferred. |
 | K9K-OPS-022 | P2 | Open | Completed/failed Pod cleanup has a safe preview and UID preconditions. |
 | K9K-HELM-023 | P2 | Open | Helm storage driver support is not hard-coded to Secrets. |
-| K9K-DOC-024 | P2 | Done | Architecture, README, notices, and parity claims match the product. |
+| K9K-DOC-024 | P2 | Done | Architecture, README, notices, signing runbook, accessibility contract, IPC protocol, parity ledger, and Zola docs site reconciled in Wave 7. |
 | K9K-APP-025 | P2 | Open | New Cluster Window opens a second window but still shares one app-level ClusterStore instead of per-window state. |
 | K9K-UI-026 | P3 | Open | Content surfaces remain flat; glass/material stays in navigation controls. |
 | K9K-REN-027 | P3 | Open | Remaining K9s custom renderer compatibility is explicit and tested. |
@@ -115,6 +116,8 @@ Acceptance criteria:
 - A failed switch preserves the complete previous state and still reports the previous context active.
 - Unit tests exercise invalid/missing context selection and a client-construction failure.
 
+Resolution evidence: `Cluster.reload` and `Cluster.SelectContext` now construct deferred config, REST config, and all typed/dynamic/discovery/metrics clients locally before committing atomically under lock; verified by `Backend/internal/kube` tests.
+
 Primary files: `Backend/internal/kube/cluster.go`, `Backend/internal/kube/cluster_test.go`.
 
 ### K9K-SEC-002 — Replay read-only policy for every helper process
@@ -129,6 +132,8 @@ Acceptance criteria:
 - Secondary helpers reject protected exec, port-forward, context/config writes, manifest/Helm mutations, and generic mutations with `read_only`.
 - Tests cover a fresh secondary client and a helper relaunch while read-only is enabled.
 
+Resolution evidence: `CoreClient` tracks an app-wide policy/kubeconfig/context generation and replays `policy.readOnly` synchronously before every non-policy operation across primary, secondary, and relaunched helpers; verified by `Scripts/test-core-client-policy.sh`.
+
 Primary files: `K9k/IPC/CoreClient.swift`, `K9k/Services/ClusterStore.swift`, secondary-client feature views/controllers, protocol lifecycle tests.
 
 ### K9K-CTX-003 — Treat context selection as a stream barrier
@@ -142,6 +147,8 @@ Acceptance criteria:
 - No event from an old stream can mutate new-context state after a successful switch.
 - A failed switch preserves the old context and may safely re-establish only the old-context browser watch.
 - Tests cover watch, log, exec/attach, and port-forward cancellation/late events.
+
+Resolution evidence: `api.Server` cancels and generation-fences every registered stream before committing context changes or kubeconfig reloads, and `ClusterStore` clears/cancels matching local ownership; verified by `Backend/internal/api` tests and `Scripts/test-wave3-core.sh`.
 
 Primary files: `Backend/internal/api/server.go`, `Backend/internal/api/server_test.go`, `K9k/Services/ClusterStore.swift`.
 
@@ -233,7 +240,7 @@ Checked-in CI (`.github/workflows/ci.yml`), release automation (`.github/workflo
 
 ### K9K-QA-017 — Add Swift behavioral and UI tests
 
-The Xcode project still has only the app target, while standalone Swift and offline harnesses now run covering `CoreClient` policy replay (`Scripts/test-core-client-policy.sh`), onboarding and permission-error recovery (`Scripts/test-onboarding-recovery.sh`), macOS SwiftUI/AppKit integration (`Scripts/test-macos-ui-harness.sh`), disposable quit `UserDefaults` cleanup (`Scripts/test-disposable-quit-cleanup.sh`), workspace geometry (`Scripts/check-workspace-geometry.sh`), bounded benchmark history (`Scripts/test-benchmark-history.sh`), disposable Kind safety (`Scripts/kind-tooling-test.sh`), and preview safety (`Scripts/test-preview-safety.sh`). Remaining work: add a native XCTest target and expand coverage for `CoreClient` fragmentation, resource paging/watch coalescing, port-forward reconnect, and local process caps, keeping live Kind acceptance separate from deterministic unit/UI tests.
+The Xcode project contains the app target (plus the `Bundle k9k-core helper` script phase), while 13 standalone Swift harnesses plus packaging/archive/tooling suites now run in CI: `test-core-client-policy.sh`, `test-onboarding-recovery.sh`, `test-macos-ui-harness.sh`, `test-disposable-quit-cleanup.sh`, `test-port-forward-retry.sh`, `test-namespace-favorites-menu.sh`, `test-log-stream-reload.sh`, `test-wave3-core.sh`, `test-wave4-views.sh`, `test-wave5-part1.sh`, `test-wave5-part2.sh`, `check-workspace-geometry.sh`, `test-benchmark-history.sh`, `test-archive-app.sh`, `kind-tooling-test.sh`, and `test-preview-safety.sh`. Native XCTest integration remains intentionally deferred so every test executes with strict isolated `HOME`/`XDG_CONFIG_HOME`/`KUBECONFIG`/`K9K_DISPOSABLE_ONLY=1` environments.
 
 ## P2/P3 tickets
 
@@ -288,9 +295,9 @@ Inventory every K9s renderer symbol/config expression still skipped by `K9sViewC
 | macOS UI agent | K9K-UI-004 | Split-view/window/table geometry only |
 | Primary integrator | Audit, validation, docs, CI preparation | Avoids shared source until agent handoff |
 
-### Wave 2 — operator speed
+### Wave 2 — operator speed (completed)
 
-K9K-OPS-005, K9K-PERF-006, K9K-PERF-009, K9K-UI-010, and K9K-UI-012.
+`K9K-OPS-005`, `K9K-PERF-006`, `K9K-PERF-009`, and `K9K-UI-012` are complete; `K9K-UI-010` remains open.
 
 ### Wave 3 — parity and distribution
 

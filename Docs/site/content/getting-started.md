@@ -113,7 +113,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u al
 | --- | --- | --- |
 | `kind-k9k-test` | `k9k-fixtures` | Full disposable cluster admin: API discovery including CRD `Widget/sample-widget`, full browsing/inspection, and confirming Read-only Mode blocks mutations locally. |
 | `k9k-ns-scoped` | `k9k-fixtures` | Least-privilege `list`-only ServiceAccount in `k9k-fixtures`: auto-scoping when cluster `list v1/namespaces` is denied, `All Namespaces` 403 recovery, and inline inspector, events, logs, and rollout permission recovery. |
-| `k9k-logs-denied` | `k9k-fixtures` | Read-only `get/list/watch` for Pods, Events, and `apps/v1` workloads/ReplicaSets without `pods/log`: full inspector hydration and rollout history alongside inline **Pod Logs Access Denied** recovery. |
+| `k9k-logs-denied` | `k9k-fixtures` | Read-only `get/list/watch` for Pods, Services, ConfigMaps, Events, `apps/v1` workloads/ReplicaSets, and `controllerrevisions` without `pods/log`: full inspector hydration and rollout history alongside inline **Pod Logs Access Denied** recovery. |
 | `k9k-rollout-readonly` | `k9k-fixtures` | Read-only `get/list/watch` including `pods/log` and `apps/v1` workloads/ReplicaSets without Deployment write access: live log streaming, Revision History inspection, and inline **Rollback Permission Denied** (`update apps/v1/deployments`). |
 | `k9k-broken-ref` | `k9k-fixtures` | Synthetic context referencing nonexistent `missing-cluster` and `missing-user`: credential-free structural diagnostics in **Manage Contexts…** (`⇧⌘C`). |
 
@@ -151,6 +151,8 @@ mise run run
 ```
 
 `mise run build` compiles and bundles `k9k-core` into `DerivedData/Build/Products/Debug/K9k.app`.
+
+See [Signing & notarization](@/signing.md) for the release signing workflow, and the repository guides for [local preview verification](https://github.com/alliecatowo/k9k/blob/main/Docs/LOCAL_PREVIEW_DEMO.md), [disposable Kind testing](https://github.com/alliecatowo/k9k/blob/main/Docs/DISPOSABLE_KIND_TEST_PLAN.md), [accessibility & diagnostics](https://github.com/alliecatowo/k9k/blob/main/Docs/ACCESSIBILITY_AND_DIAGNOSTICS.md), and the [release audit](https://github.com/alliecatowo/k9k/blob/main/Docs/RELEASE_AUDIT.md).
 
 <div class="callout">
 <p class="callout-title">Note on <code>mise run run</code></p>

@@ -9,11 +9,14 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/k9k-app/k9k/backend/internal/api"
+	"github.com/k9k-app/k9k/backend/internal/protocol"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
@@ -31,9 +34,12 @@ const helmAPITimeout = 45 * time.Second
 
 const (
 	maxHelmChartFiles       = 2048
+	maxHelmChartEntries     = 4096
 	maxHelmChartContentSize = 32 << 20
 	maxHelmChartFileSize    = 4 << 20
 	maxHelmPlanManifestSize = 1 << 20
+	maxHelmPlanNotesSize    = 1 << 20
+	maxHelmInfoBytes        = 4096
 )
 
 // helmRESTClientGetter bridges the already-selected K9k kubeconfig context to
@@ -75,10 +81,23 @@ func (g helmRESTClientGetter) ToRawKubeConfigLoader() clientcmd.ClientConfig {
 	return g.loader
 }
 
+type contextRoundTripper struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (rt contextRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := rt.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rt.base.RoundTrip(req.WithContext(rt.ctx))
+}
+
 // helmActionConfiguration creates a bounded Helm SDK client from the same
 // current context that powers K9k's generic browser. A snapshot copy prevents
-// an in-flight lifecycle action from inheriting later UI context changes.
-func (c *Cluster) helmActionConfiguration(namespace string) (*action.Configuration, error) {
+// an in-flight lifecycle action from inheriting later UI context changes, and
+// WrapTransport ensures Helm SDK calls honor ctx cancellation.
+func (c *Cluster) helmActionConfiguration(ctx context.Context, namespace string) (*action.Configuration, error) {
 	c.mu.RLock()
 	if c.rest == nil || c.discovery == nil || c.config == nil {
 		c.mu.RUnlock()
@@ -87,14 +106,23 @@ func (c *Cluster) helmActionConfiguration(namespace string) (*action.Configurati
 	config := rest.CopyConfig(c.rest)
 	discoveryClient := c.discovery
 	contextName := c.context
-	rawConfig, rawConfigErr := c.config.RawConfig()
+	clientConfig := c.config
 	c.mu.RUnlock()
+
+	rawConfig, rawConfigErr := clientConfig.RawConfig()
 	if rawConfigErr != nil {
 		return nil, fmt.Errorf("snapshot active kubeconfig context: %w", rawConfigErr)
 	}
-	// Helm's action API does not accept a context. Bound every underlying API
-	// request rather than allowing a stalled API server to pin this helper.
+	// Helm's rollback/uninstall actions do not accept a context directly. Bound
+	// every underlying API request and attach ctx via WrapTransport.
 	config.Timeout = helmAPITimeout
+	prevWrap := config.WrapTransport
+	config.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+		if prevWrap != nil {
+			rt = prevWrap(rt)
+		}
+		return contextRoundTripper{ctx: ctx, base: rt}
+	}
 	cache := memory.NewMemCacheClient(discoveryClient)
 	getter := helmRESTClientGetter{
 		restConfig: config,
@@ -121,7 +149,7 @@ func (c *Cluster) RollbackHelm(ctx context.Context, request api.HelmRollbackRequ
 	if err := ctx.Err(); err != nil {
 		return api.HelmRollbackResult{}, err
 	}
-	config, err := c.helmActionConfiguration(request.Namespace)
+	config, err := c.helmActionConfiguration(ctx, request.Namespace)
 	if err != nil {
 		return api.HelmRollbackResult{}, err
 	}
@@ -147,7 +175,7 @@ func (c *Cluster) UninstallHelm(ctx context.Context, request api.HelmUninstallRe
 	if err := ctx.Err(); err != nil {
 		return api.HelmUninstallResult{}, err
 	}
-	config, err := c.helmActionConfiguration(request.Namespace)
+	config, err := c.helmActionConfiguration(ctx, request.Namespace)
 	if err != nil {
 		return api.HelmUninstallResult{}, err
 	}
@@ -162,7 +190,14 @@ func (c *Cluster) UninstallHelm(ctx context.Context, request api.HelmUninstallRe
 	}
 	info := ""
 	if response != nil {
-		info = response.Info
+		info = protocol.SanitizeErrorMessage(response.Info)
+		if len(info) > maxHelmInfoBytes {
+			end := maxHelmInfoBytes
+			for end > 0 && !utf8.ValidString(info[:end]) {
+				end--
+			}
+			info = info[:end] + "…"
+		}
 	}
 	return api.HelmUninstallResult{
 		Namespace: request.Namespace, Release: request.Release, KeepHistory: true, Info: info,
@@ -179,7 +214,7 @@ func (c *Cluster) PlanHelmUpgrade(ctx context.Context, request api.HelmUpgradeRe
 	if err != nil {
 		return api.HelmUpgradePlan{}, err
 	}
-	config, err := c.helmActionConfiguration(request.Namespace)
+	config, err := c.helmActionConfiguration(ctx, request.Namespace)
 	if err != nil {
 		return api.HelmUpgradePlan{}, err
 	}
@@ -198,11 +233,22 @@ func (c *Cluster) PlanHelmUpgrade(ctx context.Context, request api.HelmUpgradeRe
 		return api.HelmUpgradePlan{}, fmt.Errorf("rendered Helm manifest exceeds the %d-byte review limit", maxHelmPlanManifestSize)
 	}
 	manifestDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(release.Manifest)))
+	notes := ""
+	if release.Info != nil {
+		notes = release.Info.Notes
+		if len(notes) > maxHelmPlanNotesSize {
+			end := maxHelmPlanNotesSize
+			for end > 0 && !utf8.ValidString(notes[:end]) {
+				end--
+			}
+			notes = notes[:end] + "\n… [notes truncated at 1 MiB]"
+		}
+	}
 	return api.HelmUpgradePlan{
 		Namespace: request.Namespace, Release: request.Release,
 		ChartName: release.Chart.Metadata.Name, ChartVersion: release.Chart.Metadata.Version,
 		ValuesMode: request.ValuesMode, Manifest: release.Manifest, ManifestDigest: manifestDigest,
-		Notes: release.Info.Notes, NextRevision: release.Version,
+		Notes: notes, NextRevision: release.Version,
 	}, nil
 }
 
@@ -214,7 +260,7 @@ func (c *Cluster) UpgradeHelm(ctx context.Context, request api.HelmUpgradeReques
 	if err != nil {
 		return api.HelmUpgradeResult{}, err
 	}
-	config, err := c.helmActionConfiguration(request.Namespace)
+	config, err := c.helmActionConfiguration(ctx, request.Namespace)
 	if err != nil {
 		return api.HelmUpgradeResult{}, err
 	}
@@ -271,9 +317,15 @@ func loadBoundedHelmArchive(archive []byte) (*chart.Chart, error) {
 		return nil, fmt.Errorf("packaged chart must be gzip-compressed tar: %w", err)
 	}
 	defer reader.Close()
-	tarReader := tar.NewReader(reader)
+	// Bound total decompressed bytes (including tar headers and directories) to
+	// defeat gzip/tar decompression bombs.
+	limited := io.LimitReader(reader, maxHelmChartContentSize+(4<<20))
+	tarReader := tar.NewReader(limited)
 	files := make([]*loader.BufferedFile, 0, 64)
+	seen := make(map[string]struct{}, 64)
+	rootDir := ""
 	var total int64
+	entries := 0
 	for {
 		header, err := tarReader.Next()
 		if err == io.EOF {
@@ -282,16 +334,40 @@ func loadBoundedHelmArchive(archive []byte) (*chart.Chart, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read packaged chart archive: %w", err)
 		}
-		if header.Typeflag == tar.TypeDir {
+		entries++
+		if entries > maxHelmChartEntries {
+			return nil, fmt.Errorf("packaged chart exceeds K9k archive entry limit (%d)", maxHelmChartEntries)
+		}
+		if strings.ContainsRune(header.Name, 0) {
+			return nil, fmt.Errorf("packaged chart contains invalid NUL byte in entry name")
+		}
+		name := path.Clean(strings.TrimPrefix(header.Name, "./"))
+		if name == "." || name == ".." || path.IsAbs(name) || strings.HasPrefix(name, "../") || strings.Contains(name, "\\") {
+			return nil, fmt.Errorf("packaged chart contains unsafe path %q", header.Name)
+		}
+		if header.Typeflag == tar.TypeDir || header.Typeflag == tar.TypeXHeader || header.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
 		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
 			return nil, fmt.Errorf("packaged chart contains unsupported non-regular entry %q", header.Name)
 		}
-		name := path.Clean(strings.TrimPrefix(header.Name, "./"))
-		if name == "." || path.IsAbs(name) || strings.HasPrefix(name, "../") || strings.Contains(name, "\\") {
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf("packaged chart entry %q must live inside a single top-level chart directory", header.Name)
+		}
+		if rootDir == "" {
+			rootDir = parts[0]
+		} else if parts[0] != rootDir {
+			return nil, fmt.Errorf("packaged chart entry %q escapes top-level directory %q", header.Name, rootDir)
+		}
+		relName := path.Clean(parts[1])
+		if relName == "." || relName == ".." || path.IsAbs(relName) || strings.HasPrefix(relName, "../") {
 			return nil, fmt.Errorf("packaged chart contains unsafe path %q", header.Name)
 		}
+		if _, dup := seen[relName]; dup {
+			return nil, fmt.Errorf("packaged chart contains duplicate entry %q", relName)
+		}
+		seen[relName] = struct{}{}
 		if header.Size < 0 || header.Size > maxHelmChartFileSize || total+header.Size > maxHelmChartContentSize || len(files) >= maxHelmChartFiles {
 			return nil, fmt.Errorf("packaged chart exceeds K9k archive limits")
 		}
@@ -300,7 +376,7 @@ func loadBoundedHelmArchive(archive []byte) (*chart.Chart, error) {
 			return nil, fmt.Errorf("read packaged chart entry %q", header.Name)
 		}
 		total += int64(len(data))
-		files = append(files, &loader.BufferedFile{Name: name, Data: data})
+		files = append(files, &loader.BufferedFile{Name: relName, Data: data})
 	}
 	if len(files) == 0 {
 		return nil, fmt.Errorf("packaged chart is empty")

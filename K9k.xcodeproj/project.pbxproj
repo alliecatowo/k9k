@@ -11,9 +11,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */ = {isa = PBXFileReference; name = SampleCode.xcconfig; path = Configuration/SampleCode.xcconfig; sourceTree = "<group>"; };
 		160180BD2FDC97A059640BD0 /* APPLE_SAMPLE_LICENSE.txt */ = {isa = PBXFileReference; includeInIndex = 1; path = APPLE_SAMPLE_LICENSE.txt; sourceTree = "<group>"; };
-		9AFBAAF37D3D2CD5D83C356B /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; name = README.md; path = ../README.md; sourceTree = "<group>"; };
+		9AFBAAF37D3D2CD5D83C356B /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; name = README.md; path = README.md; sourceTree = "<group>"; };
 		D82EA0F52D5692FD00493877 /* K9k.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = K9k.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -37,21 +36,12 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		160180BA2FDC97A059640BD0 /* Configuration */ = {
-			isa = PBXGroup;
-			children = (
-				160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */,
-			);
-			name = Configuration;
-			sourceTree = "<group>";
-		};
 		160180BC2FDC97A059640BD0 /* LICENSE */ = {
 			isa = PBXGroup;
 			children = (
 				160180BD2FDC97A059640BD0 /* APPLE_SAMPLE_LICENSE.txt */,
 			);
 			name = LICENSE;
-			path = ..;
 			sourceTree = "<group>";
 		};
 		D82EA0EC2D5692FD00493877 = {
@@ -60,7 +50,6 @@
 				9AFBAAF37D3D2CD5D83C356B /* README.md */,
 				D82EA0F72D5692FD00493877 /* K9k */,
 				D82EA0F62D5692FD00493877 /* Products */,
-				160180BA2FDC97A059640BD0 /* Configuration */,
 				160180BC2FDC97A059640BD0 /* LICENSE */,
 			);
 			sourceTree = "<group>";
@@ -83,6 +72,7 @@
 				D82EA0F12D5692FD00493877 /* Sources */,
 				D82EA0F22D5692FD00493877 /* Frameworks */,
 				D82EA0F32D5692FD00493877 /* Resources */,
+				D82EA0F82D5692FD00493877 /* Bundle k9k-core helper */,
 			);
 			buildRules = (
 			);
@@ -108,7 +98,7 @@
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1700;
 				LastUpgradeCheck = 2600;
-				ORGANIZATIONNAME = Apple;
+				ORGANIZATIONNAME = K9k;
 				TargetAttributes = {
 					D82EA0F42D5692FD00493877 = {
 						CreatedOnToolsVersion = 17.0;
@@ -121,10 +111,6 @@
 			knownRegions = (
 				en,
 				Base,
-				ar,
-				he,
-				de,
-				th,
 			);
 			mainGroup = D82EA0EC2D5692FD00493877;
 			packageReferences = (
@@ -179,10 +165,27 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		D82EA0F82D5692FD00493877 /* Bundle k9k-core helper */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle k9k-core helper";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nres_dir=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$res_dir\"\nfor notice in LICENSE NOTICE.md THIRD_PARTY_NOTICES.md APPLE_SAMPLE_LICENSE.txt; do\n  if [ -f \"$SRCROOT/$notice\" ]; then\n    cp \"$SRCROOT/$notice\" \"$res_dir/$notice\"\n  fi\ndone\nhelper=\"$SRCROOT/Backend/bin/k9k-core\"\nif [ -x \"$helper\" ]; then\n  cp \"$helper\" \"$res_dir/k9k-core\"\n  chmod 755 \"$res_dir/k9k-core\"\n  if [ \"${CODE_SIGNING_ALLOWED:-NO}\" = \"YES\" ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n    codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --identifier com.k9k.app.k9k-core \"$res_dir/k9k-core\"\n  fi\nelse\n  echo \"note: Bundled k9k-core helper not found at $helper. Run Scripts/build-core.sh (or 'mise run build') before launching from Xcode.\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin XCBuildConfiguration section */
 		D82EA0FF2D5692FE00493877 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
@@ -249,7 +252,6 @@
 		};
 		D82EA1002D5692FE00493877 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
@@ -308,7 +310,6 @@
 		};
 		D82EA1022D5692FE00493877 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "";
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
@@ -324,18 +325,15 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
-				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 0.2.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.k9k.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
-				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = macosx;
@@ -344,13 +342,11 @@
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 6;
 			};
 			name = Debug;
 		};
 		D82EA1032D5692FE00493877 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 160180BB2FDC97A059640BD0 /* SampleCode.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "";
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
@@ -366,18 +362,15 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
-				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 0.2.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.k9k.app";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
-				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = macosx;
@@ -386,7 +379,6 @@
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 6;
 			};
 			name = Release;
 		};

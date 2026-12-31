@@ -53,6 +53,7 @@ enum WorkspaceGeometry {
     static let minimumWindowWidth = sidebarMinimumWidth + browserMinimumWidth + inspectorMinimumWidth + splitDividerAllowance
     static let idealThreeColumnWindowWidth = sidebarIdealWidth + browserMinimumWidth + inspectorIdealWidth + splitDividerAllowance
     static let defaultWindowWidth: CGFloat = 1_400
+    static let defaultWindowHeight: CGFloat = 800
     static let minimumWindowHeight: CGFloat = 620
 
     static var minimumWindowSize: CGSize {

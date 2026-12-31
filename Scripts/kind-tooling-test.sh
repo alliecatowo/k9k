@@ -6,10 +6,16 @@
 # real kubeconfig, or real container/CLI access.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-kind-harness.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+cleanup() {
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Isolate HOME and block any accidental inheritance of host proxy/k8s/docker overrides.
 mkdir -p "$scratch/home/.kube" "$scratch/home/.config" "$scratch/stub-bin" "$scratch/fixtures"
@@ -1244,8 +1250,8 @@ $stdin.each_line do |line|
 
     if active_context != "kind-k9k-test"
       unless mode == "rbac_effective_degraded_missing_warning"
-        warnings << "Could not list RoleBindings in namespace \"#{subject_ns}\": forbidden. Namespaced grants may be missing."
-        warnings << "Could not list ClusterRoleBindings: forbidden. Cluster-wide grants may be missing."
+        warnings << "Permission denied listing RoleBindings in namespace \"#{subject_ns}\" (missing list rbac.authorization.k8s.io/v1/rolebindings in namespace \"#{subject_ns}\"): forbidden. Namespaced grants may be missing."
+        warnings << "Permission denied listing ClusterRoleBindings (missing list rbac.authorization.k8s.io/v1/clusterrolebindings at cluster scope): forbidden. Cluster-wide grants may be missing."
       end
       respond(id, {
         "subject" => { "kind" => subject_kind, "name" => subject_name, "namespace" => subject_ns },
@@ -1258,7 +1264,7 @@ $stdin.each_line do |line|
         warnings << "synthetic leaked endpoint=#{endpoints_from_kc.first}"
       end
       if mode == "rbac_effective_list_warning"
-        warnings << "Could not list RoleBindings in namespace \"#{subject_ns}\": forbidden. Namespaced grants may be missing."
+        warnings << "Permission denied listing RoleBindings in namespace \"#{subject_ns}\" (missing list rbac.authorization.k8s.io/v1/rolebindings in namespace \"#{subject_ns}\"): forbidden. Namespaced grants may be missing."
       end
       bindings = if mode == "rbac_effective_missing_binding" || subject_name != "fixture-reader" || subject_ns != "k9k-fixtures"
         []
@@ -1392,6 +1398,11 @@ passed=$((passed + 1))
 
 assert_rejected "kind-smoke rejects invalid K9K_SMOKE_TIMEOUT" "positive integer" \
   env K9K_KIND_DIR="$valid_dir" K9K_SMOKE_TIMEOUT="abc" "$root/Scripts/kind-smoke.sh" --dry-run
+
+real_acct_home=$(ruby "$root/Scripts/lib/path-guard.rb" real-home)
+mkdir -p "$scratch/override-home"
+assert_rejected "kind-up rejects real-account ~/.kube even when HOME is overridden" "HOME/\.kube" \
+  env HOME="$scratch/override-home" K9K_KIND_DIR="$real_acct_home/.kube/k9k-test" "$root/Scripts/kind-up.sh" --dry-run
 
 assert_sentinel_untouched "final offline verification"
 echo "Offline disposable Kind tooling harness passed ($passed checks, zero real cluster/CLI calls)."

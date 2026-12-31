@@ -28,12 +28,15 @@ struct KubernetesTerminalView: NSViewRepresentable {
         return terminal
     }
 
-    func updateNSView(_ nsView: TerminalView, context: Context) {}
+    func updateNSView(_ nsView: TerminalView, context: Context) {
+        context.coordinator.sendInput = sendInput
+        context.coordinator.resize = resize
+    }
 
     final class Coordinator: NSObject, TerminalViewDelegate {
         weak var terminal: TerminalView?
-        private let sendInput: (Data) -> Void
-        private let resize: (Int, Int) -> Void
+        var sendInput: (Data) -> Void
+        var resize: (Int, Int) -> Void
 
         init(sendInput: @escaping (Data) -> Void, resize: @escaping (Int, Int) -> Void) {
             self.sendInput = sendInput
@@ -54,18 +57,24 @@ struct KubernetesTerminalView: NSViewRepresentable {
 
         func scrolled(source: TerminalView, position: Double) {}
 
+        // Only allow http/https OSC 8 hyperlinks with a non-empty host so
+        // untrusted Pod output cannot invoke file://, smb://, or app schemes.
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            guard let url = URL(string: link) else { return }
+            guard let url = URL(string: link),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "http"),
+                  let host = url.host, !host.isEmpty else {
+                return
+            }
             NSWorkspace.shared.open(url)
         }
 
         func bell(source: TerminalView) {}
 
         func clipboardCopy(source: TerminalView, content: Data) {
+            guard let string = String(data: content, encoding: .utf8), !string.isEmpty else { return }
             NSPasteboard.general.clearContents()
-            if let string = String(data: content, encoding: .utf8) {
-                NSPasteboard.general.setString(string, forType: .string)
-            }
+            NSPasteboard.general.setString(string, forType: .string)
         }
 
         // OSC 52 clipboard reads are intentionally denied: a remote Pod must

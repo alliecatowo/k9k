@@ -57,10 +57,6 @@ final class PortForwardAttemptCoordinator<Key: Hashable & Sendable, Session: Sen
         for key in Array(pendingOpens.keys) { abortPendingOpen(key) }
     }
 
-    func hasPendingOpen(_ key: Key) -> Bool {
-        pendingOpens[key] != nil
-    }
-
     /// Returns once no open for `key` is in flight. Each pending open removes
     /// itself (after any discard) before it finishes, so this loop terminates.
     func waitForPendingOpens(_ key: Key) async {

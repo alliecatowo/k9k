@@ -7,6 +7,7 @@ import SwiftUI
 struct EffectiveRBACView: View {
     @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let initialResource: ResourceSummary?
     @State private var subjectKind: String
@@ -18,6 +19,8 @@ struct EffectiveRBACView: View {
     @State private var scopeFilter: EffectiveRBACScopeFilter = .all
     @State private var bindingSearchText = ""
     @State private var isLoading = false
+    @State private var inspectTask: Task<Void, Never>?
+    @State private var inspectGeneration = 0
 
     init(initialResource: ResourceSummary? = nil) {
         self.initialResource = initialResource
@@ -42,9 +45,11 @@ struct EffectiveRBACView: View {
     }
 
     private var canInspect: Bool {
-        !trimmedSubjectName.isEmpty
+        store.connectionState == .ready
+            && !trimmedSubjectName.isEmpty
+            && !hasInvalidSubjectNamespace
+            && !hasInvalidBindingNamespace
             && (!isServiceAccount || !trimmedSubjectNamespace.isEmpty)
-            && (!isServiceAccount || trimmedBindingNamespace.isEmpty || trimmedBindingNamespace == trimmedSubjectNamespace)
     }
 
     private var suggestedScopeNamespace: String? {
@@ -55,29 +60,17 @@ struct EffectiveRBACView: View {
     }
 
     var body: some View {
+        let secondary = ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         VStack(spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Effective RBAC")
-                        .font(.headline)
-                    Text("Explain direct RoleBinding and ClusterRoleBinding grants without impersonating a subject.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if store.connectionState == .ready, let context = store.selectedContext {
-                        Text("Active context: \(context.name)\(context.namespace?.isEmpty == false ? " · Default namespace: \(context.namespace!)" : "")")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Label("No connected context is active — select a working context before inspecting RBAC.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
+            ActiveContextSheetHeader(
+                title: "Effective RBAC",
+                subtitle: "Explain direct RoleBinding and ClusterRoleBinding grants without impersonating a subject.",
+                disconnectedMessage: "No connected context is active — select a working context before inspecting RBAC.",
+                onClose: {
+                    cancelPendingInspection()
+                    dismiss()
                 }
-                Spacer()
-                Button("Close") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
+            )
             Divider()
 
             Form {
@@ -92,11 +85,6 @@ struct EffectiveRBACView: View {
                         TextField("Namespace", text: $subjectNamespace)
                         if hasInvalidSubjectNamespace {
                             Label("Namespace “\(trimmedSubjectNamespace)” is not a valid DNS-1123 label.", systemImage: "exclamationmark.triangle")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
-                        if !trimmedBindingNamespace.isEmpty && trimmedBindingNamespace != trimmedSubjectNamespace {
-                            Label("A ServiceAccount’s RoleBindings are always read from its own namespace.", systemImage: "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
@@ -118,7 +106,7 @@ struct EffectiveRBACView: View {
                         }
                         Text("Leave blank to inspect matching RoleBindings across namespaces. Least-privilege roles without cluster-wide RBAC read access can limit this field to an allowed namespace.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -128,7 +116,7 @@ struct EffectiveRBACView: View {
                         .font(.caption)
                     Text("It does not resolve group membership, external authorizers, admission policy, or permissions inherited outside readable RBAC objects. Use Cluster → Check Access for the active kubeconfig identity.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -141,7 +129,7 @@ struct EffectiveRBACView: View {
                 } else {
                     Section("Bindings") {
                         Text("Inspect a subject to view its direct RoleBinding and ClusterRoleBinding grants.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondary)
                     }
                 }
             }
@@ -153,7 +141,7 @@ struct EffectiveRBACView: View {
                 if let analysis {
                     Text("\(analysis.coverageState.title) · \(analysis.bindings.count) direct binding\(analysis.bindings.count == 1 ? "" : "s")")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                 } else if inspectionError != nil {
                     Text("RBAC inspection failed — review error details or retry.")
                         .font(.caption)
@@ -161,7 +149,7 @@ struct EffectiveRBACView: View {
                 } else {
                     Text("Read-only Kubernetes API traversal.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                 }
                 Spacer()
                 Button(analysis != nil ? "Re-inspect RBAC" : "Inspect RBAC") { inspect() }
@@ -172,22 +160,26 @@ struct EffectiveRBACView: View {
         }
         .frame(minWidth: 780, idealWidth: 900, minHeight: 580, idealHeight: 720)
         .onChange(of: subjectKind) { _, kind in
-            analysis = nil
-            inspectionError = nil
+            resetResultsForInputChange()
             if kind == "ServiceAccount" { bindingNamespace = "" }
         }
-        .onChange(of: subjectName) { _, _ in
-            analysis = nil
-            inspectionError = nil
-        }
-        .onChange(of: subjectNamespace) { _, _ in
-            analysis = nil
-            inspectionError = nil
-        }
-        .onChange(of: bindingNamespace) { _, _ in
-            analysis = nil
-            inspectionError = nil
-        }
+        .onChange(of: subjectName) { _, _ in resetResultsForInputChange() }
+        .onChange(of: subjectNamespace) { _, _ in resetResultsForInputChange() }
+        .onChange(of: bindingNamespace) { _, _ in resetResultsForInputChange() }
+        .onDisappear { cancelPendingInspection() }
+    }
+
+    private func resetResultsForInputChange() {
+        cancelPendingInspection()
+        analysis = nil
+        inspectionError = nil
+    }
+
+    private func cancelPendingInspection() {
+        inspectTask?.cancel()
+        inspectTask = nil
+        inspectGeneration &+= 1
+        isLoading = false
     }
 
     @ViewBuilder
@@ -199,7 +191,7 @@ struct EffectiveRBACView: View {
                     .foregroundStyle(.orange)
                 Text("K9k could not query Kubernetes RBAC bindings for this subject. Verify that an active context is connected and retry.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                     .fixedSize(horizontal: false, vertical: true)
                 DiagnosticTechnicalDetailsDisclosure(rawDetail: message)
                 Button("Retry Inspection") { inspect() }
@@ -216,6 +208,7 @@ struct EffectiveRBACView: View {
         let state = analysis.coverageState
         let stateColor = coverageColor(for: state)
         let filtered = analysis.filteredBindings(matching: bindingSearchText, scope: scopeFilter)
+        let secondary = ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
 
         Section("Coverage Summary") {
             VStack(alignment: .leading, spacing: 8) {
@@ -310,6 +303,7 @@ struct EffectiveRBACView: View {
                             }
                         }
                         .labelsHidden()
+                        .accessibilityLabel("Binding scope filter")
                         .pickerStyle(.segmented)
                         .controlSize(.small)
                     }
@@ -320,7 +314,7 @@ struct EffectiveRBACView: View {
                     VStack(spacing: 8) {
                         Text("No bindings match the current filter.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(secondary)
                         Button("Clear Filter") {
                             bindingSearchText = ""
                             scopeFilter = .all
@@ -339,8 +333,8 @@ struct EffectiveRBACView: View {
 
         if !analysis.readFailureWarnings.isEmpty {
             Section(analysis.truncated ? "Read Failures & Safety Limits" : "RBAC Read Warnings") {
-                ForEach(analysis.readFailureWarnings, id: \.self) { warning in
-                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                ForEach(Array(analysis.readFailureWarnings.enumerated()), id: \.offset) { _, warning in
+                    Label(SensitiveMetadataRedactor.redactText(warning), systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
@@ -352,36 +346,37 @@ struct EffectiveRBACView: View {
 
     @ViewBuilder
     private func bindingDisclosure(_ binding: EffectiveRBACBinding) -> some View {
+        let secondary = ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 10) {
                 LabeledContent("Role reference", value: binding.roleDisplayName)
                 LabeledContent("Scope", value: binding.scopeDisplayName)
                 if !binding.roleResolved {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label(binding.warning ?? "The referenced role could not be read.", systemImage: binding.isDanglingRoleReference ? "xmark.octagon" : "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(binding.isDanglingRoleReference ? Color.red : Color.orange)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Label(
+                            SensitiveMetadataRedactor.redactText(binding.warning ?? "The referenced role could not be read."),
+                            systemImage: binding.isDanglingRoleReference ? "xmark.octagon" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(binding.isDanglingRoleReference ? Color.red : Color.orange)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                         if binding.isUnresolvedPermissionDenied {
-                            let targetRole = binding.roleKind == "ClusterRole"
-                                ? "`clusterroles` at cluster scope"
-                                : "`roles` in namespace “\(binding.namespace ?? "")”"
-                            Text("Grant `get` on \(targetRole) or switch context to inspect its rules.")
+                            unresolvedGrantGuidance(for: binding)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else if binding.isDanglingRoleReference {
                             Text("Because the referenced \(binding.roleKind) does not exist, Kubernetes ignores this binding until the role is created.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 } else if binding.rules.isEmpty {
                     Text("The referenced role currently has no rules.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                 } else {
                     ForEach(Array(binding.rules.enumerated()), id: \.offset) { _, rule in
                         ruleCard(rule)
@@ -394,20 +389,28 @@ struct EffectiveRBACView: View {
                 Image(systemName: binding.isClusterScoped ? "globe" : "link")
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 18)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(binding.title).fontWeight(.medium)
                     Text(binding.scopeDisplayName)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                 }
                 Spacer()
                 Text(binding.roleDisplayName)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .lineLimit(1)
                 bindingStatusBadge(binding)
             }
         }
+    }
+
+    private func unresolvedGrantGuidance(for binding: EffectiveRBACBinding) -> Text {
+        if binding.roleKind == "ClusterRole" {
+            return Text("Grant \(Text("get").monospaced()) on \(Text("clusterroles").monospaced()) at cluster scope or switch context to inspect its rules.")
+        }
+        return Text("Grant \(Text("get").monospaced()) on \(Text("roles").monospaced()) in namespace “\(binding.namespace ?? "")” or switch context to inspect its rules.")
     }
 
     @ViewBuilder
@@ -431,14 +434,14 @@ struct EffectiveRBACView: View {
         } else {
             Text("\(binding.rules.count) rule\(binding.rules.count == 1 ? "" : "s")")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
         }
     }
 
     private func ruleCard(_ rule: EffectiveRBACRule) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                ForEach(rule.verbs, id: \.self) { verb in
+            WrappingHStackLayout(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 4) {
+                ForEach(Array(rule.verbs.enumerated()), id: \.offset) { _, verb in
                     Text(verb)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(verb == "*" ? Color.orange : Color.primary)
@@ -446,7 +449,6 @@ struct EffectiveRBACView: View {
                         .padding(.vertical, 3)
                         .background(verb == "*" ? Color.orange.opacity(0.16) : Color.primary.opacity(0.08), in: Capsule())
                 }
-                Spacer(minLength: 4)
                 if rule.isWildcard {
                     Text("Wildcard")
                         .font(.caption2.weight(.semibold))
@@ -454,7 +456,7 @@ struct EffectiveRBACView: View {
                 } else if rule.isReadOnlyRule {
                     Text("Read-only")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
             }
             LabeledContent("API group", value: rule.groupDisplay).font(.caption)
@@ -471,35 +473,45 @@ struct EffectiveRBACView: View {
         case .complete: .green
         case .partial: .orange
         case .unreadable: .red
-        case .noDirectBindings: .secondary
+        case .noDirectBindings: ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast)
         }
     }
 
     private func inspect() {
         guard canInspect else { return }
+        inspectTask?.cancel()
+        inspectGeneration &+= 1
+        let expectedGeneration = inspectGeneration
+        let kind = subjectKind
+        let name = subjectName
+        let ns = subjectNamespace
+        let bindingNS = isServiceAccount ? "" : bindingNamespace
+
         isLoading = true
         analysis = nil
         inspectionError = nil
         bindingSearchText = ""
         scopeFilter = .all
-        let previousErrorMessage = store.errorMessage
-        Task {
-            defer { isLoading = false }
-            let result = await store.inspectEffectiveRBAC(
-                subjectKind: subjectKind,
-                subjectName: subjectName,
-                subjectNamespace: subjectNamespace,
-                bindingNamespace: isServiceAccount ? "" : bindingNamespace
+
+        inspectTask = Task {
+            defer {
+                if expectedGeneration == inspectGeneration {
+                    isLoading = false
+                }
+            }
+            let result = await store.inspectEffectiveRBACResult(
+                subjectKind: kind,
+                subjectName: name,
+                subjectNamespace: ns,
+                bindingNamespace: bindingNS
             )
-            if let result {
-                analysis = result
-            } else {
-                let captured = store.errorMessage
-                if let captured, !captured.isEmpty, captured != previousErrorMessage {
-                    inspectionError = captured
-                    store.errorMessage = nil
-                } else {
-                    inspectionError = "K9k could not inspect RBAC bindings for this subject. Verify the active context and retry."
+            guard !Task.isCancelled, expectedGeneration == inspectGeneration else { return }
+            switch result {
+            case .success(let value):
+                analysis = value
+            case .failure(let error):
+                if !(error is CancellationError) {
+                    inspectionError = SensitiveMetadataRedactor.redactText(error.localizedDescription)
                 }
             }
         }

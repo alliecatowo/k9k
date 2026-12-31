@@ -5,8 +5,10 @@ import UniformTypeIdentifiers
 /// Inspects an explicitly selected Helm repository configuration without
 /// loading registry config, revealing credentials, or contacting any server.
 struct HelmRepositorySourcesView: View {
+    @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var client = CoreClient()
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     @State private var inspection: HelmRepositoryInspection?
     @State private var filename: String?
     @State private var isLoading = false
@@ -17,7 +19,7 @@ struct HelmRepositorySourcesView: View {
             List {
                 Section {
                     Text("Choose a Helm `repositories.yaml` file to inspect public repository names and credential-free HTTP(S) endpoints. K9k never reads registry credentials, displays passwords/tokens, or fetches a chart from this screen.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                     Button("Choose Repository Configuration…") { chooseConfiguration() }
                         .disabled(isLoading)
                 }
@@ -31,7 +33,7 @@ struct HelmRepositorySourcesView: View {
                     Section("Available Sources") {
                         if inspection.repositories.isEmpty {
                             Text("No credential-free HTTP(S) repositories were found.")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                         }
                         ForEach(inspection.repositories) { repository in
                             LabeledContent(repository.name, value: repository.url)
@@ -40,7 +42,7 @@ struct HelmRepositorySourcesView: View {
                     }
                     if !inspection.warnings.isEmpty {
                         Section("Ignored Entries") {
-                            ForEach(inspection.warnings, id: \.self) { warning in
+                            ForEach(Array(inspection.warnings.enumerated()), id: \.offset) { _, warning in
                                 Label(warning, systemImage: "exclamationmark.shield")
                                     .foregroundStyle(.orange)
                             }
@@ -59,11 +61,11 @@ struct HelmRepositorySourcesView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
         }
         .frame(minWidth: 620, idealWidth: 760, minHeight: 430)
-        .onDisappear { client.stop() }
     }
 
     private func chooseConfiguration() {
@@ -72,20 +74,28 @@ struct HelmRepositorySourcesView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.yaml]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let acquired = url.startAccessingSecurityScopedResource()
-        defer {
-            if acquired { url.stopAccessingSecurityScopedResource() }
+        if store.isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
         }
-        do {
-            let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-            guard data.count <= 1 << 20, let document = String(data: data, encoding: .utf8) else {
-                throw CoreError(code: "invalidRepositoryConfig", message: "Repository configuration must be UTF-8 YAML no larger than 1 MiB.")
+        Task { @MainActor in
+            let response = await panel.begin()
+            guard response == .OK, let url = panel.url else { return }
+            let acquired = url.startAccessingSecurityScopedResource()
+            defer {
+                if acquired { url.stopAccessingSecurityScopedResource() }
             }
-            filename = url.lastPathComponent
-            Task { await inspect(document) }
-        } catch {
-            errorMessage = "K9k could not read that repository configuration: \(error.localizedDescription)"
+            do {
+                let data = try BoundedFileReader.readRegularFile(at: url, maxBytes: FeatureLimits.maxHelmConfigBytes)
+                guard let document = String(data: data, encoding: .utf8) else {
+                    throw CoreError(code: "invalidRepositoryConfig", message: "Repository configuration must be UTF-8 YAML no larger than 1 MiB.")
+                }
+                filename = url.lastPathComponent
+                await inspect(document)
+            } catch {
+                inspection = nil
+                filename = nil
+                errorMessage = "K9k could not read that repository configuration: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
+            }
         }
     }
 
@@ -94,14 +104,10 @@ struct HelmRepositorySourcesView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            let envelope = try await client.request("helm.repository.inspect", parameters: .object(["document": .string(document)]))
-            guard let result = envelope.result else {
-                throw CoreError(code: "emptyResponse", message: "The helper returned no repository metadata.")
-            }
-            inspection = try JSONDecoder.k9k.decode(HelmRepositoryInspection.self, from: JSONEncoder().encode(result))
+            inspection = try await store.inspectHelmRepositories(document: document)
         } catch {
             inspection = nil
-            errorMessage = "K9k could not inspect this repository configuration: \(error.localizedDescription)"
+            errorMessage = "K9k could not inspect this repository configuration: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 }

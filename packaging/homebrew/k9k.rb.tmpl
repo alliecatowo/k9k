@@ -24,6 +24,7 @@ cask "k9k" do
     "~/Library/Saved Application State/com.k9k.app.savedState",
   ]
 
+# @UNSIGNED_CAVEATS_START@
   caveats <<~EOS
     Until distribution signing credentials are configured, K9k release builds
     are ad-hoc signed only — they are not Developer ID signed and not notarized
@@ -31,4 +32,5 @@ cask "k9k" do
     and verify locally from source (see Docs/LOCAL_PREVIEW_DEMO.md) until
     Developer ID signing and notarization are enabled.
   EOS
+# @UNSIGNED_CAVEATS_END@
 end

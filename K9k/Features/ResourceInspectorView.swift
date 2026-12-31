@@ -4,12 +4,15 @@ import SwiftUI
 struct ResourceInspectorView: View {
     @Environment(ClusterStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
     let resource: ResourceSummary?
     let type: ResourceType?
     let events: [ClusterEvent]
     let isPresented: Bool
     let presentationGeneration: Int
     @Binding var section: InspectorSection
+    var bypassRevealDelay: Bool = false
     @State private var isLoadingEvents = false
     @State private var eventsReloadNonce = 0
     @State private var overviewDetailsResourceID: ResourceSummary.ID?
@@ -18,6 +21,7 @@ struct ResourceInspectorView: View {
     @State private var contextManagerPresented = false
     @State private var didCopyJSON = false
     @State private var copiedJSONTask: Task<Void, Never>?
+    @State private var revealSecretData = false
 
     /// The raw-object viewer can be revisited many times while a watch is
     /// updating the resource list. Keep the expensive JSON serialization out
@@ -28,8 +32,6 @@ struct ResourceInspectorView: View {
         cache.countLimit = 24
         return cache
     }()
-
-    enum InspectorSection: String, CaseIterable, Identifiable { case overview = "Overview", events = "Events", raw = "Raw JSON", metadata = "Metadata"; var id: String { rawValue } }
 
     var body: some View {
         Group {
@@ -61,7 +63,6 @@ struct ResourceInspectorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .navigationTitle(resource.name)
             } else {
                 ContentUnavailableView(
                     "No Selection",
@@ -86,20 +87,34 @@ struct ResourceInspectorView: View {
                 return
             }
             isLoadingEvents = true
-            var keepPolling = await store.loadEvents(for: resource)
+            var keepPolling = await store.loadEvents(for: resource, preserveDiagnosticOnRetry: false)
             guard !Task.isCancelled else { return }
             isLoadingEvents = false
+            var retryDelaySeconds = 5
             while keepPolling && !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(retryDelaySeconds))
                 guard !Task.isCancelled else { return }
-                keepPolling = await store.loadEvents(for: resource)
+                keepPolling = await store.loadEvents(for: resource, preserveDiagnosticOnRetry: true)
+                if store.eventsDiagnostic != nil {
+                    retryDelaySeconds = min(retryDelaySeconds * 2, 30)
+                } else {
+                    retryDelaySeconds = 5
+                }
             }
         }
         .onChange(of: resource?.id, initial: true) { _, resourceID in
             copiedJSONTask?.cancel()
             copiedJSONTask = nil
             didCopyJSON = false
+            revealSecretData = false
             prepareOverviewForSelection(resourceID)
+        }
+        .onChange(of: section) { _, _ in
+            revealSecretData = false
+        }
+        .onChange(of: store.contextSessionGeneration) { _, _ in
+            revealSecretData = false
+            Self.rawJSONCache.removeAllObjects()
         }
         .onChange(of: presentationGeneration, initial: true) { _, generation in
             handleInspectorReveal(generation: generation)
@@ -235,11 +250,15 @@ struct ResourceInspectorView: View {
                                     .truncationMode(.tail)
                                     .help(event.reason)
                                 Spacer(minLength: 6)
-                                Text(event.lastSeen.formatted(date: .omitted, time: .shortened))
+                                let eventTime = Calendar.current.isDateInToday(event.lastSeen)
+                                    ? event.lastSeen.formatted(date: .omitted, time: .shortened)
+                                    : event.lastSeen.formatted(date: .abbreviated, time: .shortened)
+                                Text(eventTime)
                                     .font(.caption)
                                     .monospacedDigit()
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                                     .fixedSize()
+                                    .help(event.lastSeen.formatted(date: .complete, time: .standard))
                             }
                             Text(event.message)
                                 .font(.callout)
@@ -316,9 +335,9 @@ struct ResourceInspectorView: View {
                             .foregroundStyle(access.allowed ? Color.primary : Color.secondary)
                         }
                         if let reason = access.reason, !reason.isEmpty {
-                            Text(reason)
+                            Text(SensitiveMetadataRedactor.redactText(reason))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -343,12 +362,13 @@ struct ResourceInspectorView: View {
                 nodeDetails(resource)
                 configurationDetails(resource)
                 rolloutDetails(resource)
-                if let type, ["deployments", "statefulsets", "daemonsets", "replicasets"].contains(type.resource), resource.namespace?.isEmpty == false {
-                    RolloutHistorySection(resource: resource, type: type)
+                if shouldShowRolloutHistory(for: resource, type: type) {
+                    RolloutHistorySection(resource: resource, type: type!)
                 }
                 rbacDetails(resource)
                 if resource.labels?["owner"] == "helm", let release = helmReleaseName(resource), let namespace = resource.namespace, !namespace.isEmpty {
                     HelmReleaseHistorySection(release: release, namespace: namespace)
+                        .id("\(namespace)/\(release)")
                 }
                 if let labels = resource.labels, !labels.isEmpty {
                     Section("Labels") {
@@ -437,7 +457,7 @@ struct ResourceInspectorView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(key): \(value)")
+        .accessibilityLabel(isLongBlob ? "\(key), \(value.count) characters, collapsed. Full value available in Raw JSON." : "\(key): \(value)")
     }
 
     private func statusIndicator(_ status: String, font: Font) -> some View {
@@ -507,7 +527,7 @@ struct ResourceInspectorView: View {
             return
         }
 
-        guard !accessibilityReduceMotion else {
+        guard !accessibilityReduceMotion && !bypassRevealDelay else {
             setOverviewDetailsResourceID(resourceID)
             handledPresentationGeneration = generation
             return
@@ -570,20 +590,6 @@ struct ResourceInspectorView: View {
                 .controlSize(.small)
                 DiagnosticTechnicalDetailsDisclosure(diagnostic: diagnostic)
             }
-        } else if let message = store.metricsUnavailableMessage, resource.kind == "Pod" || resource.kind == "Node" {
-            Section("Metrics") {
-                LabeledContent("Usage", value: "Unavailable")
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                WrappingHStackLayout(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                    Button("Retry Metrics") { Task { await store.loadMetrics(for: resource) } }
-                    Button("Open Pulse Diagnostics…") { store.openPulseDrilldown(for: resource) }
-                }
-                .controlSize(.small)
-            }
         }
     }
 
@@ -609,8 +615,10 @@ struct ResourceInspectorView: View {
         let conditions = status["conditions"]?.arrayValue ?? []
         if !conditions.isEmpty {
             Section("Conditions") {
-                ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
-                    if let value = condition.objectValue, let conditionType = value["type"]?.stringValue {
+                ForEach(keyedJSONItems(conditions, key: { obj in
+                    [obj?["type"]?.stringValue ?? "condition", obj?["status"]?.stringValue ?? "", obj?["lastTransitionTime"]?.stringValue ?? ""].joined(separator: "|")
+                })) { item in
+                    if let value = item.value.objectValue, let conditionType = value["type"]?.stringValue {
                         VStack(alignment: .leading, spacing: 2) {
                             LabeledContent(conditionType, value: value["status"]?.stringValue ?? "Unknown")
                             if let reason = value["reason"]?.stringValue, !reason.isEmpty {
@@ -658,8 +666,10 @@ struct ResourceInspectorView: View {
         let containers = spec["containers"]?.arrayValue ?? []
         if !containers.isEmpty || !initStatuses.isEmpty {
             Section("Containers") {
-                ForEach(Array(containers.enumerated()), id: \.offset) { _, container in
-                    if let value = container.objectValue {
+                ForEach(keyedJSONItems(containers, key: { obj in
+                    obj?["name"]?.stringValue ?? obj?["image"]?.stringValue ?? "container"
+                })) { item in
+                    if let value = item.value.objectValue {
                         let name = value["name"]?.stringValue ?? "Container"
                         let runtime = statuses.first { $0.objectValue?["name"]?.stringValue == name }?.objectValue
                         let restarts = runtime?["restartCount"]?.intValue
@@ -718,8 +728,10 @@ struct ResourceInspectorView: View {
                     Text("Init containers")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    ForEach(Array(initStatuses.enumerated()), id: \.offset) { _, container in
-                        if let value = container.objectValue {
+                    ForEach(keyedJSONItems(initStatuses, key: { obj in
+                        obj?["name"]?.stringValue ?? "init-container"
+                    })) { item in
+                        if let value = item.value.objectValue {
                             detailRow(
                                 value["name"]?.stringValue ?? "Init container",
                                 value: containerState(value) ?? "Completed status unavailable"
@@ -732,8 +744,10 @@ struct ResourceInspectorView: View {
         let conditions = status["conditions"]?.arrayValue ?? []
         if !conditions.isEmpty {
             Section("Conditions") {
-                ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
-                    if let value = condition.objectValue, let type = value["type"]?.stringValue {
+                ForEach(keyedJSONItems(conditions, key: { obj in
+                    [obj?["type"]?.stringValue ?? "condition", obj?["status"]?.stringValue ?? "", obj?["lastTransitionTime"]?.stringValue ?? ""].joined(separator: "|")
+                })) { item in
+                    if let value = item.value.objectValue, let type = value["type"]?.stringValue {
                         let conditionStatus = value["status"]?.stringValue ?? "Unknown"
                         let reason = value["reason"]?.stringValue ?? ""
                         let message = value["message"]?.stringValue ?? ""
@@ -777,8 +791,16 @@ struct ResourceInspectorView: View {
         let ports = spec["ports"]?.arrayValue ?? []
         if !ports.isEmpty {
             Section("Ports") {
-                ForEach(Array(ports.enumerated()), id: \.offset) { _, port in
-                    if let value = port.objectValue {
+                ForEach(keyedJSONItems(ports, key: { obj in
+                    [
+                        obj?["name"]?.stringValue ?? "",
+                        obj?["protocol"]?.stringValue ?? "TCP",
+                        obj?["port"]?.intValue.map(String.init) ?? "",
+                        scalar(obj?["targetPort"]) ?? "",
+                        obj?["nodePort"]?.intValue.map(String.init) ?? ""
+                    ].joined(separator: "|")
+                })) { item in
+                    if let value = item.value.objectValue {
                         let name = value["name"]?.stringValue
                         let number = value["port"]?.intValue.map(String.init) ?? "—"
                         let target = scalar(value["targetPort"]) ?? number
@@ -811,8 +833,10 @@ struct ResourceInspectorView: View {
         let addresses = status["addresses"]?.arrayValue ?? []
         if !addresses.isEmpty {
             Section("Addresses") {
-                ForEach(Array(addresses.enumerated()), id: \.offset) { _, address in
-                    if let value = address.objectValue {
+                ForEach(keyedJSONItems(addresses, key: { obj in
+                    [obj?["type"]?.stringValue ?? "Address", obj?["address"]?.stringValue ?? ""].joined(separator: "|")
+                })) { item in
+                    if let value = item.value.objectValue {
                         detailRow(value["type"]?.stringValue ?? "Address", value: value["address"]?.stringValue ?? "—", monospaced: true)
                     }
                 }
@@ -831,8 +855,10 @@ struct ResourceInspectorView: View {
         let conditions = status["conditions"]?.arrayValue ?? []
         if !conditions.isEmpty {
             Section("Conditions") {
-                ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
-                    if let value = condition.objectValue, let type = value["type"]?.stringValue {
+                ForEach(keyedJSONItems(conditions, key: { obj in
+                    [obj?["type"]?.stringValue ?? "condition", obj?["status"]?.stringValue ?? "", obj?["lastTransitionTime"]?.stringValue ?? ""].joined(separator: "|")
+                })) { item in
+                    if let value = item.value.objectValue, let type = value["type"]?.stringValue {
                         let conditionStatus = value["status"]?.stringValue ?? "Unknown"
                         let isHealthyCondition = (type == "Ready" && conditionStatus == "True") || (type != "Ready" && conditionStatus == "False")
                         let message = value["message"]?.stringValue ?? ""
@@ -864,7 +890,12 @@ struct ResourceInspectorView: View {
                 ForEach(Array(data.keys.sorted().prefix(100)), id: \.self) { key in
                     detailRow(key, value: "\(data[key]?.stringValue?.count ?? 0) characters", monospacedDigits: true)
                 }
-                if data.count > 100 { Text("Showing the first 100 keys.").font(.caption).foregroundStyle(.secondary) }
+                ForEach(Array(binaryData.keys.sorted().prefix(100)), id: \.self) { key in
+                    detailRow(key, value: "\(binaryData[key]?.stringValue?.count ?? 0) encoded characters (binary)", monospacedDigits: true)
+                }
+                if data.count > 100 || binaryData.count > 100 {
+                    Text("Showing the first 100 keys per section.").font(.caption).foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                }
             }
         } else {
             Section("Secret") {
@@ -892,8 +923,17 @@ struct ResourceInspectorView: View {
                 Section("RBAC Rules") { Text("This role has no rules.").foregroundStyle(.secondary) }
             } else {
                 Section("RBAC Rules") {
-                    ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
-                        if let object = rule.objectValue {
+                    let keyedRules = keyedJSONItems(rules, key: { obj in
+                        [
+                            list(obj?["verbs"]),
+                            list(obj?["apiGroups"]),
+                            list(obj?["resources"]),
+                            list(obj?["resourceNames"]),
+                            list(obj?["nonResourceURLs"])
+                        ].joined(separator: "|")
+                    })
+                    ForEach(keyedRules) { item in
+                        if let object = item.value.objectValue {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(ruleSummary(object))
                                     .font(.callout.weight(.medium))
@@ -912,7 +952,7 @@ struct ResourceInspectorView: View {
                             }
                             .font(.caption)
                             .textSelection(.enabled)
-                            if index < rules.count - 1 { Divider() }
+                            if item.index < keyedRules.count - 1 { Divider() }
                         }
                     }
                 }
@@ -929,8 +969,15 @@ struct ResourceInspectorView: View {
                 if subjects.isEmpty {
                     Text("No subjects are bound.").foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(subjects.enumerated()), id: \.offset) { _, subject in
-                        if let object = subject.objectValue {
+                    ForEach(keyedJSONItems(subjects, key: { obj in
+                        [
+                            obj?["kind"]?.stringValue ?? "Subject",
+                            obj?["namespace"]?.stringValue ?? "",
+                            obj?["name"]?.stringValue ?? "",
+                            obj?["apiGroup"]?.stringValue ?? ""
+                        ].joined(separator: "|")
+                    })) { item in
+                        if let object = item.value.objectValue {
                             let subjectKind = object["kind"]?.stringValue ?? "Subject"
                             let subjectName = object["name"]?.stringValue ?? "—"
                             let subjectNamespace = object["namespace"]?.stringValue
@@ -963,42 +1010,62 @@ struct ResourceInspectorView: View {
         if ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController"].contains(resource.kind),
            let object = resource.raw?.objectValue,
            let status = object["status"]?.objectValue {
-        let desired = object["spec"]?.objectValue?["replicas"]?.intValue
+        let desired = object["spec"]?.objectValue?["replicas"]?.intValue ?? status["replicas"]?.intValue ?? 1
         let ready = status["readyReplicas"]?.intValue ?? 0
         let updated = status["updatedReplicas"]?.intValue ?? 0
         let available = status["availableReplicas"]?.intValue ?? 0
         let unavailable = status["unavailableReplicas"]?.intValue ?? 0
         let desiredNodes = status["desiredNumberScheduled"]?.intValue ?? 0
-        let daemonSetHealthy = desiredNodes > 0 && (status["numberAvailable"]?.intValue ?? 0) >= desiredNodes && (status["updatedNumberScheduled"]?.intValue ?? 0) >= desiredNodes
-        let replicaWorkloadHealthy = desired != nil && desired == ready && desired == updated && unavailable == 0
+        let tracksUpdatedReplicas = resource.kind == "Deployment" || resource.kind == "StatefulSet"
+        let daemonSetHealthy = desiredNodes == 0 || ((status["numberAvailable"]?.intValue ?? 0) >= desiredNodes && (status["updatedNumberScheduled"]?.intValue ?? 0) >= desiredNodes)
+        let replicaWorkloadHealthy: Bool = {
+            switch resource.kind {
+            case "Deployment":
+                return desired == ready && desired == updated && available >= desired && unavailable == 0
+            case "StatefulSet":
+                return desired == ready && desired == updated && unavailable == 0
+            default:
+                return desired == ready && unavailable == 0
+            }
+        }()
         let isComplete = resource.kind == "DaemonSet" ? daemonSetHealthy : replicaWorkloadHealthy
+        let statusLabel: String = {
+            if resource.kind == "DaemonSet", desiredNodes == 0 { return "Idle" }
+            return isComplete ? "Healthy" : "Progressing"
+        }()
         Section("Rollout") {
             HStack {
-                Label(isComplete ? "Healthy" : "Progressing", systemImage: isComplete ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath.circle.fill")
-                    .foregroundStyle(isComplete ? .green : .orange)
+                Label(statusLabel, systemImage: isComplete ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundStyle(isComplete
+                        ? ResourceStatusStyle.statusColor(for: "healthy", contrast: colorSchemeContrast, colorScheme: colorScheme)
+                        : ResourceStatusStyle.warningColor(contrast: colorSchemeContrast, colorScheme: colorScheme))
                     .fontWeight(.medium)
                 Spacer()
-                if let desired {
+                if resource.kind != "DaemonSet" {
                     Text("Desired \(desired)")
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
             }
             if resource.kind == "DaemonSet" {
-                detailRow("Scheduled", value: "\(status["currentNumberScheduled"]?.intValue ?? 0) current · \(status["desiredNumberScheduled"]?.intValue ?? 0) desired", monospacedDigits: true)
+                detailRow("Scheduled", value: "\(status["currentNumberScheduled"]?.intValue ?? 0) current · \(desiredNodes) desired", monospacedDigits: true)
                 detailRow("Updated", value: "\(status["updatedNumberScheduled"]?.intValue ?? 0)", monospacedDigits: true)
                 detailRow("Available", value: "\(status["numberAvailable"]?.intValue ?? 0)", monospacedDigits: true)
             } else {
                 detailRow("Ready", value: "\(ready)", monospacedDigits: true)
-                detailRow("Updated", value: "\(updated)", monospacedDigits: true)
+                if tracksUpdatedReplicas {
+                    detailRow("Updated", value: "\(updated)", monospacedDigits: true)
+                }
                 detailRow("Available", value: "\(available)", monospacedDigits: true)
                 if unavailable > 0 { detailRow("Unavailable", value: "\(unavailable)", monospacedDigits: true) }
             }
             if let revision = status["currentRevision"]?.stringValue { detailRow("Current revision", value: revision, monospaced: true) }
             if let revision = status["updateRevision"]?.stringValue, revision != status["currentRevision"]?.stringValue { detailRow("Update revision", value: revision, monospaced: true) }
             let conditions = status["conditions"]?.arrayValue ?? []
-            ForEach(Array(conditions.enumerated()), id: \.offset) { _, condition in
-                if let value = condition.objectValue,
+            ForEach(keyedJSONItems(conditions, key: { obj in
+                [obj?["type"]?.stringValue ?? "condition", obj?["status"]?.stringValue ?? "", obj?["reason"]?.stringValue ?? "", obj?["lastTransitionTime"]?.stringValue ?? ""].joined(separator: "|")
+            })) { item in
+                if let value = item.value.objectValue,
                    let type = value["type"]?.stringValue,
                    let conditionStatus = value["status"]?.stringValue {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1078,17 +1145,42 @@ struct ResourceInspectorView: View {
             } else if let metadata = resource.raw?.objectValue?["metadata"]?.objectValue {
                 let annotations = metadata["annotations"]?.objectValue ?? [:]
                 if !annotations.isEmpty {
-                    Section("Annotations") {
-                        ForEach(annotations.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
-                            metadataEntryRow(key: key, value: value.stringValue ?? "—", collapseLongValue: true)
+                    let isSecret = resource.kind == "Secret"
+                    let hasSensitiveAnnotation = isSecret && annotations.keys.contains(where: Self.isSensitiveSecretAnnotationKey)
+                    Section {
+                        if hasSensitiveAnnotation {
+                            HStack {
+                                Text(revealSecretData ? "Sensitive annotations revealed." : "Sensitive annotations redacted by default.")
+                                    .font(.caption)
+                                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                                Spacer()
+                                Button(revealSecretData ? "Hide Secret Annotations" : "Reveal Secret Annotations") {
+                                    revealSecretData.toggle()
+                                }
+                                .controlSize(.small)
+                            }
                         }
+                        ForEach(annotations.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
+                            let redacted = isSecret && !revealSecretData && Self.isSensitiveSecretAnnotationKey(key)
+                            let displayValue = redacted ? SensitiveMetadataRedactor.redactedToken : (value.stringValue ?? "—")
+                            metadataEntryRow(key: key, value: displayValue, collapseLongValue: true)
+                        }
+                    } header: {
+                        Text("Annotations")
                     }
                 }
                 let owners = metadata["ownerReferences"]?.arrayValue ?? []
                 if !owners.isEmpty {
                     Section("Owners") {
-                        ForEach(Array(owners.enumerated()), id: \.offset) { _, owner in
-                            if let value = owner.objectValue {
+                        ForEach(keyedJSONItems(owners, key: { obj in
+                            [
+                                obj?["kind"]?.stringValue ?? "Owner",
+                                obj?["name"]?.stringValue ?? "",
+                                obj?["uid"]?.stringValue ?? "",
+                                obj?["apiVersion"]?.stringValue ?? ""
+                            ].joined(separator: "|")
+                        })) { item in
+                            if let value = item.value.objectValue {
                                 detailRow(value["kind"]?.stringValue ?? "Owner", value: value["name"]?.stringValue ?? "—")
                             }
                         }
@@ -1115,17 +1207,29 @@ struct ResourceInspectorView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
+            let isSecret = resource.kind == "Secret"
             let source = prettyJSON(resource)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text("Sorted, API-faithful object JSON")
+                    Text(isSecret && !revealSecretData
+                        ? "Secret data redacted by default"
+                        : "Sorted, API-faithful object JSON")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 8)
+                    if isSecret {
+                        Button(revealSecretData ? "Hide Secret Data" : "Reveal Secret Data") {
+                            revealSecretData.toggle()
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(resource.raw == nil)
+                        .accessibilityIdentifier("inspector.secretRevealToggle")
+                    }
                     Button {
-                        copyJSON(source)
+                        copyJSON(source, concealed: isSecret && revealSecretData)
                     } label: {
                         if didCopyJSON {
                             Label("Copied", systemImage: "checkmark")
@@ -1136,9 +1240,9 @@ struct ResourceInspectorView: View {
                     .controlSize(.small)
                     .fixedSize()
                     .disabled(resource.raw == nil)
-                    .help("Copy the full Kubernetes object as sorted JSON")
+                    .help(isSecret && !revealSecretData ? "Copies redacted Secret JSON" : "Copy the full Kubernetes object as sorted JSON")
                     .accessibilityLabel("Copy JSON")
-                    .accessibilityHint("Copies the full Kubernetes object as sorted JSON")
+                    .accessibilityHint(isSecret && !revealSecretData ? "Copies the Secret JSON with sensitive data redacted" : "Copies the full Kubernetes object as sorted JSON")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
@@ -1150,9 +1254,14 @@ struct ResourceInspectorView: View {
         }
     }
 
-    private func copyJSON(_ source: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(source, forType: .string)
+    private func copyJSON(_ source: String, concealed: Bool = false) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(source, forType: .string)
+        if concealed {
+            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        }
         didCopyJSON = true
         copiedJSONTask?.cancel()
         copiedJSONTask = Task { @MainActor in
@@ -1164,16 +1273,93 @@ struct ResourceInspectorView: View {
     }
 
     private func prettyJSON(_ resource: ResourceSummary) -> String {
+        let isSecret = resource.kind == "Secret"
         let contextKey = store.selectedContext?.id ?? ""
-        let cacheKey = "\(contextKey)|\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
-        if let cached = Self.rawJSONCache.object(forKey: cacheKey) {
+        let cacheKey = "\(store.contextSessionGeneration)|\(contextKey)|\(resource.id)|\(resource.resourceVersion ?? "")|\(resource.raw == nil ? "summary" : "raw")" as NSString
+        if !isSecret, let cached = Self.rawJSONCache.object(forKey: cacheKey) {
             return cached as String
         }
-        let raw = resource.raw
-        guard let raw, let data = try? JSONEncoder().encode(raw), let value = try? JSONSerialization.jsonObject(with: data), let pretty = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) else { return "No raw object available." }
+        guard let raw = resource.raw,
+              let data = try? JSONEncoder().encode(raw),
+              let value = try? JSONSerialization.jsonObject(with: data) else {
+            return "No raw object available."
+        }
+        let objectToFormat: Any
+        if isSecret && !revealSecretData, var dict = value as? [String: Any] {
+            if let dataMap = dict["data"] as? [String: Any] {
+                dict["data"] = dataMap.mapValues { _ in SensitiveMetadataRedactor.redactedToken }
+            }
+            if let stringDataMap = dict["stringData"] as? [String: Any] {
+                dict["stringData"] = stringDataMap.mapValues { _ in SensitiveMetadataRedactor.redactedToken }
+            }
+            if var metadata = dict["metadata"] as? [String: Any],
+               var annotations = metadata["annotations"] as? [String: Any] {
+                for key in Array(annotations.keys) where Self.isSensitiveSecretAnnotationKey(key) {
+                    annotations[key] = SensitiveMetadataRedactor.redactedToken
+                }
+                metadata["annotations"] = annotations
+                dict["metadata"] = metadata
+            }
+            objectToFormat = dict
+        } else {
+            objectToFormat = value
+        }
+        guard let pretty = try? JSONSerialization.data(
+            withJSONObject: objectToFormat,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) else {
+            return "No raw object available."
+        }
         let formatted = String(decoding: pretty, as: UTF8.self)
-        Self.rawJSONCache.setObject(formatted as NSString, forKey: cacheKey)
+        if !isSecret {
+            Self.rawJSONCache.setObject(formatted as NSString, forKey: cacheKey)
+        }
         return formatted
+    }
+
+    private static func isSensitiveSecretAnnotationKey(_ key: String) -> Bool {
+        let lower = key.lowercased()
+        return lower == "kubectl.kubernetes.io/last-applied-configuration"
+            || lower.contains("secret")
+            || lower.contains("token")
+            || lower.contains("password")
+            || lower.contains("credential")
+            || lower.contains("auth")
+    }
+
+    private func shouldShowRolloutHistory(for resource: ResourceSummary, type: ResourceType?) -> Bool {
+        guard let type,
+              type.group == "apps",
+              type.version == "v1",
+              ["deployments", "statefulsets", "daemonsets", "replicasets"].contains(type.resource),
+              resource.namespace?.isEmpty == false else { return false }
+        if type.resource == "replicasets" {
+            let owners = resource.raw?.objectValue?["metadata"]?.objectValue?["ownerReferences"]?.arrayValue ?? []
+            return owners.contains { owner in
+                let obj = owner.objectValue
+                return obj?["controller"]?.boolValue == true
+                    && obj?["apiVersion"]?.stringValue == "apps/v1"
+                    && obj?["kind"]?.stringValue == "Deployment"
+            }
+        }
+        return true
+    }
+
+    private struct KeyedJSONItem: Identifiable {
+        let id: String
+        let index: Int
+        let value: JSONValue
+    }
+
+    private func keyedJSONItems(_ values: [JSONValue], key: ([String: JSONValue]?) -> String) -> [KeyedJSONItem] {
+        var seen: [String: Int] = [:]
+        return values.enumerated().map { index, value in
+            let base = key(value.objectValue)
+            let count = seen[base, default: 0]
+            seen[base] = count + 1
+            let id = count == 0 ? base : "\(base)#\(count)"
+            return KeyedJSONItem(id: id, index: index, value: value)
+        }
     }
 
     private func list(_ value: JSONValue?, fallback: String = "") -> String {
@@ -1235,41 +1421,14 @@ struct ResourceInspectorView: View {
     }
 
     private func statusColor(_ status: String) -> Color {
-        switch status.lowercased() {
-        case "running", "active", "bound", "ready", "healthy", "available": .green
-        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": .red
-        case "pending", "terminating", "progressing", "containercreating", "podinitializing": .orange
-        default: .secondary
-        }
+        ResourceStatusStyle.statusColor(for: status, contrast: colorSchemeContrast, colorScheme: colorScheme)
     }
 
     private func statusSymbol(for status: String) -> String? {
-        switch status.lowercased() {
-        case "running", "active", "bound", "ready", "healthy", "available": "checkmark.circle.fill"
-        case "succeeded", "completed": "checkmark.circle"
-        case "failed", "error", "unknown", "notready", "crashloopbackoff", "imagepullbackoff", "errimagepull", "oomkilled", "evicted": "xmark.circle.fill"
-        case "pending", "terminating", "progressing", "containercreating", "podinitializing": "clock.fill"
-        default: nil
-        }
+        ResourceStatusStyle.statusSymbol(for: status)
     }
 
     private func symbol(for kind: String) -> String {
-        switch kind {
-        case "Pod": "shippingbox"
-        case "Node": "server.rack"
-        case "Namespace": "square.stack.3d.up"
-        case "Event": "bell"
-        case "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet": "cube.box"
-        case "Job": "play.rectangle"
-        case "CronJob": "clock"
-        case "Service", "Ingress", "EndpointSlice": "point.3.connected.trianglepath.dotted"
-        case "NetworkPolicy": "shield.lefthalf.filled"
-        case "ConfigMap": "doc.text"
-        case "Secret": "key"
-        case "ServiceAccount": "person.badge.key"
-        case "PersistentVolume", "PersistentVolumeClaim", "StorageClass": "externaldrive"
-        case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding": "lock.shield"
-        default: "cube"
-        }
+        ResourceStatusStyle.symbolName(forKind: kind)
     }
 }

@@ -1,20 +1,23 @@
-import AppKit
 import SwiftUI
 
-/// A deliberately read-only inspection sheet for one Helm v3 Secret-backed
-/// revision. It starts with non-sensitive Chart.yaml metadata; rendering a
-/// manifest, NOTES.txt, or configured values requires an intentional, visible
-/// acknowledgement because all three commonly contain production secrets.
+/// Inspection and lifecycle management sheet for one Helm v3 Secret-backed
+/// revision. Starts with non-sensitive `Chart.yaml` metadata; rendering
+/// manifests, `NOTES.txt`, or configured values requires an explicit visible
+/// acknowledgement, and mutating lifecycle actions enforce Read-only Mode.
 struct HelmReleaseInspectionView: View {
     let release: String
     let namespace: String
     let revision: HelmReleaseRevision
-    /// The newest valid revision observed in the history sheet. The helper
-    /// independently rechecks this exact storage revision before mutating.
+    /// The newest valid revision observed in the history sheet. Updated from
+    /// fresh `helm.history` calls after rollback, upgrade, or uninstall.
     let currentRevision: HelmReleaseRevision?
+    var onMutated: (() -> Void)? = nil
 
+    @Environment(ClusterStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var client = CoreClient()
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    @State private var activeCurrentRevision: HelmReleaseRevision?
     @State private var inspection: HelmReleaseInspection?
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -24,6 +27,12 @@ struct HelmReleaseInspectionView: View {
     @State private var upgradePresented = false
     @State private var isActing = false
     @State private var lifecycleMessage: String?
+    @State private var copiedSectionTitle: String?
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var effectiveCurrentRevision: HelmReleaseRevision? {
+        activeCurrentRevision ?? currentRevision
+    }
 
     var body: some View {
         NavigationStack {
@@ -33,7 +42,15 @@ struct HelmReleaseInspectionView: View {
                 } else if let inspection {
                     inspectionForm(inspection)
                 } else if let errorMessage {
-                    ContentUnavailableView("Helm Release Unavailable", systemImage: "exclamationmark.triangle", description: Text(errorMessage))
+                    ContentUnavailableView {
+                        Label("Helm Release Unavailable", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await load(includeSensitive: false) }
+                        }
+                    }
                 } else {
                     ContentUnavailableView("Helm Release Unavailable", systemImage: "shippingbox")
                 }
@@ -52,33 +69,44 @@ struct HelmReleaseInspectionView: View {
                             Button("Roll Back to Revision \(revision.revision)…", systemImage: "arrow.uturn.backward") {
                                 rollbackConfirmationPresented = true
                             }
-                            .disabled(isActing)
+                            .disabled(isActing || store.isReadOnly)
                         }
                         if canUninstall {
                             Divider()
                             Button("Upgrade Release…", systemImage: "arrow.up.circle") {
                                 upgradePresented = true
                             }
-                            .disabled(isActing)
+                            .disabled(isActing || store.isReadOnly)
                             Button("Uninstall Release…", systemImage: "trash", role: .destructive) {
                                 uninstallConfirmationPresented = true
                             }
-                            .disabled(isActing)
+                            .disabled(isActing || store.isReadOnly)
                         }
                     } label: {
                         Label("Helm release actions", systemImage: "ellipsis.circle")
                     }
                     .disabled(isLoading || isActing)
-                    .help("Helm release actions")
+                    .help(store.isReadOnly ? "Mutating Helm actions are disabled in Read-only Mode" : "Helm release actions")
                 }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isActing)
                 }
             }
         }
         .frame(minWidth: 620, idealWidth: 800, minHeight: 560, idealHeight: 720)
+        .interactiveDismissDisabled(isActing)
+        .onAppear {
+            if activeCurrentRevision == nil {
+                activeCurrentRevision = currentRevision
+            }
+        }
         .task(id: revision.id) { await load(includeSensitive: false) }
-        .onDisappear { client.stop() }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
         .confirmationDialog(
             "Roll Back \(release) to Revision \(revision.revision)?",
             isPresented: $rollbackConfirmationPresented,
@@ -92,20 +120,37 @@ struct HelmReleaseInspectionView: View {
             Text("Helm will create a new release revision using revision \(revision.revision). Hooks remain enabled; K9k will not wait for workload readiness.")
         }
         .sheet(isPresented: $uninstallConfirmationPresented) {
-            HelmUninstallConfirmationSheet(release: release, isActing: $isActing) { confirmationText in
+            HelmUninstallConfirmationSheet(release: release) { confirmationText in
                 uninstallConfirmationPresented = false
                 Task { await uninstall(confirmationText: confirmationText) }
             }
         }
         .sheet(isPresented: $upgradePresented) {
-            if let currentRevision {
-                HelmUpgradeView(release: release, namespace: namespace, currentRevision: currentRevision)
+            if let current = effectiveCurrentRevision {
+                HelmUpgradeView(
+                    release: release,
+                    namespace: namespace,
+                    currentRevision: current,
+                    onUpgraded: {
+                        onMutated?()
+                        Task {
+                            await refreshCurrentRevision()
+                            await load(includeSensitive: inspection?.sensitive != nil)
+                        }
+                    }
+                )
             }
         }
     }
 
     @ViewBuilder private func inspectionForm(_ inspection: HelmReleaseInspection) -> some View {
         Form {
+            if store.isReadOnly {
+                Section {
+                    Label("Read-only Mode is enabled. Rollback, upgrade, and uninstall actions are disabled.", systemImage: "lock.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
             if let errorMessage {
                 Section("Action Error") {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
@@ -117,6 +162,15 @@ struct HelmReleaseInspectionView: View {
                 Section("Lifecycle") {
                     Label(lifecycleMessage, systemImage: "checkmark.circle")
                         .foregroundStyle(.green)
+                }
+            }
+            if isActing {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Applying Helm lifecycle action…")
+                            .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
+                    }
                 }
             }
             Section("Release") {
@@ -152,7 +206,7 @@ struct HelmReleaseInspectionView: View {
 
             if let sensitive = inspection.sensitive {
                 sensitiveSourceSection("Rendered Manifest", source: sensitive.manifest, language: .yaml, truncated: sensitive.manifestTruncated)
-                sensitiveSourceSection("Release Notes", source: sensitive.notes, language: .yaml, truncated: sensitive.notesTruncated)
+                sensitiveSourceSection("Release Notes", source: sensitive.notes, language: .plain, truncated: sensitive.notesTruncated)
                 sensitiveSourceSection("Configured Values", source: sensitive.valuesJSON, language: .json, truncated: sensitive.valuesTruncated)
             }
         }
@@ -160,13 +214,13 @@ struct HelmReleaseInspectionView: View {
     }
 
     private var canRollback: Bool {
-        guard let currentRevision else { return false }
-        return revision.revision > 0 && revision.revision < currentRevision.revision && isMutableLifecycleStatus(currentRevision.status)
+        guard let current = effectiveCurrentRevision else { return false }
+        return revision.revision > 0 && revision.revision < current.revision && isMutableLifecycleStatus(current.status)
     }
 
     private var canUninstall: Bool {
-        guard let currentRevision else { return false }
-        return revision.id == currentRevision.id && isMutableLifecycleStatus(currentRevision.status)
+        guard let current = effectiveCurrentRevision else { return false }
+        return revision.id == current.id && isMutableLifecycleStatus(current.status)
     }
 
     private func isMutableLifecycleStatus(_ status: String) -> Bool {
@@ -188,7 +242,7 @@ struct HelmReleaseInspectionView: View {
                     .accessibilityLabel("Sensitive Helm content is displayed. \(sensitive.warning)")
             } else {
                 Text("Rendered manifests, NOTES.txt, and configured values can contain credentials, tokens, endpoints, or other production-sensitive data.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 Toggle("I understand this may reveal sensitive production content", isOn: $sensitiveAcknowledged)
                     .toggleStyle(.switch)
                 Button("Reveal Manifest, Notes, and Values") {
@@ -208,18 +262,36 @@ struct HelmReleaseInspectionView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.orange)
                     Spacer()
-                    Button("Copy") { copy(source) }
-                        .controlSize(.small)
+                    Button {
+                        copy(source, title: title)
+                    } label: {
+                        if copiedSectionTitle == title {
+                            Label("Copied", systemImage: "checkmark")
+                        } else {
+                            Text("Copy")
+                        }
+                    }
+                    .controlSize(.small)
+                    .accessibilityHint("Copies \(title) using concealed and transient pasteboard flags")
                 }
                 if truncated {
                     Text("This field was truncated to keep the inspection responsive. Copying returns the displayed portion only.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ResourceStatusStyle.secondaryTextColor(contrast: colorSchemeContrast))
                 }
-                SyntaxHighlightedTextView(source: source, language: language)
-                    .frame(minHeight: 220, idealHeight: 300, maxHeight: 420)
-                    .accessibilityLabel("Sensitive \(title)")
+                SyntaxHighlightedTextView(
+                    source: source,
+                    language: language,
+                    accessibilityLabel: "Sensitive \(title)"
+                )
+                .frame(minHeight: 220, idealHeight: 300, maxHeight: 420)
             }
+        }
+    }
+
+    private func refreshCurrentRevision() async {
+        if let history = try? await store.fetchHelmHistory(namespace: namespace, release: release) {
+            activeCurrentRevision = history.revisions.first(where: { $0.revision > 0 })
         }
     }
 
@@ -228,75 +300,81 @@ struct HelmReleaseInspectionView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            let envelope = try await client.request("helm.inspect", parameters: .object([
-                "namespace": .string(namespace),
-                "release": .string(release),
-                "storageName": .string(revision.storageName),
-                "revision": .number(Double(revision.revision)),
-                "includeSensitive": .bool(includeSensitive),
-                "acknowledgeSensitive": .bool(includeSensitive && sensitiveAcknowledged),
-            ]))
-            guard let result = envelope.result else {
-                throw CoreError(code: "emptyResponse", message: "The helper returned no Helm inspection.")
-            }
-            inspection = try JSONDecoder.k9k.decode(HelmReleaseInspection.self, from: JSONEncoder().encode(result))
+            inspection = try await store.inspectHelmRelease(
+                namespace: namespace,
+                release: release,
+                storageName: revision.storageName,
+                revision: revision.revision,
+                includeSensitive: includeSensitive,
+                acknowledgeSensitive: sensitiveAcknowledged
+            )
+        } catch is CancellationError {
+            return
         } catch {
-            errorMessage = "K9k could not inspect this Helm revision: \(error.localizedDescription)"
+            errorMessage = "K9k could not inspect this Helm revision: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 
     private func rollback() async {
-        guard let currentRevision else { return }
+        guard let current = effectiveCurrentRevision, !store.isReadOnly else { return }
         isActing = true
         errorMessage = nil
         defer { isActing = false }
         do {
-            _ = try await client.request("helm.rollback", parameters: .object([
-                "namespace": .string(namespace),
-                "release": .string(release),
-                "targetStorageName": .string(revision.storageName),
-                "targetRevision": .number(Double(revision.revision)),
-                "expectedStorageName": .string(currentRevision.storageName),
-                "expectedRevision": .number(Double(currentRevision.revision)),
-                "confirm": .bool(true),
-            ]))
+            try await store.rollbackHelmRelease(
+                namespace: namespace,
+                release: release,
+                targetStorageName: revision.storageName,
+                targetRevision: revision.revision,
+                expectedStorageName: current.storageName,
+                expectedRevision: current.revision
+            )
             lifecycleMessage = "Rollback started through Helm. Watch the resource browser for rollout status."
+            await refreshCurrentRevision()
+            onMutated?()
             await load(includeSensitive: inspection?.sensitive != nil)
         } catch {
-            errorMessage = "K9k could not roll back this Helm release: \(error.localizedDescription)"
+            errorMessage = "K9k could not roll back this Helm release: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 
     private func uninstall(confirmationText: String) async {
-        guard let currentRevision else { return }
+        guard let current = effectiveCurrentRevision, !store.isReadOnly else { return }
         isActing = true
         errorMessage = nil
         defer { isActing = false }
         do {
-            _ = try await client.request("helm.uninstall", parameters: .object([
-                "namespace": .string(namespace),
-                "release": .string(release),
-                "expectedStorageName": .string(currentRevision.storageName),
-                "expectedRevision": .number(Double(currentRevision.revision)),
-                "confirmationText": .string(confirmationText),
-                "confirm": .bool(true),
-            ]))
+            try await store.uninstallHelmRelease(
+                namespace: namespace,
+                release: release,
+                expectedStorageName: current.storageName,
+                expectedRevision: current.revision,
+                confirmationText: confirmationText
+            )
             lifecycleMessage = "Uninstall started through Helm. Release history is retained."
+            await refreshCurrentRevision()
+            onMutated?()
             await load(includeSensitive: inspection?.sensitive != nil)
         } catch {
-            errorMessage = "K9k could not uninstall this Helm release: \(error.localizedDescription)"
+            errorMessage = "K9k could not uninstall this Helm release: \(SensitiveMetadataRedactor.redactText(error.localizedDescription))"
         }
     }
 
-    private func copy(_ source: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(source, forType: .string)
+    private func copy(_ source: String, title: String) {
+        SensitivePasteboard.copy(source, concealed: true)
+        copiedSectionTitle = title
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedSectionTitle = nil
+            copyResetTask = nil
+        }
     }
 }
 
 private struct HelmUninstallConfirmationSheet: View {
     let release: String
-    @Binding var isActing: Bool
     let confirm: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -322,17 +400,16 @@ private struct HelmUninstallConfirmationSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .disabled(isActing)
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Uninstall", role: .destructive) {
                         confirm(confirmationText)
                     }
-                    .disabled(confirmationText.trimmingCharacters(in: .whitespacesAndNewlines) != release || isActing)
+                    .disabled(confirmationText.trimmingCharacters(in: .whitespacesAndNewlines) != release)
                 }
             }
         }
         .frame(minWidth: 460, idealWidth: 520, minHeight: 250)
-        .interactiveDismissDisabled(isActing)
     }
 }

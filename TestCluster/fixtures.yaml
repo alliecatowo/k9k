@@ -132,6 +132,22 @@ spec:
                 port:
                   name: http
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: database
+  namespace: k9k-fixtures
+  labels:
+    app.kubernetes.io/name: database
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: database
+  ports:
+    - name: db
+      port: 5432
+      targetPort: 5432
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

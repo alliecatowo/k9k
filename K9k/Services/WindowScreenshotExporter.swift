@@ -5,9 +5,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// Captures the actual K9k window through WindowServer rather than rendering a
-/// second SwiftUI view. This keeps exports faithful to the current window
-/// size, sidebar/inspector state, selection, accessibility settings, and the
-/// system appearance chosen by the user.
+/// second SwiftUI view.
 @MainActor
 enum WindowScreenshotExporter {
     enum CaptureError: LocalizedError {
@@ -28,9 +26,6 @@ enum WindowScreenshotExporter {
     }
 
     static func saveCurrentWindow(named defaultName: String = "k9k-window.png") async throws {
-        // Capture before the save panel becomes the key window. The WindowServer
-        // image includes the real app content and native chrome, unlike a
-        // separate off-screen renderer or a synthetic SwiftUI snapshot.
         let png = try await captureCurrentWindowPNG()
 
         let panel = NSSavePanel()
@@ -38,16 +33,21 @@ enum WindowScreenshotExporter {
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if AppRuntimeConfiguration.fromProcess().isDisposableOnly {
+            panel.directoryURL = FileManager.default.temporaryDirectory
+        }
+        let response = await panel.begin()
+        guard response == .OK, let url = panel.url else { return }
         try png.write(to: url, options: .atomic)
     }
 
     static func captureCurrentWindowPNG() async throws -> Data {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
+              window.windowNumber > 0,
+              let windowID = CGWindowID(exactly: window.windowNumber) else {
             throw CaptureError.noApplicationWindow
         }
 
-        let windowID = CGWindowID(window.windowNumber)
         let content = try await SCShareableContent.currentProcess
         guard let shareableWindow = content.windows.first(where: { $0.windowID == windowID }) else {
             throw CaptureError.captureFailed
@@ -60,7 +60,10 @@ enum WindowScreenshotExporter {
         configuration.scalesToFit = false
         let filter = SCContentFilter(desktopIndependentWindow: shareableWindow)
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+        let png = await Task.detached(priority: .userInitiated) {
+            NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        }.value
+        guard let png else {
             throw CaptureError.pngEncodingFailed
         }
         return png

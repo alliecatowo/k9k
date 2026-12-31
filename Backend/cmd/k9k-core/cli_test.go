@@ -14,25 +14,13 @@ import (
 
 const cliDecoyCanary = "k9k-cli-decoy-canary-secret-9021"
 
-func shouldStripCLITestEnvKey(key string) bool {
-	switch key {
-	case "HOME", "XDG_CONFIG_HOME", "KUBECONFIG",
-		"K9K_CORE_TEST_RUN_MAIN", "K9K_DISPOSABLE_ONLY", "K9S_CONFIG_DIR",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-		"http_proxy", "https_proxy", "all_proxy", "no_proxy":
-		return true
-	}
-	lower := strings.ToLower(key)
-	return strings.HasPrefix(lower, "kubectl_") || strings.HasPrefix(lower, "kubernetes_")
-}
-
 func cliTestEnv(t *testing.T, extra ...string) []string {
 	t.Helper()
 	inherited := os.Environ()
 	env := make([]string, 0, len(inherited)+len(extra)+5)
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
-		if shouldStripCLITestEnvKey(key) {
+		if shouldStripCoreTestEnvKey(key) {
 			continue
 		}
 		env = append(env, entry)
@@ -90,6 +78,7 @@ func runCoreCLIWithOpenStdin(t *testing.T, extraEnv []string, args ...string) (s
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stdinPipe.Close()
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -249,6 +238,8 @@ func TestCLIDispatch(t *testing.T) {
 		{""},
 		{"serve", "--bogus"},
 		{"serve", "extra"},
+		{"serve", "-h", "extra"},
+		{"serve", "--help", "extra"},
 		{"--help", "extra"},
 		{"--version", "extra"},
 		{"--bogus", "--help"},
@@ -276,7 +267,27 @@ func TestCLIDispatch(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("serve -h extra reports unexpected argument", func(t *testing.T) {
+		var outBuf, errBuf bytes.Buffer
+		code := run([]string{"serve", "-h", "extra"}, &outBuf, &errBuf, func() int { return 0 })
+		if code != 2 || !strings.Contains(errBuf.String(), `unexpected argument "extra" after "-h"`) {
+			t.Fatalf("code=%d stderr=%q", code, errBuf.String())
+		}
+	})
+
+	t.Run("stdout write failure returns exit code 1", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		code := run([]string{"--version"}, failingWriter{}, &errBuf, func() int { return 0 })
+		if code != 1 || !strings.Contains(errBuf.String(), "write stdout") {
+			t.Fatalf("code=%d stderr=%q", code, errBuf.String())
+		}
+	})
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
 
 func TestCLISubprocessHelpAndVersionDoNotBlockOnStdin(t *testing.T) {
 	for _, args := range [][]string{{"-h"}, {"--help"}, {"serve", "-h"}, {"serve", "--help"}} {

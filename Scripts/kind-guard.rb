@@ -8,6 +8,7 @@
 require "yaml"
 require "psych"
 require "pathname"
+require_relative "lib/path-guard"
 
 PROXY_ENV_VARS = %w[
   HTTP_PROXY HTTPS_PROXY ALL_PROXY
@@ -54,74 +55,19 @@ def fail_guard(message)
 end
 
 def strip_os_root_symlink(expanded)
-  # macOS aliases /tmp -> private/tmp and /var -> private/var at the root.
-  # Normalize only those two exact system links before checking user symlinks.
-  [%w[/tmp private/tmp /private/tmp], %w[/var private/var /private/var]].each do |link, target, replacement|
-    next unless File.symlink?(link) && File.readlink(link) == target
-
-    if expanded == link
-      return replacement
-    elsif expanded.start_with?("#{link}/")
-      return "#{replacement}#{expanded[link.length..]}"
-    end
-  end
-  expanded
+  K9kPathGuard.strip_os_root_symlink(expanded)
 end
 
 def reject_symlinks_in_path(raw_path, label)
-  fail_guard("#{label} must not be empty.") if raw_path.nil? || raw_path.strip.empty?
-  fail_guard("#{label} must be a single path, not a colon-delimited list.") if raw_path.include?(":")
-  fail_guard("#{label} contains invalid NUL or newline characters.") if raw_path.match?(/[\0\r\n]/)
-
-  # Walk uncollapsed path segments BEFORE resolving ".." so a symlink followed by
-  # ".." (e.g. symlink_dir/../target) is rejected instead of lexically collapsed.
-  if raw_path.start_with?("/")
-    uncollapsed = strip_os_root_symlink(raw_path)
-  else
-    uncollapsed = File.join(strip_os_root_symlink(Dir.pwd), raw_path)
-  end
-
-  stack = []
-  uncollapsed.split("/").each do |segment|
-    next if segment.empty? || segment == "."
-
-    if segment == ".."
-      stack.pop
-      next
-    end
-
-    stack << segment
-    current = "/#{stack.join('/')}"
-    begin
-      stat = File.lstat(current)
-      fail_guard("Refusing symlink component in #{label}: #{current}") if stat.symlink?
-    rescue Errno::ENOENT
-      # Remaining non-existent components cannot be symlinks; continue stepping in
-      # case a later ".." steps back into an existing symlinked ancestor.
-      next
-    rescue Errno::EACCES => e
-      fail_guard("Cannot inspect #{label} component #{current}: #{e.message}")
-    end
-  end
+  K9kPathGuard.reject_symlinks_in_path!(raw_path, label) { |msg| fail_guard(msg) }
 end
 
 def canonical_real_path(raw_path)
-  expanded = File.expand_path(raw_path)
-  tail = []
-  cursor = expanded
-  until File.exist?(cursor) || File.symlink?(cursor)
-    parent = File.dirname(cursor)
-    break if parent == cursor
-
-    tail.unshift(File.basename(cursor))
-    cursor = parent
-  end
-  base = File.exist?(cursor) ? File.realpath(cursor) : strip_os_root_symlink(cursor)
-  tail.empty? ? base : File.join(base, *tail)
+  K9kPathGuard.canonical_real_path(raw_path)
 end
 
 def path_within?(candidate, directory)
-  candidate == directory || candidate.start_with?("#{directory}/")
+  K9kPathGuard.path_within?(candidate, directory)
 end
 
 def validate_cluster_name(cluster)
@@ -221,9 +167,15 @@ def cmd_paths(args)
   validate_cluster_name(cluster)
   validate_env_overrides
 
-  reject_symlinks_in_path(kind_dir, "K9K_KIND_DIR")
-  reject_symlinks_in_path(kubeconfig, "K9K_KIND_KUBECONFIG")
-  reject_symlinks_in_path(personas, "K9K_KIND_PERSONAS_KUBECONFIG")
+  # Reject lexical ~/.kube paths immediately (never stat/realpath real account ~/.kube).
+  [
+    ["K9K_KIND_DIR", kind_dir],
+    ["K9K_KIND_KUBECONFIG", kubeconfig],
+    ["K9K_KIND_PERSONAS_KUBECONFIG", personas],
+  ].each do |label, raw_path|
+    K9kPathGuard.reject_symlinks_in_path!(raw_path, label) { |msg| fail_guard(msg) }
+    K9kPathGuard.reject_if_in_kube!(raw_path, label, follow_env_home_kube_symlink: true) { |msg| fail_guard(msg) }
+  end
 
   if File.exist?(kind_dir) && !File.directory?(kind_dir)
     fail_guard("K9K_KIND_DIR exists and is not a directory: #{kind_dir}")
@@ -267,33 +219,17 @@ def cmd_paths(args)
 
   fail_guard("K9K_KIND_KUBECONFIG and K9K_KIND_PERSONAS_KUBECONFIG must be distinct files.") if real_kube == real_personas
 
-  home = ENV["HOME"]
-  if home && !home.strip.empty?
+  K9kPathGuard.account_home_dirs.each do |home|
     real_home = canonical_real_path(home)
-    fail_guard("K9K_KIND_DIR must not be HOME itself.") if real_dir == real_home
+    fail_guard("K9K_KIND_DIR must not be HOME itself.") if K9kPathGuard.normalize_for_compare(real_dir) == K9kPathGuard.normalize_for_compare(real_home)
+  end
 
-    user_kube = File.join(home, ".kube")
-    forbidden_kube_roots = [
-      File.join(real_home, ".kube"),
-      canonical_real_path(user_kube),
-    ]
-    if File.symlink?(user_kube)
-      link_target = File.expand_path(File.readlink(user_kube), real_home)
-      forbidden_kube_roots << canonical_real_path(link_target)
-    end
-    forbidden_kube_roots.uniq!
-
-    [
-      ["K9K_KIND_DIR", real_dir],
-      ["K9K_KIND_KUBECONFIG", real_kube],
-      ["K9K_KIND_PERSONAS_KUBECONFIG", real_personas],
-    ].each do |label, candidate|
-      forbidden_kube_roots.each do |kube_root|
-        if path_within?(candidate, kube_root)
-          fail_guard("Refusing #{label} inside user HOME/.kube (#{candidate}).")
-        end
-      end
-    end
+  [
+    ["K9K_KIND_DIR", kind_dir, real_dir],
+    ["K9K_KIND_KUBECONFIG", kubeconfig, real_kube],
+    ["K9K_KIND_PERSONAS_KUBECONFIG", personas, real_personas],
+  ].each do |label, raw_path, candidate|
+    K9kPathGuard.reject_if_in_kube!(raw_path, label, canonical_path: candidate, follow_env_home_kube_symlink: true) { |msg| fail_guard(msg) }
   end
 
   # Reject aliasing any entry in the caller's KUBECONFIG when it points outside K9K_KIND_DIR.

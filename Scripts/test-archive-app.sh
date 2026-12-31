@@ -3,10 +3,15 @@
 # including failed and interrupted ditto runs. Publishes nothing.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/k9k-archive-test.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
-trap 'exit 130' HUP INT TERM
+cleanup() {
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   echo "test-archive-app: $1" >&2
@@ -31,7 +36,9 @@ codesign --force --sign - "$app" 2>/dev/null
 
 check_published() {
   (cd "$out" && shasum -a 256 -c "$zip.sha256" >/dev/null) || fail "checksum mismatch"
-  [ "$(ls -A "$out" | wc -l | tr -d ' ')" = 2 ] || fail "unexpected files left in $out: $(ls -A "$out")"
+  entries=$(find "$out" -mindepth 1 -maxdepth 1)
+  entry_count=$(printf '%s\n' "$entries" | awk 'NF { count++ } END { print count + 0 }')
+  [ "$entry_count" = 2 ] || fail "unexpected files left in $out: $entries"
 }
 
 "$root/Scripts/archive-app.sh" "$app" "$out" "$zip"

@@ -1,44 +1,133 @@
 name: Dependabot auto-merge
 
-# Standard pattern from GitHub's docs ("Automating Dependabot with GitHub Actions").
-# Patch and minor updates are approved and set to auto-merge; GitHub then merges
-# them only once the branch's REQUIRED status checks pass (see the `require-ci`
-# ruleset), so a PR that breaks CI never lands. Major updates are labelled and
-# left for a human. pull_request_target is safe here: this job never checks out
-# or runs code from the PR, it only reads Dependabot's metadata.
+# Runs after CI completes on a pull request instead of using pull_request_target.
+# Never checks out PR code and never runs `gh pr review --approve` (a workflow
+# must not approve PRs). It verifies the PR belongs to dependabot[bot], comes
+# from this repository, targets main, matches the completed CI head SHA, and
+# has exclusively verified dependabot[bot] commits whose signed
+# `updated-dependencies:` YAML trailers describe only patch/minor bumps before
+# enabling auto-merge with --match-head-commit. Major bumps are labelled
+# `major-update` and left for a human.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   dependabot:
-    runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      issues: read
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Approve and enable auto-merge (patch and minor)
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
+      - name: Verify Dependabot PR and update policy
         run: |
-          gh pr review --approve "$PR_URL" || echo "approval not possible, relying on required checks only"
-          gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          set -euo pipefail
+          prs_json=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls")
+          pr_num=$(printf '%s' "$prs_json" | ruby -rjson -e '
+            prs = JSON.parse(STDIN.read)
+            head_sha = ENV.fetch("HEAD_SHA")
+            repo = ENV.fetch("REPO")
+            match = prs.find do |pr|
+              pr["state"] == "open" &&
+                !pr["draft"] &&
+                pr.dig("user", "login") == "dependabot[bot]" &&
+                pr.dig("head", "repo", "full_name") == repo &&
+                pr.dig("base", "ref") == "main" &&
+                pr.dig("head", "sha") == head_sha
+            end
+            puts match["number"] if match
+          ')
+          if [ -z "$pr_num" ]; then
+            echo "No eligible open same-repo Dependabot PR for ${HEAD_SHA}."
+            exit 0
+          fi
 
-      - name: Label major updates for manual review
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
-        run: |
-          gh label create major-update --color D93F0B --description "Major version bump, needs a human" 2>/dev/null || true
-          gh pr edit "$PR_URL" --add-label major-update
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          commits_json=$(gh api --paginate "repos/${REPO}/pulls/${pr_num}/commits")
+          update_class=$(printf '%s' "$commits_json" | ruby -rjson -ryaml -e '
+            raw = JSON.parse(STDIN.read)
+            commits = raw.is_a?(Array) && raw.first.is_a?(Array) ? raw.flatten : raw
+            abort("PR has no commits") if commits.empty?
+            update_types = []
+            commits.each do |c|
+              author = c.dig("author", "login")
+              committer = c.dig("committer", "login")
+              verified = c.dig("commit", "verification", "verified") == true
+              unless author == "dependabot[bot]" && verified
+                puts "ineligible:unverified-or-non-dependabot"
+                exit 0
+              end
+              if committer && committer != "dependabot[bot]" && committer != "web-flow"
+                puts "ineligible:unexpected-committer"
+                exit 0
+              end
+              msg = c.dig("commit", "message").to_s
+              # Extract the signed updated-dependencies YAML trailer block.
+              m = msg.match(/^---\s*\n(updated-dependencies:\s*\n.*?)(?:\n\.\.\.|\n---|\z)/m)
+              next unless m
+              data = YAML.safe_load(m[1], permitted_classes: [], permitted_symbols: [], aliases: false)
+              deps = data.is_a?(Hash) ? data["updated-dependencies"] : nil
+              next unless deps.is_a?(Array)
+              deps.each do |dep|
+                t = dep.is_a?(Hash) ? dep["update-type"].to_s : ""
+                update_types << t unless t.empty?
+              end
+            end
+            if update_types.empty?
+              puts "ineligible:missing-update-type"
+            elsif update_types.include?("version-update:semver-major")
+              puts "major"
+            elsif update_types.all? { |t| t == "version-update:semver-patch" || t == "version-update:semver-minor" }
+              puts "auto-merge"
+            else
+              puts "ineligible:unsupported-update-type"
+            end
+          ')
+
+          echo "PR #${pr_num} classified as: ${update_class}"
+          case "$update_class" in
+            major)
+              gh label create major-update --color D93F0B --description "Major version bump, needs a human" --repo "$REPO" 2>/dev/null || true
+              gh pr edit "$pr_num" --repo "$REPO" --add-label major-update
+              ;;
+            auto-merge)
+              if [ "$RUN_CONCLUSION" != "success" ]; then
+                echo "CI workflow run finished with conclusion '${RUN_CONCLUSION}'; not enabling auto-merge."
+                exit 0
+              fi
+              checks_json=$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/check-runs")
+              checks_ok=$(printf '%s' "$checks_json" | ruby -rjson -e '
+                data = JSON.parse(STDIN.read)
+                runs = data.is_a?(Array) ? data.flat_map { |d| d["check_runs"] || [] } : (data["check_runs"] || [])
+                required = ["Go safety and protocol", "Native macOS app"]
+                ok = required.all? do |name|
+                  matching = runs.select { |r| r["name"] == name }
+                  next false if matching.empty?
+                  latest = matching.max_by { |r| r["id"].to_i }
+                  latest["status"] == "completed" && latest["conclusion"] == "success"
+                end
+                puts ok ? "true" : "false"
+              ')
+              if [ "$checks_ok" != "true" ]; then
+                echo "Required status checks are not all completed and green for ${HEAD_SHA}; not enabling auto-merge."
+                exit 0
+              fi
+              gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" --repo "$REPO" "$pr_num"
+              ;;
+            *)
+              echo "Skipping PR #${pr_num}: ${update_class}"
+              ;;
+          esac
