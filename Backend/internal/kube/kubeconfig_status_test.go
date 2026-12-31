@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -847,12 +848,14 @@ func TestDisposableOnlyModeDanglingSymlinkCaseVariantEmptyAuthInfoAndProxy(t *te
 	}
 
 	// 2. Case-variant ~/.KUBE/config must be rejected on macOS (G2-01).
-	upperKube := filepath.Join(home, ".KUBE", "config")
-	if err := validateDisposablePath(upperKube); err == nil {
-		t.Fatalf("validateDisposablePath(%q) unexpectedly allowed case-variant ~/.KUBE/config", upperKube)
-	}
-	if err := validateDisposablePath("~/.KUBE/config"); err == nil {
-		t.Fatal("validateDisposablePath(~/.KUBE/config) unexpectedly allowed tilde case-variant")
+	if goruntime.GOOS == "darwin" {
+		upperKube := filepath.Join(home, ".KUBE", "config")
+		if err := validateDisposablePath(upperKube); err == nil {
+			t.Fatalf("validateDisposablePath(%q) unexpectedly allowed case-variant ~/.KUBE/config", upperKube)
+		}
+		if err := validateDisposablePath("~/.KUBE/config"); err == nil {
+			t.Fatal("validateDisposablePath(~/.KUBE/config) unexpectedly allowed tilde case-variant")
+		}
 	}
 
 	// 3. Empty-keyed AuthInfo "" with Exec plugin or TokenFile must be rejected (G2-08).
